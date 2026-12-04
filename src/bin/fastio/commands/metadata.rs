@@ -13,6 +13,9 @@ use fastio_cli::api;
 use fastio_cli::api::metadata::ExtractJobState;
 use fastio_cli::error::CliError;
 
+/// `fastio metadata filters …` — saved filters and their reports.
+mod filters;
+
 /// Metadata subcommand variants.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -77,6 +80,8 @@ pub enum MetadataCommand {
         /// Skip-N offset.
         offset: Option<u32>,
     },
+    /// Saved metadata filters and their reports.
+    Filters(crate::cli::MetadataFilterCommands),
 }
 
 /// Execute a metadata subcommand.
@@ -132,6 +137,7 @@ pub async fn execute(command: &MetadataCommand, ctx: &CommandContext<'_>) -> Res
             limit,
             offset,
         } => search(ctx, workspace, query, *limit, *offset).await,
+        MetadataCommand::Filters(filters) => filters::execute(filters, ctx).await,
     }
 }
 

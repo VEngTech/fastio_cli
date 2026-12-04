@@ -461,6 +461,7 @@ async fn dispatch(
         Commands::Export(c) => commands::export::execute(c, ctx).await,
         Commands::Event(c) => commands::event::execute(&map_event_command(c), ctx).await,
         Commands::Dashboard(c) => commands::dashboard::execute(c, ctx).await,
+        Commands::Knowledge(c) => commands::knowledge::execute(c, ctx).await,
         Commands::Preview(c) => commands::preview::execute(&map_preview_command(c), ctx).await,
         Commands::Asset(c) => commands::asset::execute(&map_asset_command(c), ctx).await,
         Commands::Ripley(c) => commands::ai::execute(&map_ripley_command(c), ctx).await,
@@ -1077,6 +1078,7 @@ fn map_workspace_command(cmd: cli::WorkspaceCommands) -> WorkspaceCommand {
             folder_name,
             deep_indexing,
             metadata_extraction,
+            knowledge,
             perm_join,
             perm_member_manage,
             background_color1,
@@ -1089,6 +1091,7 @@ fn map_workspace_command(cmd: cli::WorkspaceCommands) -> WorkspaceCommand {
             folder_name,
             deep_indexing,
             metadata_extraction,
+            knowledge,
             perm_join,
             perm_member_manage,
             background_color1,
@@ -2949,6 +2952,7 @@ fn map_metadata_command(cmd: cli::MetadataCommands) -> MetadataCommand {
             limit,
             offset,
         },
+        cli::MetadataCommands::Filters(filters) => MetadataCommand::Filters(filters),
     }
 }
 

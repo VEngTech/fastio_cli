@@ -186,6 +186,19 @@ pub enum Commands {
     /// subject.
     #[command(subcommand)]
     Dashboard(DashboardCommands),
+    /// Workspace Knowledge Map: what a workspace holds, without listing it.
+    ///
+    /// A stored snapshot built in the background: file counts and kinds
+    /// (Census), the metadata fields in use (Vocabulary), groups of similar
+    /// files (Shelves) with a short summary card each, and an Overview.
+    /// Reading it is free. States such as building, blocked or stale are
+    /// printed as notes and exit 0; pass `--fail-on-stale` to make a stale,
+    /// unreadable or switched-off map (or an incomplete `shelf --all`
+    /// listing) exit non-zero. A token or API key reads as an agent,
+    /// so AI-written sentences also need the organization's agent AI policy;
+    /// without it you see deterministic labels and claims.
+    #[command(subcommand)]
+    Knowledge(KnowledgeCommands),
     /// File previews.
     #[command(subcommand)]
     Preview(PreviewCommands),
@@ -2650,6 +2663,13 @@ pub enum WorkspaceCommands {
         /// per-file extraction requests are unaffected.
         #[arg(long)]
         metadata_extraction: Option<bool>,
+        /// Turn the Workspace Knowledge Map on or off (on by default; workspace
+        /// admin only; update only, not accepted on create). Off stops all
+        /// map work and the stored map is deleted on the next background
+        /// pass; back on rebuilds it if it was already cleared, and AI
+        /// summaries are billed again. See `fastio knowledge`.
+        #[arg(long)]
+        knowledge: Option<bool>,
         /// Who can self-join the workspace (permission phrase).
         #[arg(long)]
         perm_join: Option<String>,
@@ -5694,6 +5714,111 @@ pub enum DashboardCommands {
     },
 }
 
+// ─── Knowledge ──────────────────────────────────────────────────────────────
+
+/// Knowledge Map subcommands.
+#[derive(Subcommand, Debug)]
+#[non_exhaustive]
+pub enum KnowledgeCommands {
+    /// Read the Knowledge Map: an "Updated … · generation N" header, the
+    /// overview sentences and claims, census totals and kinds, and the shelf
+    /// table. `--format json` prints the raw response.
+    Map {
+        /// Workspace ID (19-digit) or folder name.
+        #[arg(long)]
+        workspace: String,
+        /// Show one section only.
+        #[arg(long, value_parser = ["overview", "census", "vocabulary", "shelves"])]
+        section: Option<String>,
+        /// Exit non-zero when the map is stale or unreadable, or Knowledge is
+        /// off (for CI).
+        #[arg(long)]
+        fail_on_stale: bool,
+    },
+    /// List the shelves (groups of similar files): ID, LABEL, FORM, FOLDER,
+    /// COUNT and CARD (ai, deterministic, pending, blocked or withheld).
+    Shelves {
+        /// Workspace ID (19-digit) or folder name.
+        #[arg(long)]
+        workspace: String,
+        /// Exit non-zero when the shelves are stale or unreadable, or Knowledge
+        /// is off.
+        #[arg(long)]
+        fail_on_stale: bool,
+    },
+    /// Show one shelf: label, form, count, card text and claims, and its
+    /// profile (main folder, kind mix, modified range, best-filled fields).
+    #[command(name = "shelf-info")]
+    ShelfInfo {
+        /// Shelf ID from `knowledge shelves` (ids change between map
+        /// generations).
+        shelf_id: String,
+        /// Workspace ID (19-digit) or folder name.
+        #[arg(long)]
+        workspace: String,
+        /// Exit non-zero when the shelf data is stale or unreadable, or
+        /// Knowledge is off.
+        #[arg(long)]
+        fail_on_stale: bool,
+    },
+    /// List the files on one shelf (ID, NAME, SIZE, MODIFIED, MIMETYPE), one
+    /// page at a time or, with `--all`, every page.
+    Shelf {
+        /// Shelf ID from `knowledge shelves`.
+        shelf_id: String,
+        /// Workspace ID (19-digit) or folder name.
+        #[arg(long)]
+        workspace: String,
+        /// Files per page, 1-100 (server default 50; `--all` defaults to 100).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: Option<u32>,
+        /// The `next_cursor` of the previous page. Cursors expire when the map
+        /// is regenerated: start again without one.
+        #[arg(long, conflicts_with = "all")]
+        cursor: Option<String>,
+        /// Follow `next_cursor` to the last page. If the map is regenerated
+        /// part-way, the walk restarts once from the first page. A later page
+        /// in another state (blocked, unavailable) ends the walk early with a
+        /// warning that the listing is incomplete; so does reaching the page
+        /// limit with pages left (the warning names the `--cursor` to
+        /// continue from).
+        #[arg(long)]
+        all: bool,
+        /// Exit non-zero when the shelf data is stale or unreadable, Knowledge
+        /// is off, or an `--all` listing ended early (a later page in another
+        /// state, or the page limit reached with pages left).
+        #[arg(long)]
+        fail_on_stale: bool,
+    },
+    /// Show the Knowledge switch and what it depends on, from the workspace
+    /// details: knowledge, Deep Indexing, metadata extraction and the
+    /// metadata feature, with a one-line reading of what that means.
+    Status {
+        /// Workspace ID (19-digit) or folder name.
+        #[arg(long)]
+        workspace: String,
+    },
+    /// Turn the Knowledge Map on (workspace admin only). With Deep Indexing
+    /// on, AI summaries are generated when the organization's AI policy and
+    /// credits allow, and are billed to the organization's AI credits.
+    Enable {
+        /// Workspace ID (19-digit) or folder name.
+        #[arg(long)]
+        workspace: String,
+    },
+    /// Turn the Knowledge Map off (workspace admin only). The map stops
+    /// updating, reads report it off, and the stored map is deleted on the
+    /// next background pass.
+    Disable {
+        /// Workspace ID (19-digit) or folder name.
+        #[arg(long)]
+        workspace: String,
+        /// Skip the confirmation prompt (required when not interactive).
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 // ─── Preview ────────────────────────────────────────────────────────────────
 
 /// Preview subcommands.
@@ -7679,6 +7804,226 @@ pub enum MetadataCommands {
         #[arg(long)]
         offset: Option<u32>,
     },
+    /// Saved metadata filters and their reports: list, read, create, update,
+    /// delete, run a report page, export a full report file.
+    ///
+    /// A saved filter is a named, workspace-shared query over extracted
+    /// metadata: a predicate (up to 5 AND-ed `{field, operator, value}`
+    /// clauses; `[]` matches every prepared file) plus an optional projection
+    /// (`columns`, `scope.folder_id`, `sort`, and any display keys you keep
+    /// there). Operators: `=` `!=` `<` `<=` `>` `>=` `in` `includes` `exists`
+    /// `not_exists` `confidence_gte`. Use `includes` to match one element of a
+    /// list (json) field.
+    #[command(subcommand)]
+    Filters(MetadataFilterCommands),
+}
+
+/// Saved metadata filter subcommands (`fastio metadata filters …`).
+#[derive(Subcommand, Debug, Clone)]
+#[non_exhaustive]
+pub enum MetadataFilterCommands {
+    /// List the workspace's saved filters (cursor-paginated).
+    ///
+    /// Page with `cursor` / `has_more`, never with `count` — `count` is the
+    /// size of this page only.
+    List {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Filters per page (1-250, server default 100).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=250))]
+        page_size: Option<u32>,
+        /// Cursor from the previous page's `cursor`. Omit for the first page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Show one saved filter.
+    Get {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Saved filter ID.
+        filter_id: String,
+    },
+    /// Create a saved filter.
+    ///
+    /// The server checks structure only when saving; unknown fields and
+    /// operator/type mismatches are reported when the filter runs. A plan
+    /// limit on saved filters answers HTTP 401 — that is a quota, not a
+    /// sign-in problem.
+    Create {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Filter name (1-100 characters, unique in the workspace).
+        #[arg(long)]
+        name: String,
+        /// Optional description (up to 255 characters).
+        #[arg(long)]
+        description: Option<String>,
+        /// Predicate as a JSON array of {field, operator, value} clauses, at
+        /// most 5. Pass `[]` to match every prepared file. Example:
+        /// '[{"field":"signers","operator":"includes","value":"Signer A"}]'
+        #[arg(
+            long,
+            conflicts_with = "predicate_file",
+            required_unless_present = "predicate_file"
+        )]
+        predicate: Option<String>,
+        /// Read the predicate JSON array from this file instead.
+        #[arg(long, value_name = "PATH")]
+        predicate_file: Option<std::path::PathBuf>,
+        /// Projection as a JSON object: `columns` (ordered {field, visible?}
+        /// entries, at most 50 visible), `scope` (`{"folder_id": …}`), `sort`
+        /// (`{axis?, field, dir?}`) and any display keys of your own. A JSON
+        /// array (the server's rendering of an empty projection, `[]`) is
+        /// passed through as-is.
+        #[arg(long, conflicts_with = "projection_file")]
+        projection: Option<String>,
+        /// Read the projection JSON (an object, or an array such as `[]`) from
+        /// this file instead.
+        #[arg(long, value_name = "PATH")]
+        projection_file: Option<std::path::PathBuf>,
+        /// Template this filter succeeds (recorded on create only).
+        #[arg(long)]
+        template_id: Option<String>,
+    },
+    /// Update a saved filter.
+    ///
+    /// The server replaces the whole filter, so this reads the current
+    /// definition first and sends it back with your changes; options you do
+    /// not give keep their current values. Omitting `--projection` /
+    /// `--projection-file` keeps the current projection unchanged; supplying
+    /// one replaces the whole projection.
+    /// Refuses when the definition read back has no predicate.
+    Update {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Saved filter ID.
+        filter_id: String,
+        /// New name.
+        #[arg(long)]
+        name: Option<String>,
+        /// New description.
+        #[arg(long, conflicts_with = "clear_description")]
+        description: Option<String>,
+        /// Remove the description.
+        #[arg(long)]
+        clear_description: bool,
+        /// New predicate (JSON array, at most 5 clauses; `[]` = match all).
+        #[arg(long, conflicts_with = "predicate_file")]
+        predicate: Option<String>,
+        /// Read the new predicate from this file instead.
+        #[arg(long, value_name = "PATH")]
+        predicate_file: Option<std::path::PathBuf>,
+        /// New projection (JSON object; `[]` is passed through as-is). Omit
+        /// it to keep the current projection unchanged. Supplying one
+        /// REPLACES the whole projection: include `scope`, `sort`, `columns`
+        /// and any other keys you want to keep (read the current one first
+        /// with `filters get`).
+        #[arg(long, conflicts_with_all = ["projection_file", "clear_projection"])]
+        projection: Option<String>,
+        /// Read the new projection from this file instead (replaces the whole
+        /// projection, like --projection).
+        #[arg(long, value_name = "PATH", conflicts_with = "clear_projection")]
+        projection_file: Option<std::path::PathBuf>,
+        /// Remove the projection (columns, scope, sort and display keys).
+        #[arg(long)]
+        clear_projection: bool,
+    },
+    /// Delete a saved filter. Asks for confirmation unless --yes.
+    ///
+    /// Deleting is idempotent: an unknown or already-deleted ID also
+    /// succeeds. A deleted filter's name stays reserved in the workspace.
+    Delete {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Saved filter ID.
+        filter_id: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Run a saved filter's report and show one page.
+    ///
+    /// Rows (default: 100 per page), a count (`--page-size 0`), or groups
+    /// (`--group-by FIELD [--metric FIELD]`). A page can hold fewer rows than
+    /// --page-size for wide reports, so always follow the returned cursor
+    /// until `has_more` is false. `total`, `cap`, `capped`,
+    /// `has_more`, `cursor` and `evaluated_at` are printed on stderr for
+    /// table/csv output and kept in json/markdown output. If a cursor is
+    /// stale or expired, start again from page 1 without --cursor.
+    Run {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Saved filter ID.
+        filter_id: String,
+        /// Rows per page, 0-500. 0 returns the count only.
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u32).range(0..=500),
+            conflicts_with = "group_by"
+        )]
+        page_size: Option<u32>,
+        /// Cursor from the previous page (valid for 24 hours).
+        #[arg(long, conflicts_with = "group_by")]
+        cursor: Option<String>,
+        /// Sort by a built-in column.
+        #[arg(
+            long,
+            value_parser = ["name", "size", "updated"],
+            conflicts_with = "sort_metadata_field"
+        )]
+        sort_field: Option<String>,
+        /// Sort by a metadata field (list fields cannot be sorted).
+        #[arg(long)]
+        sort_metadata_field: Option<String>,
+        /// Sort direction.
+        #[arg(long, value_parser = ["asc", "desc"])]
+        sort_dir: Option<String>,
+        /// Group the whole result by this field (value, count, sum, min, max).
+        #[arg(long)]
+        group_by: Option<String>,
+        /// Numeric field to sum/min/max per group. Requires --group-by.
+        #[arg(long, requires = "group_by")]
+        metric: Option<String>,
+    },
+    /// Export a saved filter's full report to a file (CSV, TSV or JSONL).
+    ///
+    /// Exports every matching row up to the plan's row cap. The download is
+    /// checked against the server's completion record and only then saved
+    /// (the record itself is removed); an incomplete download is never left
+    /// at --to. Waits and retries when the organization's export slots are
+    /// busy or the report is still being prepared.
+    Export {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Saved filter ID.
+        filter_id: String,
+        /// File to write. Replaced only once the export is complete.
+        #[arg(long, value_name = "PATH")]
+        to: std::path::PathBuf,
+        /// File format.
+        #[arg(long, value_parser = ["csv", "tsv", "jsonl"], default_value = "csv")]
+        report_format: String,
+        /// Sort by a built-in column.
+        #[arg(
+            long,
+            value_parser = ["name", "size", "updated"],
+            conflicts_with = "sort_metadata_field"
+        )]
+        sort_field: Option<String>,
+        /// Sort by a metadata field (list fields cannot be sorted).
+        #[arg(long)]
+        sort_metadata_field: Option<String>,
+        /// Sort direction.
+        #[arg(long, value_parser = ["asc", "desc"])]
+        sort_dir: Option<String>,
+    },
 }
 
 // ─── System ───────────────────────────────────────────────────────────────────
@@ -9021,7 +9366,142 @@ mod metadata_surface_lock_tests {
     /// A deliberate lock on the current surface: any addition or removal must
     /// be made here in the same change, so a metadata surface edit is always
     /// visible in review rather than silent.
-    const METADATA_SUBCOMMANDS: &[&str] = &["eligible", "details", "extract", "search"];
+    const METADATA_SUBCOMMANDS: &[&str] = &["eligible", "details", "extract", "search", "filters"];
+
+    /// Every `fastio metadata filters` subcommand.
+    const FILTER_SUBCOMMANDS: &[&str] =
+        &["list", "get", "create", "update", "delete", "run", "export"];
+
+    #[test]
+    fn metadata_filters_subcommand_surface_is_locked() {
+        use std::collections::BTreeSet;
+
+        let cmd = Cli::command();
+        let filters = cmd
+            .find_subcommand("metadata")
+            .and_then(|m| m.find_subcommand("filters"))
+            .expect("`metadata filters` registered");
+        let actual: BTreeSet<&str> = filters
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .filter(|name| *name != "help")
+            .collect();
+        let expected: BTreeSet<&str> = FILTER_SUBCOMMANDS.iter().copied().collect();
+        assert_eq!(actual, expected);
+    }
+
+    /// The help text names `includes`, never `contains`, as an operator.
+    #[test]
+    fn filters_help_names_includes_not_contains() {
+        let mut cmd = Cli::command();
+        let filters = cmd
+            .find_subcommand_mut("metadata")
+            .and_then(|m| m.find_subcommand_mut("filters"))
+            .expect("`metadata filters` registered");
+        let help = filters.render_long_help().to_string();
+        assert!(help.contains("includes"), "{help}");
+        assert!(!help.contains("contains"), "{help}");
+        let create = filters
+            .find_subcommand_mut("create")
+            .expect("create registered")
+            .render_long_help()
+            .to_string();
+        assert!(create.contains("includes"), "{create}");
+        assert!(!create.contains("contains"), "{create}");
+    }
+
+    fn parse(args: &[&str]) -> Result<super::MetadataFilterCommands, clap::Error> {
+        use super::{Commands, MetadataCommands};
+        use clap::Parser;
+
+        let mut full = vec!["fastio", "metadata", "filters"];
+        full.extend_from_slice(args);
+        match Cli::try_parse_from(full)?.command {
+            Commands::Metadata(MetadataCommands::Filters(f)) => Ok(f),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_flags_enforce_report_mode_exclusions() {
+        use super::MetadataFilterCommands;
+
+        let ws = ["--workspace", "1000000000000000001"];
+        let with = |extra: &[&str]| {
+            let mut args = vec!["run", "f1"];
+            args.extend_from_slice(&ws);
+            args.extend_from_slice(extra);
+            parse(&args)
+        };
+        assert!(with(&["--group-by", "a", "--cursor", "c"]).is_err());
+        assert!(with(&["--group-by", "a", "--page-size", "10"]).is_err());
+        assert!(
+            with(&["--metric", "cost"]).is_err(),
+            "metric needs group-by"
+        );
+        assert!(with(&["--page-size", "501"]).is_err());
+        assert!(with(&["--sort-field", "name", "--sort-metadata-field", "x"]).is_err());
+        assert!(with(&["--sort-field", "created"]).is_err());
+        match with(&["--page-size", "0"]) {
+            Ok(MetadataFilterCommands::Run { page_size, .. }) => assert_eq!(page_size, Some(0)),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(with(&["--group-by", "a", "--metric", "cost"]).is_ok());
+    }
+
+    #[test]
+    fn create_requires_a_predicate_and_export_defaults_to_csv() {
+        use super::MetadataFilterCommands;
+
+        let base = [
+            "create",
+            "--workspace",
+            "1000000000000000001",
+            "--name",
+            "n",
+        ];
+        assert!(
+            parse(&base).is_err(),
+            "a predicate must be given explicitly"
+        );
+        let mut with_pred = base.to_vec();
+        with_pred.extend_from_slice(&["--predicate", "[]"]);
+        assert!(parse(&with_pred).is_ok());
+        let mut both = with_pred.clone();
+        both.extend_from_slice(&["--predicate-file", "p.json"]);
+        assert!(parse(&both).is_err());
+
+        match parse(&[
+            "export",
+            "f1",
+            "--workspace",
+            "1000000000000000001",
+            "--to",
+            "r.csv",
+        ]) {
+            Ok(MetadataFilterCommands::Export { report_format, .. }) => {
+                assert_eq!(report_format, "csv");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(
+            parse(&["export", "f1", "--workspace", "1000000000000000001"]).is_err(),
+            "--to is required"
+        );
+    }
+
+    #[test]
+    fn update_clear_flags_conflict_with_their_setters() {
+        let base = ["update", "f1", "--workspace", "1000000000000000001"];
+        let with = |extra: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend_from_slice(extra);
+            parse(&args)
+        };
+        assert!(with(&["--description", "d", "--clear-description"]).is_err());
+        assert!(with(&["--projection", "{}", "--clear-projection"]).is_err());
+        assert!(with(&["--name", "x"]).is_ok());
+    }
 
     #[test]
     fn metadata_subcommand_surface_is_locked() {

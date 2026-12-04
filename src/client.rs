@@ -1989,6 +1989,172 @@ impl ApiClient {
         Self::finalize_download(written, &temp_path, output_path).await
     }
 
+    /// Stream a bearer-authenticated file GET to disk, accepting only the
+    /// named content types and letting `verify` inspect (and edit) the
+    /// downloaded bytes BEFORE they are moved into place.
+    ///
+    /// Built for the saved-filter report export, whose body ends in a
+    /// completion trailer that must be checked and removed before the file is
+    /// usable. On top of [`Self::download_file_stream_strict`]'s guarantees
+    /// (no redirect is followed, a 2xx JSON body is refused, bounded error
+    /// bodies, unique sibling temp file, atomic replace) this:
+    ///
+    /// - sends `query` as the query string and NEVER adds the client's
+    ///   `?output=<detail>` parameter — the route returns a file, and a
+    ///   detail token there would change or break the body;
+    /// - refuses any `Content-Type` whose media type (parameters such as
+    ///   `charset` ignored, compared case-insensitively) is not in
+    ///   `accepted_content_types`, writing nothing;
+    /// - hands a `429` and a `503` back as their [`ApiError`] (with the
+    ///   server's `error.params`) instead of retrying blindly, so the caller
+    ///   can honour `retry_after_seconds`. A numeric `Retry-After` header is
+    ///   copied into `params.retry_after_seconds` when the body lacks one;
+    /// - runs `verify` on the complete temp file. Only `Ok` renames it onto
+    ///   `output_path`; an `Err` deletes the temp file and is returned, so a
+    ///   file that fails verification never reaches `output_path` and any file
+    ///   already there is kept.
+    ///
+    /// `verify` reads the local temp file synchronously, so it runs on the
+    /// blocking thread pool ([`tokio::task::spawn_blocking`]) rather than on
+    /// the async executor.
+    ///
+    /// # Errors
+    /// Transport, HTTP and I/O failures as [`CliError`] (converted into `E`),
+    /// or whatever `verify` returns.
+    pub async fn download_file_stream_verified<T, E, F>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        output_path: &std::path::Path,
+        accepted_content_types: &[&str],
+        verify: F,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<CliError> + Send + 'static,
+        F: FnOnce(&std::path::Path) -> Result<T, E> + Send + 'static,
+    {
+        tracing::trace!(
+            method = "GET",
+            path,
+            "api request (verified stream download)"
+        );
+        let client = &self.no_redirect_streaming_client;
+        let url = self.url(path);
+        let resp = self
+            .send_streaming_with_retry_inner(
+                || {
+                    let mut req = client.get(&url);
+                    if !query.is_empty() {
+                        req = req.query(query);
+                    }
+                    if let Some(auth) = self.auth_header() {
+                        req = req.header(AUTHORIZATION, auth);
+                    }
+                    req
+                },
+                false,
+                true,
+            )
+            .await?;
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(CliError::Parse(
+                "the server answered the download with a redirect; refusing to follow it, \
+                 because the request carries your credentials"
+                    .to_owned(),
+            )
+            .into());
+        }
+        if Self::stream_response_is_error(status.is_success()) {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let mut err = Self::stream_error(resp).await;
+            if let (CliError::Api(api), Some(secs)) = (&mut err, retry_after) {
+                Self::add_retry_after_param(api, secs);
+            }
+            return Err(err.into());
+        }
+        if Self::is_json_content_type(resp.headers()) {
+            return Err(Self::json_instead_of_file(resp).await.into());
+        }
+        let essence = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        if !accepted_content_types
+            .iter()
+            .any(|accepted| accepted.eq_ignore_ascii_case(&essence))
+        {
+            let shown = if essence.is_empty() {
+                "no content type".to_owned()
+            } else {
+                format!("content type `{essence}`")
+            };
+            return Err(CliError::Parse(format!(
+                "the server answered with {shown}, expected {}; nothing was written",
+                accepted_content_types.join(" or ")
+            ))
+            .into());
+        }
+
+        let temp_path = Self::partial_path(output_path);
+        let file = Self::create_temp(&temp_path).await?;
+        let written = Self::stream_to_temp(resp, file).await;
+        if let Err(e) = written {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(e.into());
+        }
+        let verify_path = temp_path.clone();
+        let outcome = tokio::task::spawn_blocking(move || verify(&verify_path))
+            .await
+            .unwrap_or_else(|join| {
+                Err(CliError::Parse(format!("verifying the download failed: {join}")).into())
+            });
+        let verified = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return Err(e);
+            }
+        };
+        // The byte count `finalize_download` passes through is not used here:
+        // `verify` may have shortened the file, and owns what it reports.
+        Self::finalize_download(Ok(0), &temp_path, output_path).await?;
+        Ok(verified)
+    }
+
+    /// Copy a `Retry-After` header value into `params.retry_after_seconds` of
+    /// an object-shaped `error.params`, unless the body already supplied one
+    /// (the body is authoritative).
+    fn add_retry_after_param(api: &mut ApiError, secs: u64) {
+        let details = api
+            .details
+            .get_or_insert_with(|| Box::new(Value::Object(serde_json::Map::new())));
+        let Some(details) = details.as_object_mut() else {
+            return;
+        };
+        let params = details
+            .entry("params")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(params) = params.as_object_mut() {
+            params
+                .entry("retry_after_seconds")
+                .or_insert_with(|| Value::from(secs));
+        }
+    }
+
     /// Whether a response declares a JSON body (`application/json`, any
     /// `+json` suffix, or `text/json`), ignoring parameters such as `charset`.
     fn is_json_content_type(headers: &HeaderMap) -> bool {
@@ -2529,6 +2695,30 @@ impl ApiClient {
     where
         F: Fn() -> reqwest::RequestBuilder,
     {
+        self.send_streaming_with_retry_inner(build_request, scrub_url, false)
+            .await
+    }
+
+    /// [`Self::send_streaming_with_retry`], optionally handing a `429` and a
+    /// `503` straight back to the caller.
+    ///
+    /// With `defer_429_503` set, neither status is retried here nor turned into
+    /// [`CliError::RateLimit`]: the response is returned as-is so the caller
+    /// can read the server's `error.params.reason` and
+    /// `error.params.retry_after_seconds` and decide how long to wait. Used by
+    /// the saved-filter report export, whose `429 export_in_progress` and
+    /// `503 report_preparing` carry waits of their own that a short blind
+    /// backoff would only waste. Every other status, and every transport
+    /// error, is handled exactly as in [`Self::send_streaming_with_retry`].
+    async fn send_streaming_with_retry_inner<F>(
+        &self,
+        build_request: F,
+        scrub_url: bool,
+        defer_429_503: bool,
+    ) -> Result<reqwest::Response, CliError>
+    where
+        F: Fn() -> reqwest::RequestBuilder,
+    {
         let mut last_error: Option<CliError> = None;
 
         for attempt in 0..=MAX_RETRIES {
@@ -2546,6 +2736,11 @@ impl ApiClient {
                 Ok(resp) => {
                     let status = resp.status();
                     tracing::trace!(status = status.as_u16(), "streaming api response");
+
+                    if defer_429_503 && matches!(status.as_u16(), 429 | 503) {
+                        Self::check_rate_limit(&resp);
+                        return Ok(resp);
+                    }
 
                     if matches!(status.as_u16(), 502..=504) && attempt < MAX_RETRIES {
                         tracing::warn!(
