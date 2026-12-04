@@ -615,9 +615,20 @@ fn reason_hint(reason: &str, http_status: u16) -> Option<&'static str> {
         ("export_rate_limited", _) => Some(HINT_EXPORT_RATE_LIMITED),
         ("export_download_expired", _) => Some(HINT_EXPORT_DOWNLOAD_EXPIRED),
         ("export_idempotency_conflict", _) => Some(HINT_EXPORT_IDEMPOTENCY_CONFLICT),
+        ("plan_required", 402) => Some(HINT_PLAN_FEATURE_REQUIRED),
+        ("plan_limit", 401) => Some(HINT_PLAN_LIMIT),
         _ => None,
     }
 }
+
+/// `plan_required` (402) — the organization's plan lacks the feature.
+pub const HINT_PLAN_FEATURE_REQUIRED: &str = "The organization's plan does not include this \
+     feature. See `fastio org billing plans`.";
+
+/// `plan_limit` (401) — a plan quota, not a credential problem.
+pub const HINT_PLAN_LIMIT: &str = "The organization's plan limit for this resource has been \
+     reached. This is not a sign-in problem; signing in again will not help. Remove an existing \
+     item (for saved filters: `fastio metadata filters delete`) or see `fastio org billing plans`.";
 
 /// Wrong email or password at sign-in — the code that actually lands in
 /// `error.code`.
@@ -2639,6 +2650,46 @@ mod tests {
             with_reason("destination_immutable", 146_652).suggestion(),
             Some(HINT_DESTINATION_IMMUTABLE)
         );
+    }
+
+    /// The saved-filter report reasons are hinted route-locally (see
+    /// `api::metadata::map_filter_report_error`), never globally: another
+    /// endpoint answering with the same reason must not get report advice.
+    #[test]
+    fn report_reasons_get_no_global_hint() {
+        let with = |reason: &str, status: u16| {
+            api_err(1, status).with_details(json!({ "params": { "reason": reason } }))
+        };
+        for (reason, status) in [
+            ("cursor_invalid", 406),
+            ("folder_not_found", 406),
+            ("unknown_field", 406),
+            ("export_in_progress", 429),
+            ("report_preparing", 503),
+        ] {
+            let hint = with(reason, status).suggestion();
+            assert!(
+                hint.is_none_or(|h| !h.contains("--cursor")
+                    && !h.contains("report")
+                    && !h.contains("filter")),
+                "{reason}: {hint:?}"
+            );
+        }
+        assert_eq!(
+            with("plan_required", 402).suggestion(),
+            Some(HINT_PLAN_FEATURE_REQUIRED)
+        );
+    }
+
+    /// The saved-filter plan limit answers 401 with code 1680. It is a quota,
+    /// so the hint must not send the user to sign in again — neither the
+    /// generic 401 hint nor the generic 1680 hint may win over the reason.
+    #[test]
+    fn plan_limit_401_is_not_treated_as_a_login_problem() {
+        let err = api_err(1680, 401).with_details(json!({ "params": { "reason": "plan_limit" } }));
+        let hint = err.suggestion().expect("hint");
+        assert_eq!(hint, HINT_PLAN_LIMIT);
+        assert!(!hint.contains("auth login"), "{hint}");
     }
 
     /// `10566` names the offending field but never the reason, so the bare

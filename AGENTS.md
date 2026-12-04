@@ -310,6 +310,9 @@ It defaults to on, it deletes nothing, and explicit per-file extraction requests
 are unaffected. It is accepted on `workspace create`, `workspace update` and
 `org create-workspace`.
 
+Deep Indexing also powers the AI sentences in the Knowledge Map (see "Knowledge map"
+below); `--knowledge true|false` on `workspace update` switches the map itself.
+
 
 ## Core Workflows
 
@@ -442,6 +445,117 @@ fastio files content --workspace WS_ID NODE_ID --cursor "NEXT_CURSOR"
 
 `indexed: false` is a normal answer, not a failure — that version has no
 extracted text yet, or carries none at all.
+
+## Saved filters and reports
+
+A saved filter is a named, workspace-shared query over extracted metadata. It
+has a **predicate** and an optional **projection**; running it gives a report.
+
+- **Predicate**: a JSON array of at most 5 AND-ed `{field, operator, value}`
+  clauses. Operators: `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `includes`,
+  `exists`, `not_exists`, `confidence_gte`. Use `includes` to match one element
+  of a list-valued field; `contains` is not accepted. `[]` matches every
+  prepared file. The server checks structure on save; unknown fields and
+  operator/type mismatches show up when the filter runs.
+- **Projection**: `columns` (ordered `{field, visible?}`, at most 50 visible),
+  `scope` (`{"folder_id": ...}`, which includes subfolders) and a saved `sort`
+  (`{axis?, field, dir?}`).
+
+```bash
+fastio metadata filters create --workspace WS_ID --name "Signer A contracts" \
+  --predicate '[{"field":"signers","operator":"includes","value":"Signer A"}]' \
+  --projection '{"columns":[{"field":"signers"}],"scope":{"folder_id":"FOLDER_ID"}}'
+fastio metadata filters list --workspace WS_ID
+fastio metadata filters get FILTER_ID --workspace WS_ID
+fastio metadata filters update FILTER_ID --workspace WS_ID --name "Renamed"
+fastio metadata filters delete FILTER_ID --workspace WS_ID --yes
+```
+
+The server replaces the whole filter on update, but the CLI reads the current
+definition first and sends it back with your changes, so anything you do not
+pass (predicate, projection, description) is kept. The projection is kept or
+replaced as a whole: omit `--projection` / `--projection-file` to leave it
+unchanged; supplying one REPLACES the entire projection, so include `scope`,
+`sort`, `columns` and any other keys you want to keep (read the current one
+first with `filters get`). Use `--clear-description` / `--clear-projection` to
+remove them on purpose. Both `--predicate` and `--projection` have `-file`
+variants; `--projection` takes a JSON object (an empty projection may come
+back from the server as `[]`, which is also accepted). A plan limit on saved
+filters answers HTTP 401; that is a quota, not a sign-in problem.
+
+### Running a report
+
+```bash
+fastio metadata filters run FILTER_ID --workspace WS_ID                  # rows, 100 per page
+fastio metadata filters run FILTER_ID --workspace WS_ID --page-size 0    # count only
+fastio metadata filters run FILTER_ID --workspace WS_ID --group-by status --metric amount
+fastio metadata filters run FILTER_ID --workspace WS_ID --sort-field updated --sort-dir desc
+```
+
+- **Paging**: follow `--cursor` until `has_more` is false. A page can hold
+  fewer rows than `--page-size` for wide reports, so a short page does not
+  mean the end. Restart from page 1 without `--cursor` only when the cursor is
+  expired or stale.
+- **Row caps**: the plan caps how many rows a report returns. `total`, `cap`,
+  `capped`, `has_more`, `cursor` and `evaluated_at` print on stderr for
+  table/csv output and stay in the body for `--format json|markdown`. If
+  `capped` is true the result is truncated at `cap`; do not treat it as the
+  full set.
+- **Groups**: `--group-by FIELD` returns value/count (plus sum/min/max with
+  `--metric`, which needs a numeric field and requires `--group-by`).
+
+### Exporting a report
+
+```bash
+fastio metadata filters export FILTER_ID --workspace WS_ID --to ./report.csv
+fastio metadata filters export FILTER_ID --workspace WS_ID --to ./report.jsonl --report-format jsonl
+```
+
+`--report-format` is `csv` (default), `tsv` or `jsonl`. The CLI checks the
+download against the server's completion marker and strips it, so the saved
+file holds only your data, and an incomplete download is never left at `--to`.
+It waits and retries while the organization's export slots are busy or the
+report is still being prepared. An export is also limited by the plan's row
+cap; when it was capped, the CLI says so.
+
+## Knowledge map
+
+The Knowledge Map is a precomputed, per-workspace orientation map: what a
+workspace holds without listing it. It is built in the background and reading
+it is free. It has four parts: an **overview** (short summary sentences), a
+**census** (file counts and kinds), a **vocabulary** (the metadata fields in
+use) and **shelves** (groups of similar files, each with a short summary card).
+Shelves drill down into their files.
+
+```bash
+fastio knowledge map --workspace WS_ID                    # header, overview, census, shelf table
+fastio knowledge map --workspace WS_ID --section vocabulary
+fastio knowledge shelves --workspace WS_ID
+fastio knowledge shelf-info SHELF_ID --workspace WS_ID    # label, card, profile
+fastio knowledge shelf SHELF_ID --workspace WS_ID --all   # every file on the shelf
+fastio knowledge status --workspace WS_ID
+```
+
+- **States are not errors.** `off`, `building`, `blocked` and `stale` are
+  printed as notes and the command exits 0. Pass `--fail-on-stale` (on `map`,
+  `shelves`, `shelf-info` and `shelf`) to exit non-zero for a stale or
+  unreadable map, a switched-off Knowledge, or a `shelf --all` listing that
+  ended early — a blocked or unavailable later page, or the page limit reached
+  with pages left (it also warns on stderr, naming the `--cursor` to continue
+  from) — e.g. in CI.
+- **Shelves**: `knowledge shelf` returns one page (`--limit 1-100`, `--cursor`);
+  `--all` follows every page. Shelf IDs change when the map regenerates, so
+  re-list with `knowledge shelves` if one stops resolving; a cursor expires
+  the same way, so start again without it.
+- **Switch**: `knowledge status` shows the setting and what it depends on
+  (Knowledge, Deep Indexing, metadata extraction, the metadata feature).
+  `knowledge enable` / `knowledge disable` and
+  `fastio workspace update WS_ID --knowledge true|false` turn it on or off
+  (workspace admin only; `disable` needs `--yes` when not interactive). Off
+  deletes the stored map on the next background pass.
+- **AI sentences** need Deep Indexing and are billed to the organization's AI
+  credits. Without it, or without the organization's agent AI policy for a
+  token or API key, you still get deterministic labels and counts.
 
 ## Comment threads and suggested edits
 

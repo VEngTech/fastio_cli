@@ -54,7 +54,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::client::ApiClient;
-use crate::error::CliError;
+use crate::error::{ApiError, CliError};
 
 /// Server-enforced cap on the number of node ids per bulk metadata-details
 /// request.
@@ -1764,28 +1764,73 @@ pub struct FilterParams {
     pub template_id: Option<String>,
 }
 
+impl FilterParams {
+    /// A filter body with the two required fields. Provided so callers in
+    /// other crates can build this `#[non_exhaustive]` struct.
+    #[must_use]
+    pub fn new(name: impl Into<String>, predicate: Value) -> Self {
+        Self {
+            name: name.into(),
+            predicate,
+            ..Self::default()
+        }
+    }
+
+    /// Set the description.
+    #[must_use]
+    pub fn description(mut self, v: Option<String>) -> Self {
+        self.description = v;
+        self
+    }
+
+    /// Set the projection.
+    #[must_use]
+    pub fn projection(mut self, v: Option<Value>) -> Self {
+        self.projection = v;
+        self
+    }
+
+    /// Set the template this filter succeeds (create only).
+    #[must_use]
+    pub fn template_id(mut self, v: Option<String>) -> Self {
+        self.template_id = v;
+        self
+    }
+}
+
 /// Rebuild [`FilterParams`] from a filter object returned by the API, so an
 /// update can change one field without wiping the others.
 ///
 /// This is the read half of the mandatory read-modify-write. Pass the `filter`
 /// object from a create/get/update response; edit the returned struct; send it.
 ///
-/// Do **not** feed this a `?output=terse` body — that tier returns only `id`,
-/// `name` and `description`, with `predicate`/`projection` **absent, not null**.
-/// Round-tripping a terse read would send an empty predicate and convert the
-/// filter to match-all. Read at the default (`full`) tier.
-#[must_use]
-pub fn filter_params_from_existing(filter: &Value) -> FilterParams {
-    FilterParams {
+/// `description` and the WHOLE `projection` are carried verbatim — including
+/// projection keys this client does not interpret (column widths, layout), which
+/// the server stores opaquely and a `PUT` would otherwise clear.
+///
+/// # Errors
+/// [`CliError::Parse`] when the source has no `predicate` key (or a `null`
+/// one). A `?output=terse` read omits `predicate` entirely, and rebuilding an
+/// update from it would send an empty predicate — silently converting the
+/// filter to match-all. A present-but-empty `[]` is a real match-all filter and
+/// is carried as-is. Read at the default (`full`) tier; see
+/// [`get_filter_full`].
+pub fn filter_params_from_existing(filter: &Value) -> Result<FilterParams, CliError> {
+    let Some(predicate) = filter.get("predicate").filter(|v| !v.is_null()) else {
+        return Err(CliError::Parse(
+            "the saved filter read back has no `predicate`, so it cannot be updated safely: a \
+             replacement built from it would turn the filter into match-all. Read the filter \
+             at the full detail level and try again."
+                .to_owned(),
+        ));
+    };
+    Ok(FilterParams {
         name: filter
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        predicate: filter
-            .get("predicate")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new())),
+        predicate: predicate.clone(),
         description: filter
             .get("description")
             .and_then(Value::as_str)
@@ -1794,7 +1839,7 @@ pub fn filter_params_from_existing(filter: &Value) -> FilterParams {
         // Deliberately not carried: the server ignores it on update, so echoing
         // it back would imply a control the caller does not have.
         template_id: None,
-    }
+    })
 }
 
 fn filters_path(workspace_id: &str) -> String {
@@ -1849,6 +1894,67 @@ fn validate_filter_params(p: &FilterParams) -> Result<(), CliError> {
             clauses.len()
         )));
     }
+    for (i, clause) in clauses.iter().enumerate() {
+        validate_filter_clause(i, clause)?;
+    }
+    Ok(())
+}
+
+/// The predicate operators a saved filter accepts.
+///
+/// `includes` matches one element of a list (`json`) field. There is no
+/// `contains` operator; it is refused client-side with a pointer to
+/// `includes`.
+pub const FILTER_OPERATORS: &[&str] = &[
+    "=",
+    "!=",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "in",
+    "includes",
+    "exists",
+    "not_exists",
+    "confidence_gte",
+];
+
+/// Check one predicate clause's shape: an object with a non-empty string
+/// `field` and a known `operator`. Values and field types are checked by the
+/// server when the filter runs.
+fn validate_filter_clause(i: usize, clause: &Value) -> Result<(), CliError> {
+    let Some(obj) = clause.as_object() else {
+        return Err(CliError::Parse(format!(
+            "predicate[{i}] must be an object of the form {{field, operator, value}}"
+        )));
+    };
+    let field_ok = obj
+        .get("field")
+        .and_then(Value::as_str)
+        .is_some_and(|f| !f.trim().is_empty());
+    if !field_ok {
+        return Err(CliError::Parse(format!(
+            "predicate[{i}] must carry a non-empty string `field`"
+        )));
+    }
+    let Some(operator) = obj.get("operator").and_then(Value::as_str) else {
+        return Err(CliError::Parse(format!(
+            "predicate[{i}] must carry a string `operator` (one of: {})",
+            FILTER_OPERATORS.join(" ")
+        )));
+    };
+    if operator.eq_ignore_ascii_case("contains") {
+        return Err(CliError::Parse(format!(
+            "predicate[{i}]: `contains` is not a filter operator. Use `includes` to match one \
+             element of a list field."
+        )));
+    }
+    if !FILTER_OPERATORS.contains(&operator) {
+        return Err(CliError::Parse(format!(
+            "predicate[{i}]: unknown operator `{operator}` (expected one of: {})",
+            FILTER_OPERATORS.join(" ")
+        )));
+    }
     Ok(())
 }
 
@@ -1896,6 +2002,7 @@ pub async fn create_filter(
     client
         .post_json(&filters_path(workspace_id), &filter_body(params, true))
         .await
+        .map_err(map_filter_write_error)
 }
 
 /// List saved filters (cursor-paginated).
@@ -1950,6 +2057,24 @@ pub async fn get_filter(
     client.get(&filter_path(workspace_id, filter_id)).await
 }
 
+/// Get one saved filter at the `full` detail level, whatever `--detail` the
+/// client was built with. `GET .../metadata/filters/{filter_id}/?output=full`
+///
+/// The read half of an update must carry `predicate` and the whole
+/// `projection`, which a `terse` read omits. Pinning `output=full` keeps a
+/// global `--detail terse` from reaching the read an update is built from.
+pub async fn get_filter_full(
+    client: &ApiClient,
+    workspace_id: &str,
+    filter_id: &str,
+) -> Result<Value, CliError> {
+    let mut params = HashMap::new();
+    params.insert("output".to_owned(), "full".to_owned());
+    client
+        .get_with_params(&filter_path(workspace_id, filter_id), &params)
+        .await
+}
+
 /// Replace a saved filter.
 ///
 /// `PUT .../metadata/filters/{filter_id}/` — **JSON body, FULL REPLACE.**
@@ -1976,6 +2101,7 @@ pub async fn update_filter(
             &filter_body(params, false),
         )
         .await
+        .map_err(map_filter_write_error)
 }
 
 /// Delete a saved filter.
@@ -1998,22 +2124,31 @@ pub async fn delete_filter(
     client.delete(&filter_path(workspace_id, filter_id)).await
 }
 
-/// Execute a saved filter and return the matching nodes.
+/// Run a saved filter in **legacy** mode and return the matching nodes.
 ///
-/// `GET .../metadata/filters/{filter_id}/nodes/`
+/// `GET .../metadata/filters/{filter_id}/nodes/` with no report parameter.
 ///
-/// **Deliberately NOT paginated** — one-shot and plan-capped. Do not add a
-/// cursor or a limit; exposing one would be a way to walk past the cap.
+/// The `nodes/` route has two modes, chosen by the query string:
+///
+/// - **Legacy** (this function): no `page_size`, `cursor` or `group_by`. One
+///   shot, bounded by the plan's per-execution node cap, answered in the
+///   original `{items, scope}` shape. It has no paging of its own — the cap is
+///   reported in `scope`, and a truncated answer is a top-N only on
+///   `sort_metadata_field` (with `sort_field` the cap is applied first and the
+///   survivors re-sorted, so check `scope.scope_truncated` before presenting
+///   it as a ranking).
+/// - **Report** ([`run_filter_report`]): selected by sending any of
+///   `page_size`, `cursor` or `group_by`. Rows are cursor-paged up to the
+///   plan's report row cap, counted (`page_size=0`) or grouped, with an exact
+///   `total`. Use it for anything a person reads page by page or exports.
+///
+/// This stays a thin legacy entry point with its original signature; it never
+/// sends a report parameter.
 ///
 /// `sort_field` and `sort_metadata_field` are **mutually exclusive** — sending
 /// both is a `406`, not a ranking. They are two parameters because a workspace may
 /// declare a field literally named `name` or `size`, and one parameter could not
 /// tell it from the built-in column.
-///
-/// **A truncated result is a top-N only on `sort_metadata_field`.** With
-/// `sort_field` the cap is applied first and the survivors re-sorted, so a capped
-/// page is an arbitrary sample wearing a ranking. Check `scope.scope_truncated`
-/// before presenting it as a top-N.
 ///
 /// # Errors
 /// [`CliError::Parse`] when both sort axes are supplied.
@@ -2025,14 +2160,7 @@ pub async fn execute_filter(
     sort_metadata_field: Option<&str>,
     sort_dir: Option<&str>,
 ) -> Result<Value, CliError> {
-    if sort_field.is_some() && sort_metadata_field.is_some() {
-        return Err(CliError::Parse(
-            "sort_field and sort_metadata_field are mutually exclusive — one list cannot have \
-             two orders. Use sort_field for a file column (name/size/updated) or \
-             sort_metadata_field to order by a metadata VALUE."
-                .to_owned(),
-        ));
-    }
+    check_sort_axes_exclusive(sort_field.is_some(), sort_metadata_field.is_some())?;
     let mut params = HashMap::new();
     if let Some(v) = sort_field {
         params.insert("sort_field".to_owned(), v.to_owned());
@@ -2043,16 +2171,1186 @@ pub async fn execute_filter(
     if let Some(v) = sort_dir {
         params.insert("sort_dir".to_owned(), v.to_owned());
     }
-    let path = format!(
-        "/workspace/{}/metadata/filters/{}/nodes/",
-        urlencoding::encode(workspace_id),
-        urlencoding::encode(filter_id)
-    );
+    get_filter_nodes(client, workspace_id, filter_id, &params).await
+}
+
+fn filter_nodes_path(workspace_id: &str, filter_id: &str) -> String {
+    format!("{}nodes/", filter_path(workspace_id, filter_id))
+}
+
+fn filter_export_path(workspace_id: &str, filter_id: &str) -> String {
+    format!("{}export/", filter_path(workspace_id, filter_id))
+}
+
+// ─── Saved-filter route hints ────────────────────────────────────────────────
+//
+// Applied only on the saved-filter report, export, create and update calls:
+// the same reasons (`cursor_invalid`, `folder_not_found`, `export_in_progress`,
+// `unknown_field`, …) come back from unrelated endpoints, which must keep
+// their own advice.
+
+/// Saved-filter report — `cursor_stale` (406).
+pub const HINT_REPORT_CURSOR_STALE: &str = "The report changed after this cursor was issued (the \
+     saved filter was edited, a column field changed, or the row the cursor stood on changed). \
+     Restart from page 1: run the command again without --cursor.";
+
+/// Saved-filter report — `cursor_expired` (406).
+pub const HINT_REPORT_CURSOR_EXPIRED: &str = "Report cursors are valid for 24 hours and this one \
+     has expired. Restart from page 1: run the command again without --cursor.";
+
+/// Saved-filter report — `cursor_invalid` (406).
+pub const HINT_REPORT_CURSOR_INVALID: &str = "The cursor is malformed or was issued for a \
+     different workspace or filter. Pass the cursor exactly as the previous page returned it, or \
+     omit --cursor to start from page 1.";
+
+/// Saved-filter report — `cursor_mismatch` (406).
+pub const HINT_REPORT_CURSOR_MISMATCH: &str = "The sort options differ from the ones this cursor \
+     was issued with. Repeat the original sort options with the cursor, or send none.";
+
+/// Saved-filter report — `unknown_field` (406).
+pub const HINT_REPORT_UNKNOWN_FIELD: &str = "A field named in the sort, group-by or metric \
+     option is not one of this workspace's metadata fields. Check the field name.";
+
+/// Saved-filter report — `not_sortable` (406).
+pub const HINT_REPORT_NOT_SORTABLE: &str = "List (json) fields cannot be sorted. Sort by another \
+     field; a list field can be matched with `includes` or used with --group-by.";
+
+/// Saved-filter report — `group_cardinality` (406).
+pub const HINT_REPORT_GROUP_CARDINALITY: &str = "That field has more than 1,000 distinct values, \
+     too many to group. Group by a field with fewer values, or narrow the filter.";
+
+/// Saved-filter report — `invalid_combination` (406).
+pub const HINT_REPORT_INVALID_COMBINATION: &str = "These report options cannot be combined: \
+     --group-by excludes --cursor and --page-size; --metric needs --group-by and a numeric field; \
+     --cursor excludes --page-size 0; use only one of --sort-field and --sort-metadata-field; \
+     export takes sort options only.";
+
+/// Saved-filter report — `folder_not_found` (406).
+pub const HINT_REPORT_FOLDER_NOT_FOUND: &str = "The filter's scope folder no longer exists or is \
+     not a folder in this workspace. Update the filter's projection `scope.folder_id`, or remove \
+     the scope.";
+
+/// Saved-filter report — `scope_too_large` (406).
+pub const HINT_REPORT_SCOPE_TOO_LARGE: &str = "The scope folder contains more than 20,000 \
+     folders. Choose a narrower folder for the filter's scope.";
+
+/// Saved-filter report — `too_many_columns` (406, on save).
+pub const HINT_REPORT_TOO_MANY_COLUMNS: &str = "A saved filter can show at most 50 visible \
+     columns. Hide columns (`\"visible\": false`) or remove some from the projection.";
+
+/// Saved-filter report — `report_preparing` (503).
+pub const HINT_REPORT_PREPARING: &str = "This workspace's report index is still being built. Wait \
+     for the time given in `retry_after_seconds`, then try again.";
+
+/// Saved-filter report export — `export_in_progress` (429).
+pub const HINT_REPORT_EXPORT_IN_PROGRESS: &str = "Your organization already has two report \
+     exports running. Wait for one to finish (see `retry_after_seconds`), then try again.";
+
+/// Saved filter create / update — `409` (a saved filter with this name already
+/// exists in the workspace).
+pub const HINT_FILTER_NAME_TAKEN: &str = "A saved filter with this name already exists in this \
+     workspace. Choose another --name, or update the existing filter instead.";
+
+/// The route-local hint for a saved-filter refusal, keyed on the HTTP status
+/// and `params.reason`.
+fn filter_route_hint(api: &ApiError, write: bool) -> Option<&'static str> {
+    match (api.http_status, api.field_reason()) {
+        (406, Some("cursor_stale")) => Some(HINT_REPORT_CURSOR_STALE),
+        (406, Some("cursor_expired")) => Some(HINT_REPORT_CURSOR_EXPIRED),
+        (406, Some("cursor_invalid")) => Some(HINT_REPORT_CURSOR_INVALID),
+        (406, Some("cursor_mismatch")) => Some(HINT_REPORT_CURSOR_MISMATCH),
+        (406, Some("unknown_field")) => Some(HINT_REPORT_UNKNOWN_FIELD),
+        (406, Some("not_sortable")) => Some(HINT_REPORT_NOT_SORTABLE),
+        (406, Some("group_cardinality")) => Some(HINT_REPORT_GROUP_CARDINALITY),
+        (406, Some("invalid_combination")) => Some(HINT_REPORT_INVALID_COMBINATION),
+        (406, Some("folder_not_found")) => Some(HINT_REPORT_FOLDER_NOT_FOUND),
+        (406, Some("scope_too_large")) => Some(HINT_REPORT_SCOPE_TOO_LARGE),
+        (406, Some("too_many_columns")) => Some(HINT_REPORT_TOO_MANY_COLUMNS),
+        (503, Some("report_preparing")) => Some(HINT_REPORT_PREPARING),
+        (429, Some("export_in_progress")) => Some(HINT_REPORT_EXPORT_IN_PROGRESS),
+        (409, None) if write => Some(HINT_FILTER_NAME_TAKEN),
+        _ => None,
+    }
+}
+
+fn map_filter_error(err: CliError, write: bool) -> CliError {
+    let CliError::Api(api) = err else {
+        return err;
+    };
+    match filter_route_hint(&api, write) {
+        Some(hint) => CliError::MappedApi {
+            api,
+            hint: Some(hint),
+        },
+        None => CliError::Api(api),
+    }
+}
+
+/// Attach the saved-filter report hints to a report or export refusal.
+/// Everything else (including the shared `plan_required` / `plan_limit`
+/// hints) passes through unchanged.
+#[must_use]
+pub fn map_filter_report_error(err: CliError) -> CliError {
+    map_filter_error(err, false)
+}
+
+/// Attach the saved-filter hints to a create or update refusal: the report
+/// reasons a save can return, plus the duplicate-name `409`.
+#[must_use]
+pub fn map_filter_write_error(err: CliError) -> CliError {
+    map_filter_error(err, true)
+}
+
+async fn get_filter_nodes(
+    client: &ApiClient,
+    workspace_id: &str,
+    filter_id: &str,
+    params: &HashMap<String, String>,
+) -> Result<Value, CliError> {
+    let path = filter_nodes_path(workspace_id, filter_id);
     if params.is_empty() {
         client.get(&path).await
     } else {
-        client.get_with_params(&path, &params).await
+        client.get_with_params(&path, params).await
     }
+}
+
+fn check_sort_axes_exclusive(has_field: bool, has_metadata_field: bool) -> Result<(), CliError> {
+    if has_field && has_metadata_field {
+        return Err(CliError::Parse(
+            "sort_field and sort_metadata_field are mutually exclusive — one list cannot have \
+             two orders. Use sort_field for a file column (name/size/updated) or \
+             sort_metadata_field to order by a metadata VALUE."
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Saved-filter reports (report mode and export)
+// ---------------------------------------------------------------------------
+
+/// Largest report page. `0` selects **count mode** (no rows, just `total`).
+pub const REPORT_PAGE_SIZE_MAX: u32 = 500;
+/// Rows-mode page size [`report_query`] sends when the caller names none of
+/// `page_size`, `cursor` or `group_by` — without one of them the route would
+/// answer in legacy mode instead.
+pub const REPORT_DEFAULT_PAGE_SIZE: u32 = 100;
+/// Longest report cursor, in characters.
+pub const REPORT_CURSOR_MAX_CHARS: usize = 2048;
+/// Built-in report sort columns (`sort_field`).
+pub const REPORT_SORT_FIELDS: &[&str] = &["name", "size", "updated"];
+/// Report sort directions (`sort_dir`).
+pub const REPORT_SORT_DIRS: &[&str] = &["asc", "desc"];
+/// Built-in columns every flattened report row starts with, in the same order
+/// the CSV/TSV export writes them.
+pub const REPORT_BUILTIN_COLUMNS: &[&str] = &["id", "name", "size", "updated", "mimetype"];
+
+/// Sort options shared by a report run and a report export.
+///
+/// `sort_field` (a built-in column) and `sort_metadata_field` (a metadata
+/// field) are mutually exclusive. With neither, the saved `projection.sort`
+/// applies, else `updated desc`. `sort_dir` alone re-directs the saved sort.
+/// List (`json`) fields cannot be sorted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReportSort {
+    /// Built-in sort column: `name`, `size` or `updated`.
+    pub sort_field: Option<String>,
+    /// Metadata field to sort by (any non-list field).
+    pub sort_metadata_field: Option<String>,
+    /// `asc` or `desc`.
+    pub sort_dir: Option<String>,
+}
+
+impl ReportSort {
+    /// No sort override.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the built-in sort column.
+    #[must_use]
+    pub fn sort_field(mut self, v: Option<String>) -> Self {
+        self.sort_field = v;
+        self
+    }
+
+    /// Set the metadata sort field.
+    #[must_use]
+    pub fn sort_metadata_field(mut self, v: Option<String>) -> Self {
+        self.sort_metadata_field = v;
+        self
+    }
+
+    /// Set the sort direction.
+    #[must_use]
+    pub fn sort_dir(mut self, v: Option<String>) -> Self {
+        self.sort_dir = v;
+        self
+    }
+
+    /// Validate and append the sort parameters to `params`.
+    fn encode_into(&self, params: &mut HashMap<String, String>) -> Result<(), CliError> {
+        check_sort_axes_exclusive(
+            self.sort_field.is_some(),
+            self.sort_metadata_field.is_some(),
+        )?;
+        if let Some(f) = &self.sort_field {
+            let f = f.trim().to_ascii_lowercase();
+            if !REPORT_SORT_FIELDS.contains(&f.as_str()) {
+                return Err(CliError::Parse(format!(
+                    "sort_field must be one of {} (got `{f}`); use sort_metadata_field to sort \
+                     by a metadata field",
+                    REPORT_SORT_FIELDS.join(", ")
+                )));
+            }
+            params.insert("sort_field".to_owned(), f);
+        }
+        if let Some(f) = &self.sort_metadata_field {
+            if f.trim().is_empty() {
+                return Err(CliError::Parse(
+                    "sort_metadata_field must not be blank".to_owned(),
+                ));
+            }
+            params.insert("sort_metadata_field".to_owned(), f.clone());
+        }
+        if let Some(d) = &self.sort_dir {
+            let d = d.trim().to_ascii_lowercase();
+            if !REPORT_SORT_DIRS.contains(&d.as_str()) {
+                return Err(CliError::Parse(format!(
+                    "sort_dir must be `asc` or `desc` (got `{d}`)"
+                )));
+            }
+            params.insert("sort_dir".to_owned(), d);
+        }
+        Ok(())
+    }
+}
+
+/// Parameters for a saved-filter **report** run.
+///
+/// The report's mode follows from what is set:
+///
+/// | Set | Mode |
+/// |---|---|
+/// | `page_size` 1–500 and/or `cursor` | **rows** — one page |
+/// | `page_size = 0` | **count** — `total` only |
+/// | `group_by` (+ optional `metric`) | **groups** — value / count / sum / min / max |
+/// | none of the three | rows, with `page_size` = [`REPORT_DEFAULT_PAGE_SIZE`] |
+///
+/// `group_by` cannot be combined with `cursor` or `page_size`; `metric` needs
+/// `group_by` (and a numeric field); `cursor` cannot be combined with
+/// `page_size = 0`. A page can hold fewer rows than `page_size` for wide
+/// reports, so always follow the cursor until `has_more` is false; a short
+/// page is not the end.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReportParams {
+    /// Rows per page, 0–500. `0` = count mode.
+    pub page_size: Option<u32>,
+    /// Opaque cursor from the previous page (≤2,048 characters). Valid 24 h.
+    pub cursor: Option<String>,
+    /// Sort override.
+    pub sort: ReportSort,
+    /// Field to group by (groups mode).
+    pub group_by: Option<String>,
+    /// Numeric field to aggregate per group (`sum`/`min`/`max`).
+    pub metric: Option<String>,
+}
+
+impl ReportParams {
+    /// An empty parameter set (rows mode, first page, default page size).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set `page_size` (0–500; 0 = count mode).
+    #[must_use]
+    pub fn page_size(mut self, v: Option<u32>) -> Self {
+        self.page_size = v;
+        self
+    }
+
+    /// Set the continuation `cursor`.
+    #[must_use]
+    pub fn cursor(mut self, v: Option<String>) -> Self {
+        self.cursor = v;
+        self
+    }
+
+    /// Set the sort override.
+    #[must_use]
+    pub fn sort(mut self, v: ReportSort) -> Self {
+        self.sort = v;
+        self
+    }
+
+    /// Set `group_by` (groups mode).
+    #[must_use]
+    pub fn group_by(mut self, v: Option<String>) -> Self {
+        self.group_by = v;
+        self
+    }
+
+    /// Set `metric` (requires `group_by`).
+    #[must_use]
+    pub fn metric(mut self, v: Option<String>) -> Self {
+        self.metric = v;
+        self
+    }
+}
+
+/// Validate `p` and build the report query string.
+///
+/// The result always carries at least one of `page_size`, `cursor` or
+/// `group_by`, because those are what select report mode — a query with none
+/// would be answered by the legacy route in a different shape. When the
+/// caller set none, `page_size` = [`REPORT_DEFAULT_PAGE_SIZE`] is sent.
+///
+/// # Errors
+/// [`CliError::Parse`] on an out-of-range page size, a blank or over-long
+/// cursor, a bad sort, or a combination the server refuses as
+/// `invalid_combination`.
+pub fn report_query(p: &ReportParams) -> Result<HashMap<String, String>, CliError> {
+    let mut params = HashMap::new();
+    if let Some(n) = p.page_size
+        && n > REPORT_PAGE_SIZE_MAX
+    {
+        return Err(CliError::Parse(format!(
+            "page_size must be between 0 and {REPORT_PAGE_SIZE_MAX} (got {n}); 0 returns the \
+             count only"
+        )));
+    }
+    if let Some(c) = &p.cursor {
+        if c.trim().is_empty() {
+            return Err(CliError::Parse(
+                "cursor must not be blank; omit it to start from page 1".to_owned(),
+            ));
+        }
+        if c.chars().count() > REPORT_CURSOR_MAX_CHARS {
+            return Err(CliError::Parse(format!(
+                "cursor is longer than {REPORT_CURSOR_MAX_CHARS} characters; pass the cursor \
+                 exactly as the previous page returned it"
+            )));
+        }
+        if p.page_size == Some(0) {
+            return Err(CliError::Parse(
+                "a cursor cannot be combined with page_size 0 (count mode has no pages)".to_owned(),
+            ));
+        }
+    }
+    if let Some(g) = &p.group_by {
+        if g.trim().is_empty() {
+            return Err(CliError::Parse("group_by must not be blank".to_owned()));
+        }
+        if p.cursor.is_some() || p.page_size.is_some() {
+            return Err(CliError::Parse(
+                "group_by cannot be combined with cursor or page_size: groups are computed \
+                 over the whole result in one response"
+                    .to_owned(),
+            ));
+        }
+    }
+    if let Some(m) = &p.metric {
+        if p.group_by.is_none() {
+            return Err(CliError::Parse(
+                "metric requires group_by (it aggregates a numeric field per group)".to_owned(),
+            ));
+        }
+        if m.trim().is_empty() {
+            return Err(CliError::Parse("metric must not be blank".to_owned()));
+        }
+    }
+    p.sort.encode_into(&mut params)?;
+
+    if let Some(n) = p.page_size {
+        params.insert("page_size".to_owned(), n.to_string());
+    }
+    if let Some(c) = &p.cursor {
+        params.insert("cursor".to_owned(), c.clone());
+    }
+    if let Some(g) = &p.group_by {
+        params.insert("group_by".to_owned(), g.clone());
+    }
+    if let Some(m) = &p.metric {
+        params.insert("metric".to_owned(), m.clone());
+    }
+    if p.page_size.is_none() && p.cursor.is_none() && p.group_by.is_none() {
+        params.insert("page_size".to_owned(), REPORT_DEFAULT_PAGE_SIZE.to_string());
+    }
+    Ok(params)
+}
+
+/// Run a saved filter in **report** mode and return one response.
+///
+/// `GET .../metadata/filters/{filter_id}/nodes/?page_size=…|cursor=…|group_by=…`
+///
+/// The response carries `mode` (`rows`, `count` or `groups`):
+///
+/// - **rows** — `columns[]`, `items[]` (`{id, name, size, updated, mimetype,
+///   type, parent_id, facts{…}}`), `count` (this page), `total` (exact, constant
+///   along a cursor chain), `cap`/`capped`, `cursor`/`has_more`,
+///   `evaluated_at`, `columns_skipped`, `scope`.
+/// - **count** — `total`, `cap`, `capped`, `evaluated_at`; no rows.
+/// - **groups** — `group`, `metric`, `items[]` of `{value, count, sum, min,
+///   max}`, `total`, `evaluated_at`.
+///
+/// Values are relayed untouched: integers beyond 2^53 arrive as strings.
+///
+/// A cursor refusal is a `406` whose `error.params.reason` is
+/// `cursor_invalid`, `cursor_expired`, `cursor_stale` or `cursor_mismatch`.
+/// Only `cursor_expired` and `cursor_stale` mean "start again from page 1";
+/// none of them is a reason to fall back to [`execute_filter`].
+///
+/// # Errors
+/// [`CliError::Parse`] when [`report_query`] rejects `params`; otherwise the
+/// server's refusal.
+pub async fn run_filter_report(
+    client: &ApiClient,
+    workspace_id: &str,
+    filter_id: &str,
+    params: &ReportParams,
+) -> Result<Value, CliError> {
+    let query = report_query(params)?;
+    get_filter_nodes(client, workspace_id, filter_id, &query)
+        .await
+        .map_err(map_filter_report_error)
+}
+
+/// The fact columns of a rows-mode report, as `(facts key, header)` pairs in
+/// display order.
+///
+/// Read from `columns[]` (entries whose `source` is not `builtin`); the header
+/// is the column's `label`, else its `field`, else its `key`. A header equal to
+/// a built-in column or an earlier header gets a ` (fact)` suffix, as the CSV
+/// export does. When a response carries no `columns[]`, the fact keys of the
+/// items are used in first-seen order.
+#[must_use]
+pub fn report_fact_columns(response: &Value) -> Vec<(String, String)> {
+    let non_blank = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let mut raw: Vec<(String, String)> = Vec::new();
+    if let Some(columns) = response.get("columns").and_then(Value::as_array) {
+        for col in columns {
+            if col.get("source").and_then(Value::as_str) == Some("builtin") {
+                continue;
+            }
+            let Some(key) = non_blank(col.get("key")).or_else(|| non_blank(col.get("field")))
+            else {
+                continue;
+            };
+            let header = non_blank(col.get("label"))
+                .or_else(|| non_blank(col.get("field")))
+                .unwrap_or_else(|| key.clone());
+            if !raw.iter().any(|(k, _)| *k == key) {
+                raw.push((key, header));
+            }
+        }
+    } else if let Some(items) = response.get("items").and_then(Value::as_array) {
+        for item in items {
+            if let Some(facts) = item.get("facts").and_then(Value::as_object) {
+                for key in facts.keys() {
+                    if !raw.iter().any(|(k, _)| k == key) {
+                        raw.push((key.clone(), key.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let mut used: Vec<String> = REPORT_BUILTIN_COLUMNS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    raw.into_iter()
+        .map(|(key, header)| {
+            let mut candidate = header.clone();
+            let mut n = 1;
+            while used.contains(&candidate) {
+                candidate = if n == 1 {
+                    format!("{header} (fact)")
+                } else {
+                    format!("{header} (fact {n})")
+                };
+                n += 1;
+            }
+            used.push(candidate.clone());
+            (key, candidate)
+        })
+        .collect()
+}
+
+/// A fact value as one display cell: a list of scalars is joined with `; `
+/// (as the export does), any other list or object becomes compact JSON, and a
+/// scalar is kept as-is — a large integer that arrived as a string stays a
+/// string.
+fn report_cell(value: &Value) -> Value {
+    fn scalar_text(v: &Value) -> Option<String> {
+        match v {
+            Value::Null => Some(String::new()),
+            Value::String(s) => Some(s.clone()),
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Array(_) | Value::Object(_) => None,
+        }
+    }
+    match value {
+        Value::Array(items) => {
+            let parts: Option<Vec<String>> = items.iter().map(scalar_text).collect();
+            Value::String(parts.map_or_else(|| value.to_string(), |p| p.join("; ")))
+        }
+        Value::Object(_) => Value::String(value.to_string()),
+        other => other.clone(),
+    }
+}
+
+/// Flatten a rows-mode report's `items[]` into one object per file, for table,
+/// CSV and markdown output.
+///
+/// Columns: `id`, `name`, `size`, `updated`, `mimetype`, then one column per
+/// fact in [`report_fact_columns`] order. A fact missing from an item is
+/// `null`. JSON output should relay the response itself instead.
+#[must_use]
+pub fn flatten_report_rows(response: &Value) -> Value {
+    let columns = report_fact_columns(response);
+    let rows = response
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let mut row = serde_json::Map::new();
+                    for builtin in REPORT_BUILTIN_COLUMNS {
+                        row.insert(
+                            (*builtin).to_owned(),
+                            item.get(*builtin).cloned().unwrap_or(Value::Null),
+                        );
+                    }
+                    let facts = item.get("facts");
+                    for (key, header) in &columns {
+                        let cell = facts
+                            .and_then(|f| f.get(key))
+                            .map_or(Value::Null, report_cell);
+                        row.insert(header.clone(), cell);
+                    }
+                    Value::Object(row)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::Array(rows)
+}
+
+/// Flatten a groups-mode report's `items[]` into `value | count | sum | min |
+/// max` rows (a list-valued group is joined with `; `).
+#[must_use]
+pub fn flatten_report_groups(response: &Value) -> Value {
+    let rows = response
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let mut row = serde_json::Map::new();
+                    for key in ["value", "count", "sum", "min", "max"] {
+                        let v = item.get(key).map_or(Value::Null, report_cell);
+                        row.insert(key.to_owned(), v);
+                    }
+                    Value::Object(row)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::Array(rows)
+}
+
+/// A report response reshaped for human-readable output: its status fields
+/// plus the flattened `items` (see [`flatten_report_rows`] /
+/// [`flatten_report_groups`]). `columns` and `scope` are dropped, as the
+/// server's own markdown rendering does; everything a reader needs to page on
+/// (`total`, `cap`, `capped`, `has_more`, `cursor`, `evaluated_at`) is kept.
+#[must_use]
+pub fn report_human_view(response: &Value) -> Value {
+    let mode = response
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("rows");
+    let mut view = serde_json::Map::new();
+    view.insert("mode".to_owned(), Value::String(mode.to_owned()));
+    let copy = |view: &mut serde_json::Map<String, Value>, keys: &[&str]| {
+        for key in keys {
+            if let Some(v) = response.get(*key) {
+                view.insert((*key).to_owned(), v.clone());
+            }
+        }
+    };
+    match mode {
+        "groups" => {
+            let field_of = |key: &str| {
+                response
+                    .get(key)
+                    .and_then(|g| g.get("field"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
+            view.insert("group_by".to_owned(), field_of("group"));
+            view.insert("metric".to_owned(), field_of("metric"));
+            copy(&mut view, &["total", "evaluated_at"]);
+            view.insert("items".to_owned(), flatten_report_groups(response));
+        }
+        "count" => {
+            copy(
+                &mut view,
+                &["total", "total_relation", "cap", "capped", "evaluated_at"],
+            );
+        }
+        _ => {
+            copy(
+                &mut view,
+                &[
+                    "count",
+                    "total",
+                    "total_relation",
+                    "cap",
+                    "capped",
+                    "has_more",
+                    "cursor",
+                    "evaluated_at",
+                ],
+            );
+            if let Some(skipped) = response
+                .get("columns_skipped")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+            {
+                let names: Vec<String> = skipped
+                    .iter()
+                    .map(|v| v.as_str().map_or_else(|| v.to_string(), ToOwned::to_owned))
+                    .collect();
+                view.insert(
+                    "columns_skipped".to_owned(),
+                    Value::String(names.join(", ")),
+                );
+            }
+            view.insert("items".to_owned(), flatten_report_rows(response));
+        }
+    }
+    Value::Object(view)
+}
+
+// ---------------------------------------------------------------------------
+// Report export
+// ---------------------------------------------------------------------------
+
+/// File format of a saved-filter report export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ReportExportFormat {
+    /// Comma-separated values (`text/csv`).
+    #[default]
+    Csv,
+    /// Tab-separated values (`text/tab-separated-values`).
+    Tsv,
+    /// One JSON object per line (`application/x-ndjson`).
+    Jsonl,
+}
+
+impl ReportExportFormat {
+    /// The `format` query value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Jsonl => "jsonl",
+        }
+    }
+
+    /// The only `Content-Type` media type accepted for this format.
+    #[must_use]
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Csv => "text/csv",
+            Self::Tsv => "text/tab-separated-values",
+            Self::Jsonl => "application/x-ndjson",
+        }
+    }
+
+    /// Parse `csv`, `tsv` or `jsonl` (case-insensitive).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "csv" => Some(Self::Csv),
+            "tsv" => Some(Self::Tsv),
+            "jsonl" => Some(Self::Jsonl),
+            _ => None,
+        }
+    }
+}
+
+/// What a verified report export contains, read from its completion trailer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReportExportSummary {
+    /// Data records written (CSV/TSV header excluded); equals the trailer's
+    /// `rows`.
+    pub rows: u64,
+    /// Files matched when the export began. Can differ from `rows`: a file
+    /// that stops matching mid-export is left out, and `capped` stops early.
+    pub total: u64,
+    /// More files matched than the plan's row cap allowed.
+    pub capped: bool,
+    /// Size of the saved file, trailer removed.
+    pub bytes: u64,
+}
+
+/// Why one export attempt failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReportExportError {
+    /// The download has no valid completion trailer, or the trailer disagrees
+    /// with the records in the file — the export did not finish.
+    #[error("the report export is incomplete ({0}); nothing was saved")]
+    Incomplete(String),
+    /// Any other failure (HTTP, API refusal, I/O).
+    #[error(transparent)]
+    Cli(#[from] CliError),
+}
+
+impl From<ReportExportError> for CliError {
+    fn from(e: ReportExportError) -> Self {
+        match e {
+            ReportExportError::Cli(c) => c,
+            incomplete @ ReportExportError::Incomplete(_) => Self::Parse(incomplete.to_string()),
+        }
+    }
+}
+
+/// One wait-and-retry of a report export, reported to the caller before it
+/// sleeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReportExportRetry {
+    /// The attempt about to be made (2 = first retry).
+    pub attempt: u32,
+    /// How long the export waits first.
+    pub wait: std::time::Duration,
+    /// Why: the server's reason (`export_in_progress`, `report_preparing`) or
+    /// a short description.
+    pub reason: String,
+}
+
+/// Most waits (`429`/`503`) a report export sits through before giving up.
+pub const REPORT_EXPORT_MAX_WAITS: u32 = 3;
+/// Longest single wait between report export attempts, whatever the server
+/// asks for.
+pub const REPORT_EXPORT_MAX_WAIT_SECS: u64 = 120;
+/// Wait used when a `429`/`503` names none.
+pub const REPORT_EXPORT_DEFAULT_WAIT_SECS: u64 = 30;
+/// Bytes read from the end of the file to find the trailer line.
+const REPORT_TRAILER_TAIL_BYTES: u64 = 8192;
+
+/// Export a saved filter's report to `output_path`.
+///
+/// `GET .../metadata/filters/{filter_id}/export/?format=csv|tsv|jsonl` plus
+/// the optional sort. The body is streamed to a sibling temp file, its
+/// completion trailer is checked against the records actually received and
+/// removed, and only then is the file moved onto `output_path`. A download
+/// without a valid trailer is incomplete; it never reaches `output_path` (any
+/// file already there is kept) and the whole export is retried once.
+///
+/// `429 export_in_progress` (the organization's export slots are full) and
+/// `503` (`report_preparing`, or a transient fault) are retried up to
+/// [`REPORT_EXPORT_MAX_WAITS`] times after the server's
+/// `retry_after_seconds` (or `Retry-After`), each wait capped at
+/// [`REPORT_EXPORT_MAX_WAIT_SECS`]. `on_retry` is called before every wait.
+///
+/// # Errors
+/// [`CliError::Parse`] for a bad sort or an export still incomplete after its
+/// retry; otherwise the server's refusal or a transport / I/O error.
+pub async fn export_filter_report<N>(
+    client: &ApiClient,
+    workspace_id: &str,
+    filter_id: &str,
+    format: ReportExportFormat,
+    sort: &ReportSort,
+    output_path: &std::path::Path,
+    mut on_retry: N,
+) -> Result<ReportExportSummary, CliError>
+where
+    N: FnMut(&ReportExportRetry),
+{
+    let mut params = HashMap::new();
+    sort.encode_into(&mut params)?;
+    params.insert("format".to_owned(), format.as_str().to_owned());
+    let mut query: Vec<(&str, &str)> = params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    query.sort_unstable();
+    let path = filter_export_path(workspace_id, filter_id);
+
+    let mut waits = 0u32;
+    let mut incomplete_retried = false;
+    let mut attempt = 1u32;
+    loop {
+        let result = client
+            .download_file_stream_verified(
+                &path,
+                &query,
+                output_path,
+                &[format.content_type()],
+                move |temp: &std::path::Path| verify_and_strip_report_trailer(temp, format),
+            )
+            .await;
+        let err = match result {
+            Ok(summary) => return Ok(summary),
+            Err(e) => e,
+        };
+        let (wait, reason) = match export_retry_decision(&err) {
+            Some(ExportRetryKind::Wait { secs, reason }) if waits < REPORT_EXPORT_MAX_WAITS => {
+                waits += 1;
+                (secs.min(REPORT_EXPORT_MAX_WAIT_SECS), reason)
+            }
+            Some(ExportRetryKind::Restart { reason }) if !incomplete_retried => {
+                incomplete_retried = true;
+                (0, reason)
+            }
+            _ => return Err(map_filter_report_error(err.into())),
+        };
+        attempt += 1;
+        let notice = ReportExportRetry {
+            attempt,
+            wait: std::time::Duration::from_secs(wait),
+            reason,
+        };
+        on_retry(&notice);
+        if wait > 0 {
+            tokio::time::sleep(notice.wait).await;
+        }
+    }
+}
+
+enum ExportRetryKind {
+    /// The server asked us to come back later.
+    Wait { secs: u64, reason: String },
+    /// The download did not finish; start the whole export again.
+    Restart { reason: String },
+}
+
+fn export_retry_decision(err: &ReportExportError) -> Option<ExportRetryKind> {
+    match err {
+        ReportExportError::Incomplete(why) => Some(ExportRetryKind::Restart {
+            reason: format!("incomplete download ({why})"),
+        }),
+        // A transport failure after the response started is a dropped stream.
+        ReportExportError::Cli(CliError::Http(_)) => Some(ExportRetryKind::Restart {
+            reason: "the connection dropped mid-download".to_owned(),
+        }),
+        ReportExportError::Cli(CliError::RateLimit { retry_after_secs }) => {
+            Some(ExportRetryKind::Wait {
+                secs: *retry_after_secs,
+                reason: "rate limited".to_owned(),
+            })
+        }
+        ReportExportError::Cli(CliError::Api(api)) if matches!(api.http_status, 429 | 503) => {
+            let secs = api
+                .details
+                .as_deref()
+                .and_then(|d| d.get("params"))
+                .and_then(|p| p.get("retry_after_seconds"))
+                .and_then(crate::error::json_u64)
+                .unwrap_or(REPORT_EXPORT_DEFAULT_WAIT_SECS);
+            let reason = api.field_reason().map_or_else(
+                || {
+                    if api.http_status == 429 {
+                        "too many requests".to_owned()
+                    } else {
+                        "temporarily unavailable".to_owned()
+                    }
+                },
+                ToOwned::to_owned,
+            );
+            Some(ExportRetryKind::Wait { secs, reason })
+        }
+        ReportExportError::Cli(_) => None,
+    }
+}
+
+/// The trailer a complete report export ends with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReportTrailer {
+    rows: u64,
+    total: u64,
+    capped: bool,
+}
+
+/// Check a downloaded report export's completion trailer and remove it.
+///
+/// CSV/TSV: the whole file is parsed as delimited records (a quoted cell
+/// spanning lines counts once). The final record must be exactly one field,
+/// `# complete; rows=N; total=T; capped=true|false`, standing on its own line
+/// right after a record terminator and ending the file (optionally followed
+/// by one line ending) — so a truncated download whose last open quoted cell
+/// happens to contain a trailer-shaped line is refused. Its `rows` must equal
+/// the records between the header row and the trailer.
+///
+/// JSONL: the file's last line is `{"_complete":true,"rows":N,"total":T,
+/// "capped":…}` and `rows` must equal the JSON values before it (one per
+/// line).
+///
+/// On success the file is truncated to end just before the trailer.
+///
+/// # Errors
+/// [`ReportExportError::Incomplete`] when the trailer is missing or malformed
+/// or its `rows` disagrees with the file; [`ReportExportError::Cli`] on I/O
+/// failure. The file is left as it was on error.
+pub fn verify_and_strip_report_trailer(
+    path: &std::path::Path,
+    format: ReportExportFormat,
+) -> Result<ReportExportSummary, ReportExportError> {
+    let io = |e: std::io::Error| ReportExportError::Cli(CliError::Io(e));
+
+    let len = std::fs::metadata(path).map_err(io)?.len();
+    if len == 0 {
+        return Err(ReportExportError::Incomplete(
+            "the download is empty".to_owned(),
+        ));
+    }
+    let (trailer, body_len, records) = match format {
+        ReportExportFormat::Csv => verify_delimited_export(path, len, b',')?,
+        ReportExportFormat::Tsv => verify_delimited_export(path, len, b'\t')?,
+        ReportExportFormat::Jsonl => {
+            let (trailer, body_len) = find_jsonl_trailer(path, len)?;
+            (trailer, body_len, count_jsonl_records(path, body_len)?)
+        }
+    };
+    if records != trailer.rows {
+        return Err(ReportExportError::Incomplete(format!(
+            "the trailer reports {} rows but the file holds {records}",
+            trailer.rows
+        )));
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(io)?;
+    file.set_len(body_len).map_err(io)?;
+    file.sync_all().map_err(io)?;
+    Ok(ReportExportSummary {
+        rows: trailer.rows,
+        total: trailer.total,
+        capped: trailer.capped,
+        bytes: body_len,
+    })
+}
+
+/// Find the JSONL trailer: the file's last line, optionally followed by one
+/// line ending. Returns the trailer and the byte offset it starts at.
+fn find_jsonl_trailer(
+    path: &std::path::Path,
+    len: u64,
+) -> Result<(ReportTrailer, u64), ReportExportError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let io = |e: std::io::Error| ReportExportError::Cli(CliError::Io(e));
+    let missing = || ReportExportError::Incomplete("no completion trailer".to_owned());
+
+    let mut file = std::fs::File::open(path).map_err(io)?;
+    let offset = len.saturating_sub(REPORT_TRAILER_TAIL_BYTES);
+    file.seek(SeekFrom::Start(offset)).map_err(io)?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).map_err(io)?;
+
+    let mut end = tail.len();
+    if tail[..end].ends_with(b"\n") {
+        end -= 1;
+        if tail[..end].ends_with(b"\r") {
+            end -= 1;
+        }
+    }
+    let line_start_in_tail = match tail[..end].iter().rposition(|&b| b == b'\n') {
+        Some(i) => i + 1,
+        // The whole file is one line; otherwise the last line is longer than
+        // any trailer.
+        None if offset == 0 => 0,
+        None => return Err(missing()),
+    };
+    let line = std::str::from_utf8(&tail[line_start_in_tail..end]).map_err(|_| missing())?;
+    let trailer = parse_jsonl_trailer(line).ok_or_else(missing)?;
+    Ok((trailer, offset + line_start_in_tail as u64))
+}
+
+/// Parse a whole CSV/TSV export and check its trailer record. Returns the
+/// trailer, the byte offset the trailer starts at, and the data records
+/// between the header row and the trailer.
+fn verify_delimited_export(
+    path: &std::path::Path,
+    len: u64,
+    delimiter: u8,
+) -> Result<(ReportTrailer, u64, u64), ReportExportError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let io = |e: std::io::Error| ReportExportError::Cli(CliError::Io(e));
+    let missing = || ReportExportError::Incomplete("no completion trailer".to_owned());
+
+    let file = std::fs::File::open(path).map_err(io)?;
+    // No comment character: the trailer must parse as an ordinary record.
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(delimiter)
+        .comment(None)
+        .from_reader(std::io::BufReader::new(file));
+    let mut current = csv::ByteRecord::new();
+    let mut last = csv::ByteRecord::new();
+    let mut count: u64 = 0;
+    loop {
+        match reader.read_byte_record(&mut current) {
+            Ok(true) => {
+                std::mem::swap(&mut current, &mut last);
+                count += 1;
+            }
+            Ok(false) => break,
+            // A local read failure is a disk problem, not a partial download:
+            // surface it as I/O instead of triggering a re-download.
+            Err(e) if e.is_io_error() => {
+                return Err(match e.into_kind() {
+                    csv::ErrorKind::Io(io_err) => ReportExportError::Cli(CliError::Io(io_err)),
+                    _ => missing(),
+                });
+            }
+            Err(e) => {
+                return Err(ReportExportError::Incomplete(format!(
+                    "the file could not be parsed: {e}"
+                )));
+            }
+        }
+    }
+    if count == 0 || last.len() != 1 {
+        return Err(missing());
+    }
+    let field = std::str::from_utf8(&last[0]).map_err(|_| missing())?;
+    let trailer = parse_delimited_trailer(field).ok_or_else(missing)?;
+    let record_start = last
+        .position()
+        .map(csv::Position::byte)
+        .ok_or_else(missing)?;
+
+    // The parser's record start may sit on the line ending that closed the
+    // previous record; the trailer text itself begins after it. From there
+    // the raw bytes must be exactly the trailer plus at most one line ending:
+    // that rules out a trailer-shaped line inside a quoted cell (the record
+    // would then start at the cell's opening quote, not at `#`) and anything
+    // after the trailer.
+    if len - record_start > REPORT_TRAILER_TAIL_BYTES {
+        return Err(missing());
+    }
+    let mut file = std::fs::File::open(path).map_err(io)?;
+    let probe_from = record_start.saturating_sub(1);
+    file.seek(SeekFrom::Start(probe_from)).map_err(io)?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(io)?;
+    let skip_prev = usize::from(record_start > 0);
+    let leading = raw[skip_prev..]
+        .iter()
+        .take_while(|&&b| b == b'\n' || b == b'\r')
+        .count();
+    let text_start = skip_prev + leading;
+    // The byte before the trailer text must be a record terminator (or the
+    // trailer is the first byte of the file).
+    if text_start > 0 && !matches!(raw[text_start - 1], b'\n' | b'\r') {
+        return Err(missing());
+    }
+    let mut text = &raw[text_start..];
+    if let Some(rest) = text.strip_suffix(b"\n") {
+        text = rest.strip_suffix(b"\r").unwrap_or(rest);
+    }
+    if text != field.as_bytes() {
+        return Err(missing());
+    }
+    let body_len = probe_from + text_start as u64;
+
+    if count < 2 {
+        return Err(ReportExportError::Incomplete(
+            "the file has no header row".to_owned(),
+        ));
+    }
+    Ok((trailer, body_len, count - 2))
+}
+
+/// Parse `# complete; rows=N; total=T; capped=true|false` strictly: exactly
+/// these three keys, in this order, each once, with nothing after them.
+fn parse_delimited_trailer(line: &str) -> Option<ReportTrailer> {
+    let rest = line.strip_prefix("# complete;")?;
+    let mut parts = rest.split(';').map(str::trim);
+    let rows = trailer_value(parts.next(), "rows")?.parse::<u64>().ok()?;
+    let total = trailer_value(parts.next(), "total")?.parse::<u64>().ok()?;
+    let capped = match trailer_value(parts.next(), "capped")? {
+        "true" => true,
+        "false" => false,
+        _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ReportTrailer {
+        rows,
+        total,
+        capped,
+    })
+}
+
+/// The value of one `key=value` trailer segment, if `part` is that key.
+fn trailer_value<'a>(part: Option<&'a str>, key: &str) -> Option<&'a str> {
+    part?.strip_prefix(key)?.strip_prefix('=')
+}
+
+/// Parse `{"_complete":true,"rows":N,"total":T,"capped":…}`.
+fn parse_jsonl_trailer(line: &str) -> Option<ReportTrailer> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("_complete") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    Some(ReportTrailer {
+        rows: v.get("rows").and_then(crate::error::json_u64)?,
+        total: v.get("total").and_then(crate::error::json_u64)?,
+        capped: v.get("capped").and_then(Value::as_bool)?,
+    })
+}
+
+/// Count the records in the first `body_len` bytes of a JSONL export, checking
+/// each non-blank line is one JSON value.
+fn count_jsonl_records(path: &std::path::Path, body_len: u64) -> Result<u64, ReportExportError> {
+    use std::io::{BufRead as _, Read as _};
+
+    let file = std::fs::File::open(path).map_err(|e| ReportExportError::Cli(CliError::Io(e)))?;
+    let reader = std::io::BufReader::new(file.take(body_len));
+    let mut count: u64 = 0;
+    for (i, line) in reader.split(b'\n').enumerate() {
+        let line = line.map_err(|e| ReportExportError::Cli(CliError::Io(e)))?;
+        let line = line.strip_suffix(b"\r").unwrap_or(&line);
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err() {
+            return Err(ReportExportError::Incomplete(format!(
+                "line {} is not valid JSON",
+                i + 1
+            )));
+        }
+        count += 1;
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -2344,7 +3642,7 @@ mod tests {
             "projection": {"sort": {"field": "updated", "dir": "desc"}},
             "template_id": "mt_x", "created": "2026-04-27 16:37:29 UTC"
         });
-        let mut p = filter_params_from_existing(&existing);
+        let mut p = filter_params_from_existing(&existing).expect("full read carries a predicate");
         p.name = "Contracts (2026)".to_owned(); // the edit
 
         let body = filter_body(&p, false);
@@ -2369,18 +3667,61 @@ mod tests {
     }
 
     /// A `?output=terse` body omits `predicate` ENTIRELY (absent, not null).
-    /// Round-tripping one would send `[]` and convert the filter to match-all —
-    /// so the helper defaults to an empty array and the doc says read at `full`.
-    /// This pins the shape so the hazard is visible rather than surprising.
+    /// Rebuilding an update from one would send `[]` and convert the filter to
+    /// match-all, so the helper REFUSES it — while a present-but-empty `[]`
+    /// (a real match-all filter) still round-trips.
     #[test]
-    fn a_terse_filter_round_trip_yields_an_empty_predicate() {
+    fn a_terse_filter_round_trip_is_refused_but_an_empty_predicate_survives() {
         let terse = json!({"id": "f1", "name": "Contracts", "description": "d"});
-        let p = filter_params_from_existing(&terse);
-        assert_eq!(
-            p.predicate,
-            json!([]),
-            "a terse read has no predicate; the caller must read at full tier"
-        );
+        let err = filter_params_from_existing(&terse).expect_err("missing predicate must refuse");
+        assert!(err.to_string().contains("predicate"), "got: {err}");
+
+        let null_pred = json!({"id": "f1", "name": "Contracts", "predicate": null});
+        assert!(filter_params_from_existing(&null_pred).is_err());
+
+        let match_all = json!({"id": "f1", "name": "All", "predicate": []});
+        let p = filter_params_from_existing(&match_all).expect("[] is a real predicate");
+        assert_eq!(p.predicate, json!([]));
+    }
+
+    /// The whole projection is carried verbatim, including keys this client
+    /// does not interpret — a PUT without them would clear them.
+    #[test]
+    fn the_whole_projection_round_trips_with_unknown_keys() {
+        let existing = json!({
+            "name": "R", "predicate": [],
+            "projection": {
+                "columns": [{"field": "a", "width": 120}],
+                "layout": {"pinned": ["a"]},
+                "sort": {"axis": "fact", "field": "a", "dir": "desc"}
+            }
+        });
+        let p = filter_params_from_existing(&existing).expect("valid");
+        let body = filter_body(&p, false);
+        assert_eq!(body["projection"], existing["projection"]);
+    }
+
+    /// `contains` was removed from the operator set; it is refused with a
+    /// pointer to `includes`, and every documented operator passes.
+    #[test]
+    fn predicate_operators_are_checked_and_contains_points_to_includes() {
+        let with = |op: &str| FilterParams {
+            name: "ok".to_owned(),
+            predicate: json!([{"field": "signers", "operator": op, "value": "x"}]),
+            ..FilterParams::default()
+        };
+        let err = validate_filter_params(&with("contains")).expect_err("contains is refused");
+        assert!(err.to_string().contains("includes"), "got: {err}");
+        assert!(validate_filter_params(&with("like")).is_err());
+        for op in super::FILTER_OPERATORS {
+            assert!(validate_filter_params(&with(op)).is_ok(), "{op} must pass");
+        }
+        let no_field = FilterParams {
+            name: "ok".to_owned(),
+            predicate: json!([{"operator": "="}]),
+            ..FilterParams::default()
+        };
+        assert!(validate_filter_params(&no_field).is_err());
     }
 
     #[test]
@@ -3543,5 +4884,125 @@ mod tests {
         // wire even though the server will answer with 25.
         let q = eligible_query(&EligibleParams::new().page_size(Some(50)));
         assert_eq!(q.get("page_size").map(String::as_str), Some("50"));
+    }
+}
+
+#[cfg(test)]
+mod filter_hint_tests {
+    use super::{
+        HINT_FILTER_NAME_TAKEN, HINT_REPORT_CURSOR_INVALID, HINT_REPORT_CURSOR_MISMATCH,
+        HINT_REPORT_EXPORT_IN_PROGRESS, HINT_REPORT_FOLDER_NOT_FOUND,
+        HINT_REPORT_INVALID_COMBINATION, HINT_REPORT_PREPARING, HINT_REPORT_UNKNOWN_FIELD,
+        map_filter_report_error, map_filter_write_error,
+    };
+    use crate::error::{ApiError, CliError, HINT_PLAN_FEATURE_REQUIRED, HINT_PLAN_LIMIT};
+    use serde_json::json;
+
+    fn refusal(status: u16, code: u32, reason: Option<&str>) -> CliError {
+        let api = ApiError::new(code, None, "x".into(), status);
+        CliError::Api(match reason {
+            Some(r) => api.with_details(json!({ "params": { "reason": r } })),
+            None => api,
+        })
+    }
+
+    /// Each report reason resolves to its own hint on the report routes, and
+    /// the two restart-from-page-1 cursor reasons say so.
+    #[test]
+    fn report_reasons_resolve_to_report_hints() {
+        let hint = |status, reason| map_filter_report_error(refusal(status, 1, Some(reason)));
+        for reason in ["cursor_stale", "cursor_expired"] {
+            let h = hint(406, reason).suggestion().expect("hint");
+            assert!(h.contains("without --cursor"), "{reason}: {h}");
+        }
+        for (status, reason, expected) in [
+            (406, "cursor_invalid", HINT_REPORT_CURSOR_INVALID),
+            (406, "cursor_mismatch", HINT_REPORT_CURSOR_MISMATCH),
+            (406, "invalid_combination", HINT_REPORT_INVALID_COMBINATION),
+            (406, "folder_not_found", HINT_REPORT_FOLDER_NOT_FOUND),
+            (406, "unknown_field", HINT_REPORT_UNKNOWN_FIELD),
+            (503, "report_preparing", HINT_REPORT_PREPARING),
+            (429, "export_in_progress", HINT_REPORT_EXPORT_IN_PROGRESS),
+        ] {
+            assert_eq!(
+                hint(status, reason).suggestion(),
+                Some(expected),
+                "{reason}"
+            );
+        }
+        // A reason at an undocumented status keeps the shared handling.
+        assert!(matches!(hint(400, "cursor_invalid"), CliError::Api(_)));
+        // The shared plan hint still fires.
+        assert_eq!(
+            hint(402, "plan_required").suggestion(),
+            Some(HINT_PLAN_FEATURE_REQUIRED)
+        );
+        // The rendered error names the reason too.
+        let shown = hint(406, "cursor_stale").to_string();
+        assert!(shown.contains("cursor_stale"), "{shown}");
+    }
+
+    /// `unknown_field` comes from the sort, group-by or metric option; an
+    /// invalid predicate is a reasonless 406, so the hint must not blame it.
+    #[test]
+    fn unknown_field_hint_does_not_blame_the_predicate() {
+        assert!(!HINT_REPORT_UNKNOWN_FIELD.contains("predicate"));
+    }
+
+    /// The saved-filter plan limit answers 401 with code 1680 on create. It is
+    /// a quota, so the hint must not send the user to sign in again.
+    #[test]
+    fn plan_limit_on_create_keeps_the_plan_limit_hint() {
+        let err = map_filter_write_error(refusal(401, 1680, Some("plan_limit")));
+        let hint = err.suggestion().expect("hint");
+        assert_eq!(hint, HINT_PLAN_LIMIT);
+        assert!(!hint.contains("auth login"), "{hint}");
+    }
+
+    /// A 409 on create / update is the duplicate name; on a report it is not
+    /// re-hinted.
+    #[test]
+    fn duplicate_name_409_is_rehinted_on_writes_only() {
+        let err = map_filter_write_error(refusal(409, 1, None));
+        assert_eq!(err.suggestion(), Some(HINT_FILTER_NAME_TAKEN));
+        assert!(HINT_FILTER_NAME_TAKEN.contains("--name"));
+        assert!(matches!(
+            map_filter_report_error(refusal(409, 1, None)),
+            CliError::Api(_)
+        ));
+        // Non-API errors pass through.
+        assert!(matches!(
+            map_filter_write_error(CliError::Parse("x".into())),
+            CliError::Parse(_)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod trailer_grammar_tests {
+    use super::{ReportTrailer, parse_delimited_trailer};
+
+    #[test]
+    fn delimited_trailer_is_parsed_strictly() {
+        assert_eq!(
+            parse_delimited_trailer("# complete; rows=19; total=20; capped=true"),
+            Some(ReportTrailer {
+                rows: 19,
+                total: 20,
+                capped: true
+            })
+        );
+        for bad in [
+            "# complete; rows=0; total=0; capped=false; garbage",
+            "# complete; rows=0; total=0; capped=false; rows=5",
+            "# complete; total=0; rows=0; capped=false",
+            "# complete; rows=0; total=0",
+            "# complete; rows=0; rows=0; total=0; capped=false",
+            "# complete; rows=x; total=0; capped=false",
+            "# complete; rows=0; total=0; capped=maybe",
+            "# done; rows=0; total=0; capped=false",
+        ] {
+            assert_eq!(parse_delimited_trailer(bad), None, "{bad}");
+        }
     }
 }

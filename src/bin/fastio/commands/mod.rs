@@ -410,6 +410,8 @@ pub mod import;
 pub mod intents;
 /// Workspace invitation commands.
 pub mod invitation;
+/// Workspace Knowledge Map commands.
+pub mod knowledge;
 /// File locking commands.
 pub mod lock;
 /// Organization and workspace member commands.

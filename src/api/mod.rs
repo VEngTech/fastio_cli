@@ -31,6 +31,8 @@ pub mod import;
 pub mod intents;
 /// Workspace invitation endpoints.
 pub mod invitation;
+/// Workspace Knowledge Map endpoints (map, shelves, shelf files).
+pub mod knowledge;
 /// File locking endpoints.
 pub mod locking;
 /// Organization and workspace member endpoints.

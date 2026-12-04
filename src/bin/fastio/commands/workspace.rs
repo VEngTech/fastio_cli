@@ -59,6 +59,8 @@ pub enum WorkspaceCommand {
         deep_indexing: Option<bool>,
         /// Toggle automatic metadata extraction (opt-out under Deep Indexing).
         metadata_extraction: Option<bool>,
+        /// Toggle the Workspace Knowledge Map.
+        knowledge: Option<bool>,
         /// Who can self-join the workspace (permission phrase).
         perm_join: Option<String>,
         /// Who can manage members (permission phrase).
@@ -138,6 +140,7 @@ pub async fn execute(command: &WorkspaceCommand, ctx: &CommandContext<'_>) -> Re
             folder_name,
             deep_indexing,
             metadata_extraction,
+            knowledge,
             perm_join,
             perm_member_manage,
             background_color1,
@@ -153,6 +156,7 @@ pub async fn execute(command: &WorkspaceCommand, ctx: &CommandContext<'_>) -> Re
                     folder_name: folder_name.as_deref(),
                     deep_indexing: *deep_indexing,
                     metadata_extraction: *metadata_extraction,
+                    knowledge: *knowledge,
                     perm_join: perm_join.as_deref(),
                     perm_member_manage: perm_member_manage.as_deref(),
                     background_color1: background_color1.as_deref(),
@@ -249,6 +253,8 @@ struct WorkspaceUpdate<'a> {
     deep_indexing: Option<bool>,
     /// Automatic metadata-extraction toggle (opt-out under Deep Indexing).
     metadata_extraction: Option<bool>,
+    /// Workspace Knowledge Map toggle.
+    knowledge: Option<bool>,
     /// Who can self-join the workspace (permission phrase).
     perm_join: Option<&'a str>,
     /// Who can manage members (permission phrase).
@@ -269,6 +275,7 @@ impl WorkspaceUpdate<'_> {
             && self.folder_name.is_none()
             && self.deep_indexing.is_none()
             && self.metadata_extraction.is_none()
+            && self.knowledge.is_none()
             && self.perm_join.is_none()
             && self.perm_member_manage.is_none()
             && self.background_color1.is_none()
@@ -299,6 +306,9 @@ fn build_workspace_update_fields(u: &WorkspaceUpdate<'_>) -> HashMap<String, Str
     }
     if let Some(v) = u.metadata_extraction {
         fields.insert("metadata_extraction".to_owned(), v.to_string());
+    }
+    if let Some(v) = u.knowledge {
+        fields.insert(api::knowledge::KNOWLEDGE_FORM_KEY.to_owned(), v.to_string());
     }
     if let Some(v) = u.perm_join {
         fields.insert("perm_join".to_owned(), v.to_owned());
@@ -475,6 +485,27 @@ mod tests {
             fields.get("owner_defined").map(String::as_str),
             Some(r#"{"k":"v"}"#)
         );
+    }
+
+    #[test]
+    fn update_fields_carry_knowledge_as_a_string_switch() {
+        for (flag, wire) in [(true, "true"), (false, "false")] {
+            let u = WorkspaceUpdate {
+                knowledge: Some(flag),
+                ..WorkspaceUpdate::default()
+            };
+            assert!(!u.is_empty());
+            let fields = build_workspace_update_fields(&u);
+            assert_eq!(fields.get("knowledge").map(String::as_str), Some(wire));
+            assert_eq!(fields.len(), 1);
+            // The same form the `knowledge enable` / `disable` commands send.
+            assert_eq!(fields, api::knowledge::knowledge_update_fields(flag));
+        }
+        let rename = build_workspace_update_fields(&WorkspaceUpdate {
+            name: Some("n"),
+            ..WorkspaceUpdate::default()
+        });
+        assert!(!rename.contains_key("knowledge"));
     }
 
     #[test]
