@@ -373,6 +373,12 @@ impl PollPolicy {
         request_timeout: Duration::from_secs(30),
         min_read_window: Duration::from_secs(2),
     };
+
+    /// The delay after `delay`: doubled, capped at `max_delay`.
+    #[must_use]
+    pub fn next_delay(self, delay: Duration) -> Duration {
+        (delay * 2).min(self.max_delay)
+    }
 }
 
 /// How a poll ended.
@@ -402,13 +408,39 @@ pub enum PollOutcome {
 /// to represent is an error, not a panic.
 pub async fn poll_export<F, Fut>(
     initial: Option<Value>,
-    mut fetch: F,
+    fetch: F,
     deadline: Duration,
     policy: PollPolicy,
 ) -> Result<PollOutcome, CliError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Value, CliError>>,
+{
+    poll_job(initial, fetch, deadline, policy, export_record, |r| {
+        export_state(r).is_terminal()
+    })
+    .await
+}
+
+/// Poll any asynchronous job until it finishes or `deadline` passes.
+///
+/// The engine behind [`poll_export`], shared with other job kinds: `record`
+/// finds the job record in a status payload and `is_terminal` says whether a
+/// record has finished. Pacing, bounds and outcomes are exactly as documented
+/// on [`poll_export`].
+pub async fn poll_job<F, Fut, R, T>(
+    initial: Option<Value>,
+    mut fetch: F,
+    deadline: Duration,
+    policy: PollPolicy,
+    record: R,
+    is_terminal: T,
+) -> Result<PollOutcome, CliError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Value, CliError>>,
+    R: Fn(&Value) -> Option<&Value>,
+    T: Fn(&Value) -> bool,
 {
     let end = tokio::time::Instant::now()
         .checked_add(deadline)
@@ -417,9 +449,9 @@ where
     let mut forced_read = initial.is_none() && deadline.is_zero();
     let mut last = initial;
 
-    if let Some(record) = &last {
-        if export_state(record).is_terminal() {
-            return Ok(PollOutcome::Finished(record.clone()));
+    if let Some(rec) = &last {
+        if is_terminal(rec) {
+            return Ok(PollOutcome::Finished(rec.clone()));
         }
         if !sleep_before_next(&mut delay, policy, end).await {
             return Ok(PollOutcome::DeadlineReached(last));
@@ -437,11 +469,11 @@ where
         forced_read = false;
         if let Ok(result) = tokio::time::timeout(bound, fetch()).await {
             let payload = result?;
-            if let Some(record) = export_record(&payload) {
-                if export_state(record).is_terminal() {
-                    return Ok(PollOutcome::Finished(record.clone()));
+            if let Some(rec) = record(&payload) {
+                if is_terminal(rec) {
+                    return Ok(PollOutcome::Finished(rec.clone()));
                 }
-                last = Some(record.clone());
+                last = Some(rec.clone());
             }
         }
         if !sleep_before_next(&mut delay, policy, end).await {
@@ -465,7 +497,7 @@ async fn sleep_before_next(
         return false;
     }
     tokio::time::sleep(wait).await;
-    *delay = (*delay * 2).min(policy.max_delay);
+    *delay = policy.next_delay(*delay);
     true
 }
 

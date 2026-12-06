@@ -1044,7 +1044,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ("query", "Search query", false),
             (
                 "search_in",
-                "Where to search (search): filename | content | both (default both). Scopes the FILES bucket only — the other result buckets ignore it. filename is literal, pattern-driven name matching; content searches the AI summary plus semantic index, not raw file text.",
+                "Where to search (search): filename | content | both (default both). Scopes the FILES bucket only — the other result buckets ignore it. filename is literal, pattern-driven name matching; content matches the AI summary, the semantic index and, with Deep Indexing on, the exact text of indexed documents (phrase match, ignoring case and whitespace).",
                 false,
             ),
             (
@@ -1191,7 +1191,7 @@ const TOOL_DEFS: &[ToolDef] = &[
                       10 files against one question in a single call. To quote a passage: search with \
                       output=standard, take the hit's best_chunk.position P, then call content with \
                       chunk_from=P-1 and chunk_to=P+1. \
-                      search splits by target via search_in (filename | content | both): filename gives literal find-style matching with glob/prefix/contains/exact patterns over the whole name, while content searches the AI's summary and semantic index rather than raw file text. Each hit may carry best_chunk (position + indexed_version_id) naming the passage that matched — feed those to the 'content' action; when best_chunk.same_as_snippet is true its text is null at output=terse/standard, so read content_snippet instead. \
+                      search splits by target via search_in (filename | content | both): filename gives literal find-style matching with glob/prefix/contains/exact patterns over the whole name, while content matches the AI summary, the semantic index and, with Deep Indexing on, the exact text of indexed documents, so an exact phrase in a document (an invoice number, a quoted clause) is findable, ignoring case and whitespace. Each hit may carry best_chunk (position + indexed_version_id) naming the passage that matched — feed those to the 'content' action; when best_chunk.same_as_snippet is true its text is null at output=terse/standard, so read content_snippet instead. \
                       'transfer': do NOT re-issue it after a 5xx. A lost acknowledgement is \
                       indistinguishable from a failure here, so a repeat is a SECOND transfer, not \
                       a retry — and (reported by the platform 2026-08-26, not measured here) the \
@@ -1363,7 +1363,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "search_in",
-                "Where to search (search): filename | content | both (default both). filename matches the file's NAME literally and is the predictable, pattern-driven mode — use it for find/grep-style lookups. content searches the AI's understanding of the file (its generated summary plus semantic matches); it is NOT a raw-text grep and will not reliably locate a literal string inside a document.",
+                "Where to search (search): filename | content | both (default both). filename matches the file's NAME literally and is the predictable, pattern-driven mode — use it for find/grep-style lookups. content matches what is inside the file: its AI summary, its semantic index and, with Deep Indexing on, the exact text of its indexed documents, so an invoice number or a quoted clause inside a document is findable (exact phrase match, ignoring case and whitespace; applies to queries up to 256 characters after whitespace collapse). Read search_metadata.semantic_available for what a request actually got.",
                 false,
             ),
             (
@@ -1473,7 +1473,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "search_in",
-                "FILES BUCKET ONLY: filename | content | both (default both). filename is literal, pattern-driven name matching; content searches the AI summary plus semantic index, not raw file text. The metadata and comments buckets ignore this.",
+                "FILES BUCKET ONLY: filename | content | both (default both). filename is literal, pattern-driven name matching; content matches the AI summary, the semantic index and, with Deep Indexing on, the exact text of indexed documents (phrase match, ignoring case and whitespace). The metadata and comments buckets ignore this.",
                 false,
             ),
             (

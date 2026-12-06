@@ -1953,6 +1953,29 @@ impl ApiClient {
         path: &str,
         output_path: &std::path::Path,
     ) -> Result<u64, CliError> {
+        self.download_strict_inner(path, output_path, false).await
+    }
+
+    /// [`Self::download_file_stream_strict`] that never replaces an existing
+    /// file: the finished temp file is moved into place only if nothing is at
+    /// `output_path` by then, otherwise it is removed and the call fails with
+    /// an `AlreadyExists` I/O error.
+    pub async fn download_file_stream_strict_no_clobber(
+        &self,
+        path: &str,
+        output_path: &std::path::Path,
+    ) -> Result<u64, CliError> {
+        self.download_strict_inner(path, output_path, true).await
+    }
+
+    /// Shared body of the strict downloads; `no_clobber` picks how the temp
+    /// file is moved into place.
+    async fn download_strict_inner(
+        &self,
+        path: &str,
+        output_path: &std::path::Path,
+        no_clobber: bool,
+    ) -> Result<u64, CliError> {
         tracing::trace!(method = "GET", path, "api request (strict stream download)");
         let client = &self.no_redirect_streaming_client;
         let url = self.url(path);
@@ -1986,7 +2009,11 @@ impl ApiClient {
         let temp_path = Self::partial_path(output_path);
         let file = Self::create_temp(&temp_path).await?;
         let written = Self::stream_to_temp(resp, file).await;
-        Self::finalize_download(written, &temp_path, output_path).await
+        if no_clobber {
+            Self::finalize_download_no_clobber(written, &temp_path, output_path).await
+        } else {
+            Self::finalize_download(written, &temp_path, output_path).await
+        }
     }
 
     /// Stream a bearer-authenticated file GET to disk, accepting only the
@@ -2513,6 +2540,82 @@ impl ApiClient {
                 Err(e)
             }
         }
+    }
+
+    /// [`Self::finalize_download`] that never replaces an existing file.
+    ///
+    /// The temp file is hard-linked to `output_path`, which fails if anything
+    /// is already there, and then removed (a failure to remove it is logged as
+    /// a warning naming both paths). Where hard links are unsupported, the
+    /// bytes are copied into a file created with `create_new`, which also
+    /// refuses an existing file. On every failure the temp file is removed.
+    async fn finalize_download_no_clobber(
+        streamed: Result<u64, CliError>,
+        temp_path: &std::path::Path,
+        output_path: &std::path::Path,
+    ) -> Result<u64, CliError> {
+        let written = match streamed {
+            Ok(written) => written,
+            Err(e) => {
+                Self::remove_temp_or_warn(temp_path, output_path).await;
+                return Err(e);
+            }
+        };
+        match tokio::fs::hard_link(temp_path, output_path).await {
+            Ok(()) => {
+                Self::remove_temp_or_warn(temp_path, output_path).await;
+                Ok(written)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Self::remove_temp_or_warn(temp_path, output_path).await;
+                Err(CliError::Io(e))
+            }
+            Err(_) => {
+                let copied = Self::copy_into_new_file(temp_path, output_path).await;
+                Self::remove_temp_or_warn(temp_path, output_path).await;
+                copied.map(|()| written).map_err(CliError::Io)
+            }
+        }
+    }
+
+    /// Remove a download's temp file, logging a warning that names both
+    /// paths when that fails.
+    async fn remove_temp_or_warn(temp_path: &std::path::Path, output_path: &std::path::Path) {
+        if let Err(e) = tokio::fs::remove_file(temp_path).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                "could not remove the temporary file {} (download target {}): {e}",
+                temp_path.display(),
+                output_path.display()
+            );
+        }
+    }
+
+    /// Copy `temp_path` into a NEW file at `output_path` (`create_new`, so an
+    /// existing file is refused and left alone), then sync it. If the copy or
+    /// sync fails, the file this call created is removed. The temp file is
+    /// left for the caller.
+    async fn copy_into_new_file(
+        temp_path: &std::path::Path,
+        output_path: &std::path::Path,
+    ) -> std::io::Result<()> {
+        let mut dest = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output_path)
+            .await?;
+        let copied = async {
+            let mut src = tokio::fs::File::open(temp_path).await?;
+            tokio::io::copy(&mut src, &mut dest).await?;
+            dest.sync_all().await
+        }
+        .await;
+        if copied.is_err() {
+            drop(dest);
+            let _ = tokio::fs::remove_file(output_path).await;
+        }
+        copied
     }
 
     /// Portably move `temp` onto `dest`, replacing any existing `dest` WITHOUT
@@ -3696,17 +3799,29 @@ impl ApiClient {
             .and_then(|v| v.to_str().ok())
     }
 
-    /// Parse the rate-limit expiry header to estimate seconds until reset.
-    fn parse_rate_limit_expiry(resp: &reqwest::Response) -> u64 {
+    /// Parse the rate-limit expiry header to estimate seconds until reset;
+    /// `None` when the header is absent or not a number.
+    fn parse_rate_limit_expiry(resp: &reqwest::Response) -> Option<u64> {
         Self::rate_limit_header(resp, "x-ve-limit-expires", "X-Rate-Limit-Expiry")
             .and_then(|v| v.parse::<u64>().ok())
-            .map_or(60, |expiry_epoch| {
+            .map(|expiry_epoch| {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
                 expiry_epoch.saturating_sub(now)
             })
     }
+
+    /// A numeric `Retry-After` header (delta-seconds), if present.
+    fn parse_retry_after_header(resp: &reqwest::Response) -> Option<u64> {
+        resp.headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    }
+
+    /// Wait used when a 429 states none at all.
+    const RATE_LIMIT_DEFAULT_SECS: u64 = 60;
 
     /// Resolve how long to wait after a 429, **preferring the response BODY over
     /// the rate-limit headers**, and consuming the response to do it.
@@ -3729,7 +3844,8 @@ impl ApiClient {
     /// following that advice is refused four more times before the wait is
     /// actually over.
     ///
-    /// Order: body value → header value → the 60-second default.
+    /// Order: body `retry_after_seconds` → `x-ve-limit-expires` header → body
+    /// `retry_after` → numeric `Retry-After` header → the 60-second default.
     /// # Why the read is BOUNDED
     ///
     /// `resp.text().await` buffers the entire body, which is a hang: the
@@ -3797,8 +3913,14 @@ impl ApiClient {
     /// a streaming download, so a streaming response has no lockout identity to
     /// preserve and a credential to lose.
     async fn rate_limit_error(resp: reqwest::Response, allow_body_promotion: bool) -> CliError {
-        // Read the header BEFORE consuming the response for its body.
-        let header_secs = Self::parse_rate_limit_expiry(&resp);
+        // Read the headers BEFORE consuming the response for its body.
+        let expiry_secs = Self::parse_rate_limit_expiry(&resp);
+        let retry_after_header = Self::parse_retry_after_header(&resp);
+        let header_secs = expiry_secs
+            .filter(|s| *s > 0)
+            .or(retry_after_header)
+            .or(expiry_secs)
+            .unwrap_or(Self::RATE_LIMIT_DEFAULT_SECS);
         let fallback = |secs: u64| {
             Self::emit_rate_limit_error(secs);
             CliError::RateLimit {
@@ -3826,9 +3948,8 @@ impl ApiClient {
                 return CliError::Api(api);
             }
         }
-        let secs = json
-            .get("error")
-            .and_then(|e| e.get("params"))
+        let params = json.get("error").and_then(|e| e.get("params"));
+        let secs = params
             .and_then(|p| p.get("retry_after_seconds"))
             // SHARED coercion with `ApiError::param_u64` — see `error::json_u64`.
             // Previously this had its own weaker parse that failed OPEN to the
@@ -3837,7 +3958,17 @@ impl ApiClient {
             // "60 seconds for a 30-minute lockout" bug this function exists to
             // fix.
             .and_then(crate::error::json_u64)
-            .unwrap_or(header_secs);
+            // A past or zero expiry says nothing about the wait; it does not
+            // outrank the keys below (and is used only when none is stated).
+            .or(expiry_secs.filter(|s| *s > 0))
+            .or_else(|| {
+                params
+                    .and_then(|p| p.get("retry_after"))
+                    .and_then(crate::error::json_u64)
+            })
+            .or(retry_after_header)
+            .or(expiry_secs)
+            .unwrap_or(Self::RATE_LIMIT_DEFAULT_SECS);
         fallback(secs)
     }
 
@@ -5174,6 +5305,154 @@ mod tests {
             ),
             other => panic!("a non-lockout 429 must stay RateLimit: {other:?}"),
         }
+    }
+
+    /// Serve one 429 and return the wait the client derived from it.
+    async fn rate_limit_wait(body: &'static [u8], header: Option<&'static str>) -> u64 {
+        let addr = match header {
+            Some(h) => {
+                spawn_one_shot_server_with_header(
+                    "429 Too Many Requests",
+                    "application/json",
+                    body,
+                    h,
+                )
+                .await
+            }
+            None => spawn_one_shot_server("429 Too Many Requests", "application/json", body).await,
+        };
+        let client = ApiClient::new(&format!("http://{addr}"), Some("tok".to_owned()))
+            .expect("client builds");
+        match client.get::<serde_json::Value>("/some/path/").await {
+            Err(CliError::RateLimit { retry_after_secs }) => retry_after_secs,
+            other => panic!("expected RateLimit, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_reads_retry_after_param_and_header_before_the_default() {
+        // Body `retry_after` (the conversion endpoints' key), no headers.
+        let body = br#"{"result":false,"error":{"code":429,"text":"slow down","params":{"reason":"rate_limited","retry_after":42}}}"#;
+        assert_eq!(rate_limit_wait(body, None).await, 42);
+        // String-shaped value takes the shared coercion.
+        let body =
+            br#"{"result":false,"error":{"code":429,"text":"slow","params":{"retry_after":"17"}}}"#;
+        assert_eq!(rate_limit_wait(body, None).await, 17);
+        // Only a numeric Retry-After header.
+        let bare = br#"{"result":false,"error":{"code":429,"text":"slow down"}}"#;
+        assert_eq!(rate_limit_wait(bare, Some("Retry-After: 33")).await, 33);
+        // Body `retry_after` outranks the Retry-After header.
+        let body =
+            br#"{"result":false,"error":{"code":429,"text":"slow","params":{"retry_after":5}}}"#;
+        assert_eq!(rate_limit_wait(body, Some("Retry-After: 33")).await, 5);
+        // `retry_after_seconds` keeps first place.
+        let body = br#"{"result":false,"error":{"code":429,"text":"slow","params":{"retry_after_seconds":7,"retry_after":5}}}"#;
+        assert_eq!(rate_limit_wait(body, Some("Retry-After: 33")).await, 7);
+        // Nothing stated: the default.
+        assert_eq!(
+            rate_limit_wait(bare, None).await,
+            ApiClient::RATE_LIMIT_DEFAULT_SECS
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_expiry_header_still_outranks_retry_after() {
+        // A present x-ve-limit-expires keeps its place ahead of the new keys:
+        // a far-future epoch yields a huge wait, never the body's 5.
+        let body =
+            br#"{"result":false,"error":{"code":429,"text":"slow","params":{"retry_after":5}}}"#;
+        let secs = rate_limit_wait(body, Some("x-ve-limit-expires: 99999999999")).await;
+        assert!(secs > 1_000_000, "{secs}");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_past_expiry_does_not_outrank_retry_after() {
+        // An expiry epoch in the past derives a zero wait.
+        let body =
+            br#"{"result":false,"error":{"code":429,"text":"slow","params":{"retry_after":5}}}"#;
+        assert_eq!(
+            rate_limit_wait(body, Some("x-ve-limit-expires: 1")).await,
+            5
+        );
+        let bare = br#"{"result":false,"error":{"code":429,"text":"slow down"}}"#;
+        assert_eq!(
+            rate_limit_wait(bare, Some("x-ve-limit-expires: 1")).await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_into_new_file_refuses_an_existing_file_and_copies_otherwise() {
+        let dir = std::env::temp_dir().join(format!("fastio-dl-copy-{}", std::process::id()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let temp = dir.join("src.partial");
+        tokio::fs::write(&temp, b"payload")
+            .await
+            .expect("write temp");
+
+        let taken = dir.join("taken.bin");
+        tokio::fs::write(&taken, b"keep me").await.expect("write");
+        let err = ApiClient::copy_into_new_file(&temp, &taken)
+            .await
+            .expect_err("existing file refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(tokio::fs::read(&taken).await.expect("read"), b"keep me");
+
+        let fresh = dir.join("fresh.bin");
+        ApiClient::copy_into_new_file(&temp, &fresh)
+            .await
+            .expect("copied");
+        assert_eq!(tokio::fs::read(&fresh).await.expect("read"), b"payload");
+        assert!(
+            tokio::fs::metadata(&temp).await.is_ok(),
+            "temp left for caller"
+        );
+
+        // A copy that fails removes only the file it created.
+        let missing_src = dir.join("missing.partial");
+        let target = dir.join("target.bin");
+        assert!(
+            ApiClient::copy_into_new_file(&missing_src, &target)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::fs::metadata(&target).await.is_err(),
+            "partial removed"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn no_clobber_finalize_keeps_an_existing_file_and_cleans_the_temp() {
+        let dir = std::env::temp_dir().join(format!("fastio-dl-noclob-{}", std::process::id()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let output = dir.join("file.bin");
+        tokio::fs::write(&output, b"pre-existing")
+            .await
+            .expect("write output");
+        let temp = ApiClient::partial_path(&output);
+        tokio::fs::write(&temp, b"new").await.expect("write temp");
+        let res = ApiClient::finalize_download_no_clobber(Ok(3), &temp, &output).await;
+        assert!(
+            matches!(&res, Err(CliError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{res:?}"
+        );
+        assert_eq!(
+            tokio::fs::read(&output).await.expect("read"),
+            b"pre-existing"
+        );
+        assert!(tokio::fs::metadata(&temp).await.is_err(), "temp removed");
+
+        // And with nothing in the way, the file lands and the temp is gone.
+        let fresh = dir.join("fresh.bin");
+        let temp = ApiClient::partial_path(&fresh);
+        tokio::fs::write(&temp, b"bytes").await.expect("write temp");
+        let res = ApiClient::finalize_download_no_clobber(Ok(5), &temp, &fresh).await;
+        assert_eq!(res.expect("placed"), 5);
+        assert_eq!(tokio::fs::read(&fresh).await.expect("read"), b"bytes");
+        assert!(tokio::fs::metadata(&temp).await.is_err(), "temp removed");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
