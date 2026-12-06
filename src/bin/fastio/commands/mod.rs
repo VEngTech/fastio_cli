@@ -388,6 +388,8 @@ pub mod comment;
 pub mod configure;
 /// Shared confirmation gate for destructive commands (`--yes` / y/N prompt).
 pub mod confirm;
+/// File conversion commands.
+pub mod convert;
 /// Per-workspace dashboard (actionable card feed) commands.
 pub mod dashboard;
 /// File and folder download commands.

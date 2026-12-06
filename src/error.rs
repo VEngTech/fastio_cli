@@ -552,6 +552,25 @@ pub const HINT_EXPORT_DOWNLOAD_EXPIRED: &str =
 pub const HINT_EXPORT_IDEMPOTENCY_CONFLICT: &str = "An export with this request key was already started \
      with different options. Run the command again; each run uses a new key.";
 
+/// Conversion — `409` / `idempotency_conflict`: the same idempotency key
+/// arrived with different parameters (`params.conversion_id` names the
+/// original conversion). Not a lock or a stale read, so the generic `409`
+/// advice would mislead.
+pub const HINT_IDEMPOTENCY_CONFLICT: &str = "This idempotency key was already used with different \
+     parameters (`conversion_id` names that request). Repeat the original parameters to get it \
+     back, or use a new `--idempotency-key` (omit it to generate one per run).";
+
+/// Conversion — `imported_read_only` / `destination_denied`: the result
+/// cannot be saved where it was asked to go.
+pub const HINT_CONVERSION_DESTINATION: &str = "The result cannot be saved there. Use `--destination \
+     new_file` with `--parent` set to a folder you can write to, or `--destination download` \
+     (not available for video and audio).";
+
+/// Conversion — `conversion_download_expired` / `download_expired`: the
+/// download window has closed.
+pub const HINT_CONVERSION_DOWNLOAD_EXPIRED: &str =
+    "The converted file is no longer available for download. Run the conversion again.";
+
 /// Map a server `reason` to its recovery hint.
 ///
 /// The single place that knows the reason vocabulary. Unknown reasons return
@@ -615,6 +634,15 @@ fn reason_hint(reason: &str, http_status: u16) -> Option<&'static str> {
         ("export_rate_limited", _) => Some(HINT_EXPORT_RATE_LIMITED),
         ("export_download_expired", _) => Some(HINT_EXPORT_DOWNLOAD_EXPIRED),
         ("export_idempotency_conflict", _) => Some(HINT_EXPORT_IDEMPOTENCY_CONFLICT),
+        ("idempotency_conflict", 409) => Some(HINT_IDEMPOTENCY_CONFLICT),
+        // Emitted only by the conversion endpoints and failed conversions.
+        ("imported_read_only" | "destination_denied", _) => Some(HINT_CONVERSION_DESTINATION),
+        ("conversion_download_expired" | "download_expired", _) => {
+            Some(HINT_CONVERSION_DOWNLOAD_EXPIRED)
+        }
+        // Platform-wide (also the AI credit refusal, code 10713 / 402, which
+        // already resolved to this hint through its status).
+        ("credits_exhausted", _) => Some(HINT_SUBSCRIPTION_REQUIRED),
         ("plan_required", 402) => Some(HINT_PLAN_FEATURE_REQUIRED),
         ("plan_limit", 401) => Some(HINT_PLAN_LIMIT),
         _ => None,
@@ -4252,5 +4280,46 @@ mod tests {
         }
         assert!(HINT_EXPORT_TOO_LARGE_DROP_COMMENTS.contains("--comments none"));
         assert!(HINT_EXPORT_TOO_LARGE_DROP_COMMENTS.contains("--tracked-changes"));
+    }
+
+    #[test]
+    fn conversion_reasons_get_hints_on_any_status() {
+        let cases = [
+            (403, "imported_read_only", HINT_CONVERSION_DESTINATION),
+            (200, "destination_denied", HINT_CONVERSION_DESTINATION),
+            (
+                410,
+                "conversion_download_expired",
+                HINT_CONVERSION_DOWNLOAD_EXPIRED,
+            ),
+            (200, "download_expired", HINT_CONVERSION_DOWNLOAD_EXPIRED),
+            (200, "credits_exhausted", HINT_SUBSCRIPTION_REQUIRED),
+            (402, "credits_exhausted", HINT_SUBSCRIPTION_REQUIRED),
+        ];
+        for (status, reason, hint) in cases {
+            let err = ApiError::new(0, None, "x".to_owned(), status)
+                .with_details(serde_json::json!({ "params": { "reason": reason } }));
+            assert_eq!(err.suggestion(), Some(hint), "{status} {reason}");
+        }
+        // The AI credit refusal keeps the hint it had before.
+        let ai = ApiError::new(10713, None, "x".to_owned(), 402)
+            .with_details(serde_json::json!({ "params": { "reason": "credits_exhausted" } }));
+        assert_eq!(ai.suggestion(), Some(HINT_SUBSCRIPTION_REQUIRED));
+    }
+
+    #[test]
+    fn conversion_idempotency_conflict_gets_its_own_hint_not_the_generic_409() {
+        let err = with_params(
+            409,
+            &serde_json::json!({ "reason": "idempotency_conflict", "conversion_id": "x" }),
+        );
+        assert_eq!(err.suggestion(), Some(HINT_IDEMPOTENCY_CONFLICT));
+        assert!(HINT_IDEMPOTENCY_CONFLICT.contains("--idempotency-key"));
+        // Keyed on the documented status too: another status keeps its own advice.
+        let other = with_params(
+            400,
+            &serde_json::json!({ "reason": "idempotency_conflict" }),
+        );
+        assert_ne!(other.suggestion(), Some(HINT_IDEMPOTENCY_CONFLICT));
     }
 }

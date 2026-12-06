@@ -13,6 +13,8 @@ pub mod asset;
 pub mod auth;
 /// File and folder comment endpoints.
 pub mod comment;
+/// File conversion jobs: submit, status, and download.
+pub mod convert;
 /// Per-workspace Dashboard (actionable card feed) endpoints.
 pub mod dashboard;
 /// Download session endpoints.

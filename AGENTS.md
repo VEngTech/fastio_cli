@@ -735,6 +735,49 @@ given `output_path` and a finished `download`-destination export, it saves the
 file locally. A failed export is returned as an error result, with its record
 and hint. Neither action returns credentials or a download URL.
 
+## Converting files
+
+`fastio convert` converts a workspace file on the server. Subcommands:
+`rotate` (`--degrees 90|180|270`), `flip` (`--axis horizontal|vertical`),
+`image` (`--to jpg|png`), `to-pdf`, `pages` (`--action keep|remove|rotate`
+with `--pages SPEC`; `--degrees` only for rotate), `clip` (`--start S --end E`
+in seconds, at most 30 minutes, optional `--to`), and `media`
+(`--to mp4|m4a|wav|mp3`). The output format flag is `--to`; the global
+`--format` still controls how the command's own output is rendered.
+
+```bash
+# Keep pages 1-3 of a PDF and download the result
+fastio convert pages NODE_ID --workspace WS_ID --action keep --pages 1-3 --wait --output ./excerpt.pdf
+
+# Rotate an image as a new version (the default for rotate)
+fastio convert rotate NODE_ID --workspace WS_ID --degrees 90 --wait
+
+# Submit a document as a download and return at once, then collect it later
+fastio convert to-pdf NODE_ID --workspace WS_ID --destination download
+fastio convert status CONVERSION_ID
+fastio convert download CONVERSION_ID --output ./result.pdf
+
+# Video and audio results are saved in the workspace (never a download)
+fastio convert media NODE_ID --workspace WS_ID --to mp3 --wait
+```
+
+- `--destination new_file|new_version|download` (omit for the operation's
+  default), `--parent FOLDER_ID` (new files only), `--name NAME`,
+  `--idempotency-key KEY` (generated per run when omitted).
+- Video and audio (`clip`, `media`) never offer `download`; `to-pdf` cannot be
+  a `new_version`.
+- Without `--wait` the command prints the conversion and exits 0. With
+  `--wait` it polls (backing off to 5 s, or 10 s for video and audio) up to
+  `--timeout` (default 3600 s), then downloads a `download` result to
+  `--output` (default: the result's name in the current directory) or prints
+  where the result was saved. An existing file is never overwritten.
+- A failed conversion exits non-zero with its reason; on timeout the command
+  exits non-zero and prints the conversion id.
+- `pages` keep/remove is not redaction: images, fonts, attachments and
+  metadata shared with the remaining pages can still be in the result.
+- A successful conversion consumes credits; the `billing` field shows what it
+  used. Downloads stay available for 24 hours, to the requester only.
+
 ## File Shares
 
 `fastio fileshare` creates **durable, link-shareable views of a SINGLE workspace

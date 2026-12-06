@@ -176,6 +176,17 @@ pub enum Commands {
     /// export status <id>` picks it up later. Exported files are kept for 24
     /// hours.
     Export(ExportArgs),
+    /// Convert a workspace file on the server: rotate, flip or re-encode an
+    /// image, turn a document into a PDF, keep, remove or rotate PDF pages,
+    /// cut a clip from a video or audio file, or convert video and audio.
+    ///
+    /// Each conversion runs in the background. Without `--wait` the command
+    /// prints the conversion and returns; `fastio convert status <id>` checks
+    /// it later. With `--wait` it polls until the conversion finishes, then
+    /// downloads a `download` result or prints where the result was saved.
+    /// A successful conversion consumes credits.
+    #[command(subcommand)]
+    Convert(ConvertCommands),
     /// Activity events.
     #[command(subcommand)]
     Event(EventCommands),
@@ -362,9 +373,10 @@ pub enum Commands {
 pub struct SearchModeArgs {
     /// Where to search: filename, content, or both [default: both].
     ///
-    /// `content` searches the AI's understanding of the file (its generated
-    /// summary plus semantic matches) — it is NOT a raw-text grep. `filename`
-    /// is the literal, pattern-driven mode.
+    /// `content` matches what is inside a file: its AI summary, its semantic
+    /// index and, with Deep Indexing on, the exact text of its indexed
+    /// documents (phrase match, ignoring case and whitespace). `filename` is
+    /// the literal, pattern-driven mode.
     #[arg(
         long,
         value_parser = ["filename", "content", "both"],
@@ -3324,8 +3336,10 @@ pub enum FilesCommands {
     /// Search for files in a workspace or share by filename, contents, or both.
     ///
     /// Filename matching is literal and pattern-driven (see --name-match /
-    /// --glob). Content matching covers the AI-generated summary plus semantic
-    /// results; Deep Indexing gates the semantic half only, so previously
+    /// --glob). Content matching covers the AI-generated summary, semantic
+    /// results and, with Deep Indexing on, the exact text of indexed
+    /// documents, so an exact phrase in a document is findable. Deep
+    /// Indexing gates the semantic and exact-text channels only, so previously
     /// summarized files stay searchable with Deep Indexing off.
     ///
     /// This is the FLAT file list. For one query across files, metadata and
@@ -5226,6 +5240,184 @@ pub enum ExportCommands {
             value_parser = clap::value_parser!(u64).range(0..=EXPORT_MAX_TIMEOUT_SECS)
         )]
         timeout: u64,
+    },
+}
+
+// ─── Convert ────────────────────────────────────────────────────────────────
+
+/// Default `--timeout` for `fastio convert … --wait`: one hour, long enough
+/// for media conversions.
+pub const CONVERT_DEFAULT_TIMEOUT_SECS: u64 = 3600;
+
+/// Validate a rotation angle: 90, 180 or 270.
+fn parse_convert_degrees(value: &str) -> Result<u16, String> {
+    match value.trim().parse::<u16>() {
+        Ok(n) if fastio_cli::api::convert::ROTATE_DEGREES.contains(&n) => Ok(n),
+        _ => Err(format!("invalid degrees '{value}' (valid: 90, 180, 270)")),
+    }
+}
+
+/// Options shared by every `fastio convert` submit subcommand.
+#[derive(clap::Args, Debug)]
+pub struct ConvertCommon {
+    /// Node ID of the source file.
+    pub node_id: String,
+    /// Workspace ID.
+    #[arg(long)]
+    pub workspace: String,
+    /// Where the result goes: a new file, a new version of the source, or a
+    /// private download kept for 24 hours. Omit for the operation's default.
+    #[arg(
+        long,
+        value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::convert::DESTINATIONS)
+    )]
+    pub destination: Option<String>,
+    /// Folder for a `new_file` result (a folder node ID, or `root`). Default:
+    /// the source's folder.
+    #[arg(long, value_name = "FOLDER_ID")]
+    pub parent: Option<String>,
+    /// Result name without the extension (at most 200 characters). Ignored
+    /// for `new_version`, which keeps the source's name.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Idempotency key (1-128 of A-Z a-z 0-9 . _ : -). Repeating a request
+    /// with the same key returns the same conversion instead of starting
+    /// another. Generated per run when omitted (shown with `-v`).
+    #[arg(long, value_name = "KEY")]
+    pub idempotency_key: Option<String>,
+    /// Wait for the conversion to finish, then download a `download` result
+    /// or print where the result was saved.
+    #[arg(long)]
+    pub wait: bool,
+    /// With `--wait`: how long to wait, in seconds (at most 86400). On
+    /// timeout the command exits non-zero and prints the conversion ID.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = CONVERT_DEFAULT_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(0..=EXPORT_MAX_TIMEOUT_SECS)
+    )]
+    pub timeout: u64,
+    /// With `--wait`: save a `download` result to this path (default: the
+    /// result's name in the current directory). An existing file is never
+    /// overwritten.
+    #[arg(long, value_name = "PATH", requires = "wait")]
+    pub output: Option<std::path::PathBuf>,
+}
+
+/// `fastio convert` subcommands.
+#[derive(Subcommand, Debug)]
+#[non_exhaustive]
+pub enum ConvertCommands {
+    /// Rotate an image (jpg, png, webp, tiff, bmp). Default destination:
+    /// `new_version`.
+    Rotate {
+        #[command(flatten)]
+        common: ConvertCommon,
+        /// Clockwise rotation: 90, 180 or 270.
+        #[arg(long, value_parser = parse_convert_degrees)]
+        degrees: u16,
+    },
+    /// Flip an image horizontally or vertically. Default destination:
+    /// `new_version`.
+    Flip {
+        #[command(flatten)]
+        common: ConvertCommon,
+        /// Flip axis.
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::convert::FLIP_AXES)
+        )]
+        axis: String,
+    },
+    /// Re-encode an image as JPEG or PNG. Default destination: `new_file`.
+    Image {
+        #[command(flatten)]
+        common: ConvertCommon,
+        /// Output image format. (`--format` stays the output format of this
+        /// command's own result.)
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::convert::IMAGE_FORMATS)
+        )]
+        to: String,
+    },
+    /// Turn an office document, text, HTML, Markdown or CSV file into a PDF.
+    /// Default destination: `new_file`; `new_version` is not allowed.
+    #[command(name = "to-pdf")]
+    ToPdf {
+        #[command(flatten)]
+        common: ConvertCommon,
+    },
+    /// Keep, remove or rotate pages of a PDF. Default destination:
+    /// `download` for keep and remove, `new_version` for rotate.
+    ///
+    /// Keeping or removing pages is not a way to remove sensitive content:
+    /// resources the remaining pages share, such as images, fonts,
+    /// attachments and document metadata, may still be in the result.
+    Pages {
+        #[command(flatten)]
+        common: ConvertCommon,
+        /// `keep` or `remove` the listed pages, or `rotate` them (needs
+        /// `--degrees`). Keep and remove are not redaction: shared resources
+        /// such as images, fonts, attachments and metadata may remain.
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::convert::PAGE_ACTIONS)
+        )]
+        action: String,
+        /// Page spec: single pages, ranges and `N-` for page N to the end,
+        /// e.g. `1-3,7,10-` (at most 1024 characters).
+        #[arg(long, value_name = "SPEC")]
+        pages: String,
+        /// Clockwise rotation for `--action rotate`: 90, 180 or 270.
+        #[arg(long, value_parser = parse_convert_degrees)]
+        degrees: Option<u16>,
+    },
+    /// Cut a clip out of a video or audio file (at most 30 minutes).
+    /// Default destination: `new_file`; `download` is not allowed.
+    Clip {
+        #[command(flatten)]
+        common: ConvertCommon,
+        /// Clip start, in seconds into the source (decimals allowed).
+        #[arg(long, value_name = "SECONDS", allow_negative_numbers = true)]
+        start: f64,
+        /// Clip end, in seconds into the source (after `--start`).
+        #[arg(long, value_name = "SECONDS", allow_negative_numbers = true)]
+        end: f64,
+        /// Output format (default: mp4 for a video source, m4a for audio).
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::convert::MEDIA_FORMATS)
+        )]
+        to: Option<String>,
+    },
+    /// Convert a video or audio file to mp4, m4a, wav or mp3. Default
+    /// destination: `new_file`; `download` is not allowed.
+    Media {
+        #[command(flatten)]
+        common: ConvertCommon,
+        /// Output format: mp4 (video) or m4a, wav, mp3 (audio).
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::convert::MEDIA_FORMATS)
+        )]
+        to: String,
+    },
+    /// Show a conversion. A failed conversion exits non-zero with its reason.
+    Status {
+        /// Conversion ID.
+        conversion_id: String,
+    },
+    /// Download a succeeded `download` result. Only the user who requested
+    /// the conversion can download it, for 24 hours after it succeeds.
+    Download {
+        /// Conversion ID.
+        conversion_id: String,
+        /// Save to this path (default: the result's name in the current
+        /// directory). An existing file is never overwritten.
+        #[arg(long, value_name = "PATH")]
+        output: Option<std::path::PathBuf>,
     },
 }
 

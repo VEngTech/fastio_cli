@@ -230,7 +230,7 @@ async fn finish_succeeded(
 
 /// Refuse an `--output` that cannot be written before any request is made:
 /// a directory, or a path whose parent directory does not exist.
-fn check_output_path(path: &Path) -> Result<()> {
+pub(super) fn check_output_path(path: &Path) -> Result<()> {
     anyhow::ensure!(
         !path.is_dir(),
         "--output must be a file path, not a directory: {}",

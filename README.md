@@ -241,6 +241,7 @@ Pipelines that need machine-parseable output can opt back in with
 | `comment` | Comments, replies, reactions, attachments; thread `resolve` / `reopen` / `assign` / `unassign`; list filters `--status`, `--for-me`, `--kind`, `--include-suggestions`, `--threads`; `--quote` anchors to a passage of a note |
 | `suggestion` | Suggested edits on notes: `create` (`--quote` with `--replacement` or `--delete`), `list`, `reply`, `edit`, `withdraw`, `accept`, `reject`. `accept` rewrites the note and exits `5` when it can only be accepted in the editor |
 | `export` | Export a note to pdf, docx, odt, html, txt, or md (`--to`), with optional comments and tracked changes; download it (`--output`) or save a copy to the workspace (`--save-copy`); `export status` resumes a job |
+| `convert` | Server-side file conversion: `rotate`, `flip`, `image` (jpg/png), `to-pdf`, `pages` (keep/remove/rotate PDF pages), `clip` and `media` (video/audio); `--destination new_file\|new_version\|download`, `--wait` to poll and download; `convert status` / `convert download` resume a job |
 | `event` | Activity events, search, polling, org-wide storage change feed (`event changes`) |
 | `preview` | File preview URLs and transforms |
 | `asset` | Org/workspace/user asset management |

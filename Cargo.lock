@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "fastio-cli"
-version = "0.2.105"
+version = "0.2.106"
 dependencies = [
  "anyhow",
  "base64",

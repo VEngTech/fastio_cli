@@ -459,6 +459,7 @@ async fn dispatch(
         Commands::Comment(c) => commands::comment::execute(&map_comment_command(c), ctx).await,
         Commands::Suggestion(c) => commands::suggestion::execute(c, ctx).await,
         Commands::Export(c) => commands::export::execute(c, ctx).await,
+        Commands::Convert(c) => commands::convert::execute(c, ctx).await,
         Commands::Event(c) => commands::event::execute(&map_event_command(c), ctx).await,
         Commands::Dashboard(c) => commands::dashboard::execute(c, ctx).await,
         Commands::Knowledge(c) => commands::knowledge::execute(c, ctx).await,
