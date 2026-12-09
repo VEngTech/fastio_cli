@@ -2769,7 +2769,7 @@ pub enum MemberCommands {
         /// Workspace ID.
         #[arg(long)]
         workspace: String,
-        /// Permission role: admin, member, or guest.
+        /// Permission role: admin, member, guest (can add and edit files), or view (Viewer: read-only).
         #[arg(long)]
         role: Option<String>,
     },
@@ -2788,7 +2788,7 @@ pub enum MemberCommands {
         /// Workspace ID.
         #[arg(long)]
         workspace: String,
-        /// New role: admin, member, or guest.
+        /// New role: admin, member, guest (can add and edit files), or view (Viewer: read-only).
         #[arg(long)]
         role: String,
     },

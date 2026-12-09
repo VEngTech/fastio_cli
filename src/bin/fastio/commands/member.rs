@@ -9,7 +9,7 @@ use super::CommandContext;
 use fastio_cli::api;
 
 /// Known valid member roles.
-const VALID_ROLES: &[&str] = &["admin", "member", "guest"];
+const VALID_ROLES: &[&str] = &["admin", "member", "guest", "view"];
 
 /// Validate that an email address has a basic valid format.
 fn validate_email(email: &str) -> Result<()> {
@@ -182,4 +182,37 @@ async fn info(ctx: &CommandContext<'_>, workspace: &str, member_id: &str) -> Res
         .context("failed to get member details")?;
     ctx.output.render(&value)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_role;
+
+    #[test]
+    fn accepts_known_roles() {
+        for role in ["admin", "member", "guest", "view"] {
+            assert!(validate_role(role).is_ok(), "expected '{role}' to be valid");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_roles() {
+        for role in ["owner", "viewer", "", "VIEW"] {
+            assert!(
+                validate_role(role).is_err(),
+                "expected '{role}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejection_message_lists_view() {
+        let msg = validate_role("owner")
+            .expect_err("owner must be rejected")
+            .to_string();
+        assert!(
+            msg.contains("Valid roles: admin, member, guest, view"),
+            "message should list view: {msg}"
+        );
+    }
 }
