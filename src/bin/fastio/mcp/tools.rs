@@ -1965,7 +1965,11 @@ const TOOL_DEFS: &[ToolDef] = &[
             ("entity_id", "Workspace or share ID", false),
             ("member_id", "Member ID", false),
             ("email", "Member email (add)", false),
-            ("role", "Member role", false),
+            (
+                "role",
+                "Member role: admin, member, guest, or view. On a workspace, guest can add and edit files and view (Viewer) is read-only",
+                false,
+            ),
             ("invitation_key", "Invitation key (join-invitation)", false),
             (
                 "invitation_action",
