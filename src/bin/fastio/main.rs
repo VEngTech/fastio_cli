@@ -11,7 +11,7 @@ use clap::{CommandFactory, Parser};
 use colored::Colorize;
 
 use cli::{AuthCommands, Cli, Commands};
-use commands::ai::AiCommand;
+use commands::ai::{AiCommand, AttachmentAction};
 use commands::apps::AppsCommand;
 use commands::asset::AssetCommand;
 use commands::auth::{ApiKeyCommand, AuthCommand, LoginAccess, OauthCommand, TwoFaCommand};
@@ -2484,6 +2484,8 @@ fn map_ripley_command(cmd: cli::RipleyCommands) -> AiCommand {
             node_ids,
             folder_id,
             intelligence,
+            attach_local,
+            attachments,
             idempotency_key,
             effort,
         } => AiCommand::Chat {
@@ -2496,9 +2498,54 @@ fn map_ripley_command(cmd: cli::RipleyCommands) -> AiCommand {
             node_ids,
             folder_id,
             intelligence,
+            attach_local,
+            attachments,
             idempotency_key,
             effort,
         },
+        cli::RipleyCommands::Attachment(a) => AiCommand::Attachment(match a {
+            cli::RipleyAttachmentCommands::Claim {
+                workspace,
+                upload_id,
+            } => AttachmentAction::Claim {
+                workspace,
+                upload_id,
+            },
+            cli::RipleyAttachmentCommands::Remove {
+                workspace,
+                attachment_id,
+            } => AttachmentAction::Remove {
+                workspace,
+                attachment_id,
+            },
+            cli::RipleyAttachmentCommands::Promote {
+                workspace,
+                attachment_id,
+                parent,
+            } => AttachmentAction::Promote {
+                workspace,
+                attachment_id,
+                parent,
+            },
+            cli::RipleyAttachmentCommands::Download {
+                workspace,
+                attachment_id,
+                output,
+            } => AttachmentAction::Download {
+                workspace,
+                attachment_id,
+                output,
+            },
+            cli::RipleyAttachmentCommands::Link {
+                workspace,
+                attachment_id,
+                inline,
+            } => AttachmentAction::Link {
+                workspace,
+                attachment_id,
+                inline,
+            },
+        }),
         cli::RipleyCommands::History {
             workspace,
             chat_id,

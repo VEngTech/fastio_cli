@@ -47,6 +47,9 @@ pub struct ChatScope {
     /// Comma-separated file `nodeId:versionId` attachment pairs → FILE items in
     /// the SEPARATE `subjects` array (same item shape as a reference).
     pub files_attach: Option<String>,
+    /// Chat attachment ids (from [`claim_attachment`], NOT upload session ids)
+    /// → the workspace-only `uploads` array. See [`build_uploads`].
+    pub uploads: Vec<String>,
 }
 
 /// Optional create-time chat parameters beyond the required `type`/`question`.
@@ -185,6 +188,34 @@ fn apply_scope(form: &mut HashMap<String, String>, scope: &ChatScope) {
     if let Some(subjects) = build_subjects(scope) {
         form.insert("subjects".to_owned(), subjects);
     }
+    if let Some(uploads) = build_uploads(&scope.uploads) {
+        form.insert("uploads".to_owned(), uploads);
+    }
+}
+
+/// Build the `/ai/agent/` **`uploads`** field — chat attachments sent with the
+/// turn — as the JSON array `[{"upload_id":"<attachment id>"}]`.
+///
+/// The ids are attachment ids returned by [`claim_attachment`], not upload
+/// session ids. Entries are trimmed, empties skipped and duplicates dropped
+/// (first occurrence wins); `None` when nothing remains, so the field is
+/// omitted. Workspace chats only — a share chat rejects a non-empty array.
+#[must_use]
+pub fn build_uploads(attachment_ids: &[String]) -> Option<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut items: Vec<Value> = Vec::new();
+    for id in attachment_ids {
+        let id = id.trim();
+        if id.is_empty() || seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        items.push(serde_json::json!({ "upload_id": id }));
+    }
+    if items.is_empty() {
+        return None;
+    }
+    Some(serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_owned()))
 }
 
 /// Build a `/ai/agent/` structured reference array — the shared JSON shape used
@@ -721,6 +752,301 @@ fn agent_chat_path(
     ))
 }
 
+// ─── Chat attachments (workspace chats only) ────────────────────────────────
+//
+// A file from outside the workspace is uploaded with no storage destination
+// (see `crate::api::upload::UploadTarget::Unplaced`), claimed here as an unsent
+// draft attachment, then sent on a turn in the `uploads` array (see
+// [`build_uploads`]). Contract: "Chat Attachments (Uploaded Files)" in the
+// published API reference, https://api.fast.io/current/llms/full/.
+
+/// File extensions a chat attachment may have (compared case-insensitively).
+/// The server takes the type from the extension.
+pub const CHAT_ATTACHMENT_EXTENSIONS: [&str; 11] = [
+    "pdf", "png", "jpg", "jpeg", "gif", "webp", "txt", "md", "csv", "docx", "xlsx",
+];
+
+/// Largest chat attachment, in bytes (50 MB). The organization's own per-file
+/// upload limit can be lower; the server enforces that one.
+pub const CHAT_ATTACHMENT_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Most files one turn may carry. Attachments share this budget with
+/// workspace file references, so the server can still refuse a smaller set.
+pub const CHAT_ATTACHMENT_MAX_PER_TURN: usize = 20;
+
+/// How many files a turn carries toward the per-turn limit, as far as the
+/// client can tell: the distinct file node ids in `files_scope` and
+/// `files_attach`, the distinct attachment ids in `uploads`, and
+/// `extra_attachments` files not yet uploaded. Folder references are not
+/// counted (their contents are resolved by the server), so the server can
+/// still refuse a turn this count allows.
+#[must_use]
+pub fn turn_file_count(scope: &ChatScope, extra_attachments: usize) -> usize {
+    let mut files: Vec<&str> = Vec::new();
+    for csv in [scope.files_scope.as_deref(), scope.files_attach.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        for entry in csv.split(',') {
+            let node = entry.split_once(':').map_or(entry, |(n, _)| n).trim();
+            if !node.is_empty() && !files.contains(&node) {
+                files.push(node);
+            }
+        }
+    }
+    let mut uploads: Vec<&str> = Vec::new();
+    for id in &scope.uploads {
+        let id = id.trim();
+        if !id.is_empty() && !uploads.contains(&id) {
+            uploads.push(id);
+        }
+    }
+    files.len() + uploads.len() + extra_attachments
+}
+
+/// Check a local file's name and size against the chat attachment rules
+/// before anything is uploaded.
+///
+/// # Errors
+/// A user-facing message naming the rule the file breaks.
+pub fn check_chat_attachment(filename: &str, size: u64) -> Result<(), String> {
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::to_ascii_lowercase);
+    let allowed = ext
+        .as_deref()
+        .is_some_and(|e| CHAT_ATTACHMENT_EXTENSIONS.contains(&e));
+    if !allowed {
+        return Err(format!(
+            "{filename}: this file type cannot be attached to a chat. Allowed types: {}",
+            CHAT_ATTACHMENT_EXTENSIONS.join(", ")
+        ));
+    }
+    if size > CHAT_ATTACHMENT_MAX_BYTES {
+        return Err(format!(
+            "{filename}: {size} bytes is larger than the 50 MB chat attachment limit"
+        ));
+    }
+    Ok(())
+}
+
+/// `/workspace/{ws}/ai/agent/uploads/{attachment_id}/{suffix}`, or the bare
+/// collection path when `attachment_id` is `None`. Ids are trimmed, rejected
+/// when empty, and URL-encoded.
+fn attachment_path(
+    workspace_id: &str,
+    attachment_id: Option<&str>,
+    suffix: &str,
+) -> Result<String, CliError> {
+    let workspace_id = workspace_id.trim();
+    if workspace_id.is_empty() {
+        return Err(CliError::Parse("workspace id must not be empty".to_owned()));
+    }
+    let base = format!(
+        "/workspace/{}/ai/agent/uploads/",
+        urlencoding::encode(workspace_id)
+    );
+    let Some(id) = attachment_id else {
+        return Ok(base);
+    };
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(CliError::Parse(
+            "attachment id must not be empty".to_owned(),
+        ));
+    }
+    Ok(format!("{base}{}/{suffix}", urlencoding::encode(id)))
+}
+
+/// Recovery hint for a chat attachment error code.
+///
+/// Applied ONLY to responses from the attachment routes and to turns that
+/// actually sent `uploads`, so a six-digit code reused elsewhere by the
+/// platform cannot pick up this wording.
+#[must_use]
+pub fn chat_attachment_hint(code: u32) -> Option<&'static str> {
+    use crate::error as e;
+    match code {
+        187_126 => Some(e::HINT_ATTACHMENT_UPLOAD_NOT_FOUND),
+        113_755 => Some(e::HINT_ATTACHMENT_UPLOAD_NOT_COMPLETE),
+        154_078 => Some(e::HINT_ATTACHMENT_UPLOAD_HAS_DESTINATION),
+        194_751 => Some(e::HINT_ATTACHMENT_UPLOAD_WRONG_ORG),
+        119_410 => Some(e::HINT_ATTACHMENT_UPLOAD_EXPIRED),
+        183_587 => Some(e::HINT_ATTACHMENT_UPLOAD_TOO_LARGE_TO_CLAIM),
+        185_401 => Some(e::HINT_ATTACHMENT_TOO_LARGE),
+        165_586 => Some(e::HINT_ATTACHMENT_OVER_PLAN),
+        177_608 => Some(e::HINT_ATTACHMENT_TYPE),
+        118_953 => Some(e::HINT_ATTACHMENT_UNAVAILABLE),
+        105_884 => Some(e::HINT_ATTACHMENT_SEND_NOT_FOUND),
+        193_858 => Some(e::HINT_ATTACHMENT_OTHER_CHAT),
+        127_688 => Some(e::HINT_ATTACHMENT_TURN_LIMIT),
+        140_994 => Some(e::HINT_ATTACHMENT_REFERENCES),
+        196_878 => Some(e::HINT_ATTACHMENT_MALFORMED),
+        138_530 => Some(e::HINT_ATTACHMENT_LOAD_RETRY),
+        138_458 | 108_629 => Some(e::HINT_ATTACHMENT_CHANGED_DURING_SEND),
+        157_519 => Some(e::HINT_ATTACHMENT_SHARE_CHAT),
+        173_179 => Some(e::HINT_ATTACHMENT_NOT_FOUND),
+        164_095 => Some(e::HINT_ATTACHMENT_ALREADY_SENT),
+        110_152 | 171_351 | 135_510 | 122_250 => Some(e::HINT_ATTACHMENT_PROMOTE_DESTINATION),
+        _ => None,
+    }
+}
+
+/// Re-hint an attachment-route error with [`chat_attachment_hint`]; any other
+/// error passes through unchanged.
+#[must_use]
+pub fn map_chat_attachment_error(err: CliError) -> CliError {
+    match err {
+        CliError::Api(api) => match chat_attachment_hint(api.code) {
+            Some(hint) => CliError::MappedApi {
+                api,
+                hint: Some(hint),
+            },
+            None => CliError::Api(api),
+        },
+        other => other,
+    }
+}
+
+/// Claim a completed, destination-less upload session as a chat attachment
+/// (an unsent draft visible only to the caller). Idempotent per session.
+///
+/// `POST /workspace/{workspace_id}/ai/agent/uploads/` with form `upload_id`.
+/// Must run within about three minutes of the upload completing.
+pub async fn claim_attachment(
+    client: &ApiClient,
+    workspace_id: &str,
+    upload_id: &str,
+) -> Result<Value, CliError> {
+    let upload_id = upload_id.trim();
+    if upload_id.is_empty() {
+        return Err(CliError::Parse("upload id must not be empty".to_owned()));
+    }
+    let path = attachment_path(workspace_id, None, "")?;
+    let mut form = HashMap::new();
+    form.insert("upload_id".to_owned(), upload_id.to_owned());
+    client
+        .post(&path, &form)
+        .await
+        .map_err(map_chat_attachment_error)
+}
+
+/// The attachment id in a claim response (`attachment.id`).
+#[must_use]
+pub fn claimed_attachment_id(resp: &Value) -> Option<String> {
+    resp.get("attachment")
+        .or_else(|| resp.get("response").and_then(|r| r.get("attachment")))
+        .and_then(|a| a.get("id"))
+        .and_then(|id| match id {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+}
+
+/// Remove one of the caller's unsent draft attachments.
+///
+/// `DELETE /workspace/{workspace_id}/ai/agent/uploads/{attachment_id}/`
+pub async fn remove_attachment(
+    client: &ApiClient,
+    workspace_id: &str,
+    attachment_id: &str,
+) -> Result<Value, CliError> {
+    let path = attachment_path(workspace_id, Some(attachment_id), "")?;
+    client
+        .delete(&path)
+        .await
+        .map_err(map_chat_attachment_error)
+}
+
+/// Save a copy of an attachment into a workspace folder (`root` for the top
+/// level) as an ordinary file.
+///
+/// `POST /workspace/{workspace_id}/ai/agent/uploads/{attachment_id}/promote/`
+/// with form `parent_id`.
+///
+/// Not idempotent: every promote that reaches the server saves another copy
+/// (renamed on a name clash). So this is exactly one request on the wire — no
+/// retry and no redirect — and a transport failure, a 5xx or an unfollowed
+/// redirect leaves the outcome unknown to the caller.
+pub async fn promote_attachment(
+    client: &ApiClient,
+    workspace_id: &str,
+    attachment_id: &str,
+    parent_id: &str,
+) -> Result<Value, CliError> {
+    let parent_id = parent_id.trim();
+    if parent_id.is_empty() {
+        return Err(CliError::Parse(
+            "parent folder must not be empty".to_owned(),
+        ));
+    }
+    let path = attachment_path(workspace_id, Some(attachment_id), "promote/")?;
+    let mut form = HashMap::new();
+    form.insert("parent_id".to_owned(), parent_id.to_owned());
+    client
+        .post_once_no_redirect(&path, &form)
+        .await
+        .map_err(map_chat_attachment_error)
+}
+
+/// Download an attachment's bytes to `output_path`.
+///
+/// `GET /workspace/{workspace_id}/ai/agent/uploads/{attachment_id}/read/` with
+/// the bearer token, on a client that never follows a redirect and refuses a
+/// JSON body in place of the file. A failed download leaves no partial file,
+/// and an existing file at `output_path` is never replaced (an `AlreadyExists`
+/// I/O error instead).
+pub async fn download_attachment(
+    client: &ApiClient,
+    workspace_id: &str,
+    attachment_id: &str,
+    output_path: &std::path::Path,
+) -> Result<u64, CliError> {
+    let path = attachment_path(workspace_id, Some(attachment_id), "read/")?;
+    client
+        .download_file_stream_strict_no_clobber(&path, output_path)
+        .await
+        .map_err(map_chat_attachment_error)
+}
+
+/// Request a two-hour read token for an attachment, for a plain browser link.
+///
+/// `GET /workspace/{workspace_id}/ai/agent/uploads/{attachment_id}/requestread/`
+pub async fn request_attachment_read(
+    client: &ApiClient,
+    workspace_id: &str,
+    attachment_id: &str,
+) -> Result<Value, CliError> {
+    let path = attachment_path(workspace_id, Some(attachment_id), "requestread/")?;
+    client.get(&path).await.map_err(map_chat_attachment_error)
+}
+
+/// The browser link for an attachment read token: the `read/` route with
+/// `token` (and `inline=1` when asked) in the query string.
+///
+/// # Errors
+/// When either id is empty.
+pub fn attachment_read_url(
+    api_base: &str,
+    workspace_id: &str,
+    attachment_id: &str,
+    token: &str,
+    inline: bool,
+) -> Result<String, CliError> {
+    let path = attachment_path(workspace_id, Some(attachment_id), "read/")?;
+    let mut url = format!(
+        "{}{path}?token={}",
+        api_base.trim_end_matches('/'),
+        urlencoding::encode(token)
+    );
+    if inline {
+        url.push_str("&inline=1");
+    }
+    Ok(url)
+}
+
 // There is intentionally NO search builder in this module. Search is not an AI
 // endpoint: the unified grouped-bucket search (`api::search`, `/search/`) is
 // the primary surface, and `api::storage::search_files` is the flat
@@ -907,11 +1233,19 @@ pub fn turn_status(msg: &Value) -> String {
 /// locations probed by older clients do not exist on this contract, so a wait
 /// loop that reads only those renders an empty answer.
 ///
-/// The legacy locations are retained as fallbacks after `result.answer`.
+/// `result.answer` is an ordered array of content parts — text segments
+/// `{type: "text", value}` and inline reference pills
+/// `{type: "reference", reference_type, id, text}` — which are joined in order,
+/// each pill rendered as its display text. A plain-string `answer` (older
+/// deployments) is still accepted, and the legacy locations are retained as
+/// fallbacks after `result.answer`.
 #[must_use]
 pub fn extract_answer_text(msg_data: &Value, msg: &Value) -> String {
-    msg.get("result")
-        .and_then(|r| r.get("answer"))
+    let answer = msg.get("result").and_then(|r| r.get("answer"));
+    if let Some(parts) = answer.and_then(Value::as_array) {
+        return answer_parts_text(parts);
+    }
+    answer
         .and_then(Value::as_str)
         .or_else(|| msg_data.get("text").and_then(Value::as_str))
         .or_else(|| {
@@ -922,6 +1256,24 @@ pub fn extract_answer_text(msg_data: &Value, msg: &Value) -> String {
         .or_else(|| msg.get("text").and_then(Value::as_str))
         .unwrap_or_default()
         .to_owned()
+}
+
+/// Join `result.answer` content parts into plain text: a text segment
+/// contributes its `value`, a reference pill its display `text`, and any other
+/// part type is skipped.
+fn answer_parts_text(parts: &[Value]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        let piece = match part.get("type").and_then(Value::as_str) {
+            Some("text") => part.get("value").and_then(Value::as_str),
+            Some("reference") => part.get("text").and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(piece) = piece {
+            out.push_str(piece);
+        }
+    }
+    out
 }
 
 /// Whether the server marked the answer as truncated (`result.truncated`).
@@ -1229,6 +1581,26 @@ mod tests {
         assert_eq!(extract_answer_text(&json!({}), &both), "current");
     }
 
+    /// The current contract: `result.answer` is an array of content parts.
+    /// Text segments and reference pills join in order; unknown parts are
+    /// skipped rather than breaking the render.
+    #[test]
+    fn answer_content_parts_are_joined_in_order() {
+        let msg = json!({"result": {"answer": [
+            {"type": "text", "value": "See "},
+            {"type": "reference", "reference_type": 5, "id": "abc", "text": "report.pdf"},
+            {"type": "text", "value": " for details."},
+            {"type": "future_kind", "value": "ignored"}
+        ]}});
+        assert_eq!(
+            extract_answer_text(&json!({}), &msg),
+            "See report.pdf for details."
+        );
+        // An empty parts array is an empty answer, not a fallback to legacy.
+        let empty = json!({"result": {"answer": []}, "response": {"text": "legacy"}});
+        assert_eq!(extract_answer_text(&json!({}), &empty), "");
+    }
+
     #[test]
     fn clarification_from_top_level_object() {
         // The contract's `result.clarification = {type, question}` lands at the
@@ -1496,6 +1868,7 @@ mod tests {
                 files_scope: Some("n1:".to_owned()),
                 folders_scope: Some("f1:10".to_owned()),
                 files_attach: None,
+                uploads: Vec::new(),
             },
             idempotency_key: None,
             effort: None,
@@ -1633,6 +2006,7 @@ mod tests {
             files_scope: Some("  , ,".to_owned()),
             folders_scope: Some(String::new()),
             files_attach: Some("   ".to_owned()),
+            uploads: Vec::new(),
         };
         assert!(build_references(&scope).is_none());
     }
@@ -1644,6 +2018,7 @@ mod tests {
             files_scope: Some("f1:v1".to_owned()),
             folders_scope: Some("d1:3,d2".to_owned()),
             files_attach: Some("f2".to_owned()),
+            uploads: Vec::new(),
         };
         let refs: Value =
             serde_json::from_str(&build_references(&scope).expect("some")).expect("json");
@@ -1672,6 +2047,7 @@ mod tests {
             files_scope: Some("n1:v1".to_owned()),
             folders_scope: Some("d1".to_owned()),
             files_attach: None,
+            uploads: Vec::new(),
         };
         assert!(build_subjects(&scope_only_scope).is_none());
         let scope_attach = ChatScope {
@@ -1788,5 +2164,186 @@ mod tests {
         });
         let parsed = parse_cancel_response(body.clone()).expect("should parse");
         assert_eq!(parsed, body);
+    }
+
+    // ─── Chat attachments ───────────────────────────────────────────────────
+
+    #[test]
+    fn uploads_field_is_a_json_array_of_upload_id_objects() {
+        let ids = vec![
+            " at1 ".to_owned(),
+            "at2".to_owned(),
+            String::new(),
+            "at1".to_owned(),
+        ];
+        let raw = super::build_uploads(&ids).expect("some");
+        // Exact wire shape: only `upload_id`, trimmed, deduped, empties dropped.
+        assert_eq!(raw, r#"[{"upload_id":"at1"},{"upload_id":"at2"}]"#);
+        assert!(super::build_uploads(&[]).is_none());
+        assert!(super::build_uploads(&["  ".to_owned()]).is_none());
+    }
+
+    #[test]
+    fn apply_scope_adds_uploads_beside_references_and_subjects() {
+        let mut form = std::collections::HashMap::new();
+        let scope = ChatScope {
+            files_scope: Some("n1".to_owned()),
+            files_attach: Some("n2".to_owned()),
+            uploads: vec!["at9".to_owned()],
+            ..ChatScope::default()
+        };
+        super::apply_scope(&mut form, &scope);
+        assert!(form.contains_key("references"));
+        assert!(form.contains_key("subjects"));
+        assert_eq!(
+            form.get("uploads").map(String::as_str),
+            Some(r#"[{"upload_id":"at9"}]"#)
+        );
+
+        let mut form = std::collections::HashMap::new();
+        super::apply_scope(&mut form, &ChatScope::default());
+        assert!(!form.contains_key("uploads"), "no attachments → no field");
+    }
+
+    #[test]
+    fn chat_attachment_type_check_is_case_insensitive_and_strict() {
+        for ok in [
+            "a.pdf", "B.PDF", "c.Png", "d.jpg", "e.jpeg", "f.gif", "g.webp", "h.txt", "i.md",
+            "j.csv", "k.docx", "l.XLSX",
+        ] {
+            assert!(
+                super::check_chat_attachment(ok, 10).is_ok(),
+                "{ok} should be allowed"
+            );
+        }
+        for bad in [
+            "a.exe",
+            "b.doc",
+            "c.zip",
+            "noext",
+            "d.pdf.exe",
+            ".pdf",
+            "e.",
+        ] {
+            let err = super::check_chat_attachment(bad, 10).expect_err(bad);
+            assert!(err.contains("cannot be attached"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn chat_attachment_size_limit_is_50_mb_inclusive() {
+        let max = super::CHAT_ATTACHMENT_MAX_BYTES;
+        assert_eq!(max, 50 * 1024 * 1024);
+        assert!(super::check_chat_attachment("a.pdf", max).is_ok());
+        let err = super::check_chat_attachment("a.pdf", max + 1).expect_err("over the limit");
+        assert!(err.contains("50 MB"), "{err}");
+    }
+
+    #[test]
+    fn attachment_paths_are_encoded_and_reject_empty_ids() {
+        assert_eq!(
+            super::attachment_path("123", None, "").expect("ok"),
+            "/workspace/123/ai/agent/uploads/"
+        );
+        assert_eq!(
+            super::attachment_path(" 123 ", Some(" a/b "), "promote/").expect("ok"),
+            "/workspace/123/ai/agent/uploads/a%2Fb/promote/"
+        );
+        assert!(super::attachment_path("", None, "").is_err());
+        assert!(super::attachment_path("123", Some("  "), "read/").is_err());
+        assert_eq!(
+            super::attachment_read_url("http://h/api/", "1", "a", "t k", true).expect("ok"),
+            "http://h/api/workspace/1/ai/agent/uploads/a/read/?token=t%20k&inline=1"
+        );
+    }
+
+    #[test]
+    fn claimed_attachment_id_reads_wrapped_and_unwrapped_bodies() {
+        let flat = serde_json::json!({"attachment": {"id": "at1", "filename": "x.pdf"}});
+        let wrapped = serde_json::json!({"response": {"attachment": {"id": "at2"}}});
+        assert_eq!(super::claimed_attachment_id(&flat).as_deref(), Some("at1"));
+        assert_eq!(
+            super::claimed_attachment_id(&wrapped).as_deref(),
+            Some("at2")
+        );
+        assert!(super::claimed_attachment_id(&serde_json::json!({"attachment": {}})).is_none());
+    }
+
+    #[test]
+    fn turn_file_count_dedupes_files_and_attachments() {
+        let scope = ChatScope {
+            files_scope: Some("n1:v1, n2 ,,n1".to_owned()),
+            folders_scope: Some("d1,d2".to_owned()),
+            files_attach: Some("n2:v9,n3".to_owned()),
+            uploads: vec!["at1".to_owned(), " at1 ".to_owned(), "at2".to_owned()],
+        };
+        // n1, n2, n3 + at1, at2 + 4 local files; folders are not counted.
+        assert_eq!(super::turn_file_count(&scope, 4), 9);
+        assert_eq!(super::turn_file_count(&ChatScope::default(), 0), 0);
+    }
+
+    #[test]
+    fn claim_size_and_reference_codes_have_their_own_hints() {
+        use crate::error as e;
+        // 183587 is "too large to attach in one request", not an expiry.
+        assert_ne!(
+            super::chat_attachment_hint(183_587),
+            super::chat_attachment_hint(119_410)
+        );
+        // 140994 covers invalid references as well as the combined limit.
+        let hint = super::chat_attachment_hint(140_994).expect("hinted");
+        assert_eq!(hint, e::HINT_ATTACHMENT_REFERENCES);
+        for needle in ["malformed", "wrong node type", "20 files", "100 references"] {
+            assert!(hint.contains(needle), "{needle}: {hint}");
+        }
+        assert_ne!(hint, e::HINT_ATTACHMENT_TURN_LIMIT);
+    }
+
+    #[test]
+    fn attachment_errors_get_their_hint_and_others_pass_through() {
+        use crate::error::{ApiError, CliError};
+        let mapped = super::map_chat_attachment_error(CliError::Api(ApiError::new(
+            173_179,
+            None,
+            "not found".to_owned(),
+            404,
+        )));
+        assert_eq!(
+            mapped.suggestion(),
+            Some(crate::error::HINT_ATTACHMENT_NOT_FOUND)
+        );
+        for (code, hint) in [
+            (187_126, crate::error::HINT_ATTACHMENT_UPLOAD_NOT_FOUND),
+            (
+                154_078,
+                crate::error::HINT_ATTACHMENT_UPLOAD_HAS_DESTINATION,
+            ),
+            (119_410, crate::error::HINT_ATTACHMENT_UPLOAD_EXPIRED),
+            (185_401, crate::error::HINT_ATTACHMENT_TOO_LARGE),
+            (196_878, crate::error::HINT_ATTACHMENT_MALFORMED),
+            (105_884, crate::error::HINT_ATTACHMENT_SEND_NOT_FOUND),
+            (193_858, crate::error::HINT_ATTACHMENT_OTHER_CHAT),
+            (127_688, crate::error::HINT_ATTACHMENT_TURN_LIMIT),
+            (140_994, crate::error::HINT_ATTACHMENT_REFERENCES),
+            (
+                183_587,
+                crate::error::HINT_ATTACHMENT_UPLOAD_TOO_LARGE_TO_CLAIM,
+            ),
+            (138_530, crate::error::HINT_ATTACHMENT_LOAD_RETRY),
+            (138_458, crate::error::HINT_ATTACHMENT_CHANGED_DURING_SEND),
+            (108_629, crate::error::HINT_ATTACHMENT_CHANGED_DURING_SEND),
+        ] {
+            assert_eq!(super::chat_attachment_hint(code), Some(hint), "code {code}");
+        }
+        let other = super::map_chat_attachment_error(CliError::Api(ApiError::new(
+            1,
+            None,
+            "x".to_owned(),
+            404,
+        )));
+        assert!(
+            matches!(other, CliError::Api(_)),
+            "unrelated codes keep their own hint"
+        );
     }
 }

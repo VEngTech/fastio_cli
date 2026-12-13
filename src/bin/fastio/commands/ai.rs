@@ -7,6 +7,7 @@
 /// The clap group is `ripley` with a hidden `ai` back-compat alias; this
 /// module retains the `ai`-prefixed internal names for now — only the command
 /// surface was renamed, not the internal module layout.
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -17,6 +18,8 @@ use super::{PollAction, classify_poll_error};
 use fastio_cli::api;
 use fastio_cli::api::ai::{ChatCreateOptions, ChatScope};
 use fastio_cli::error::CliError;
+use fastio_cli::output::OutputFormat;
+use fastio_cli::output::table::labelled_line;
 
 /// Resolved scope/attachment flags for the `ask`/`chat` verbs, carried from
 /// the clap layer into the internal command enum.
@@ -192,11 +195,17 @@ pub enum AiCommand {
         folder_id: Option<String>,
         /// [deprecated] Enable enhanced intelligence for this query.
         intelligence: Option<bool>,
+        /// Local files to upload and send as chat attachments.
+        attach_local: Vec<PathBuf>,
+        /// Existing chat attachment ids to send with this message.
+        attachments: Vec<String>,
         /// Replay guard — reuse a previous turn's key instead of billing a new turn.
         idempotency_key: Option<String>,
         /// Reply effort (`normal` / `high`) for this turn.
         effort: Option<String>,
     },
+    /// Chat attachment management (workspace chats only).
+    Attachment(AttachmentAction),
     /// Get chat message history.
     History {
         /// Workspace ID.
@@ -217,6 +226,53 @@ pub enum AiCommand {
         profile_id: String,
         /// Chat ID.
         chat_id: String,
+    },
+}
+
+/// Chat attachment subcommands.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum AttachmentAction {
+    /// Claim a finished, destination-less upload as a draft attachment.
+    Claim {
+        /// Workspace ID.
+        workspace: String,
+        /// Upload session ID.
+        upload_id: String,
+    },
+    /// Remove an unsent draft attachment.
+    Remove {
+        /// Workspace ID.
+        workspace: String,
+        /// Attachment ID.
+        attachment_id: String,
+    },
+    /// Save a copy of an attachment into a workspace folder.
+    Promote {
+        /// Workspace ID.
+        workspace: String,
+        /// Attachment ID.
+        attachment_id: String,
+        /// Destination folder ID or `root`.
+        parent: String,
+    },
+    /// Download an attachment.
+    Download {
+        /// Workspace ID.
+        workspace: String,
+        /// Attachment ID.
+        attachment_id: String,
+        /// Output path (defaults to the attachment ID).
+        output: Option<PathBuf>,
+    },
+    /// Print a two-hour browser link to an attachment.
+    Link {
+        /// Workspace ID.
+        workspace: String,
+        /// Attachment ID.
+        attachment_id: String,
+        /// Ask for in-browser display instead of a download.
+        inline: bool,
     },
 }
 
@@ -356,6 +412,8 @@ pub async fn execute(command: &AiCommand, ctx: &CommandContext<'_>) -> Result<()
             node_ids,
             folder_id,
             intelligence,
+            attach_local,
+            attachments,
             idempotency_key,
             effort,
         } => {
@@ -371,6 +429,8 @@ pub async fn execute(command: &AiCommand, ctx: &CommandContext<'_>) -> Result<()
                     node_ids: node_ids.as_deref(),
                     folder_id: folder_id.as_deref(),
                     intelligence: *intelligence,
+                    attach_local,
+                    attachments,
                 },
                 &TurnFlags {
                     idempotency_key: idempotency_key.as_deref(),
@@ -379,6 +439,7 @@ pub async fn execute(command: &AiCommand, ctx: &CommandContext<'_>) -> Result<()
             )
             .await
         }
+        AiCommand::Attachment(action) => attachment(ctx, action).await,
         AiCommand::History {
             workspace,
             chat_id,
@@ -418,6 +479,8 @@ struct ChatFlags<'a> {
     node_ids: Option<&'a [String]>,
     folder_id: Option<&'a str>,
     intelligence: Option<bool>,
+    attach_local: &'a [PathBuf],
+    attachments: &'a [String],
 }
 
 /// Build a `files_scope` value from legacy `--node-ids` entries.
@@ -581,9 +644,20 @@ async fn chat(
         "workspace ID must not be empty"
     );
 
-    let scope = resolve_chat_scope(ctx.output.quiet, flags)?;
+    let mut scope = resolve_chat_scope(ctx.output.quiet, flags)?;
+    scope.uploads = check_attachment_ids(flags.attachments)?;
+    // Checked before anything is uploaded, so a bad file or an over-full turn
+    // fails fast.
+    let local_files = check_local_attachments(flags.attach_local)?;
+    check_turn_file_count(&scope, local_files.len())?;
 
     let client = ctx.build_client()?;
+
+    if !local_files.is_empty() {
+        let claimed = attach_local_files(ctx, &client, workspace, &local_files).await?;
+        scope.uploads.extend(claimed);
+    }
+    let sent_uploads = !scope.uploads.is_empty();
 
     // Minted HERE, not inside the API layer, so a failure can quote it back. A
     // key the caller never sees cannot be re-sent, and re-sending it is the
@@ -608,10 +682,11 @@ async fn chat(
         {
             Ok(v) => v,
             Err(e) => {
-                return Err(map_ai_send_error(
+                return Err(map_chat_send_error(
                     e,
                     "failed to send AI message",
                     &idempotency_key,
+                    sent_uploads,
                 ));
             }
         };
@@ -628,10 +703,11 @@ async fn chat(
             {
                 Ok(v) => v,
                 Err(e) => {
-                    return Err(map_ai_send_error(
+                    return Err(map_chat_send_error(
                         e,
                         "failed to create AI chat",
                         &idempotency_key,
+                        sent_uploads,
                     ));
                 }
             };
@@ -702,6 +778,342 @@ async fn chat(
              message_id={message_id}); re-check with \
              `fastio ripley message --workspace {workspace} {chat_id} {message_id}`"
         ))),
+    }
+}
+
+/// A local file that passed the chat attachment checks.
+#[derive(Debug)]
+struct LocalAttachment {
+    path: PathBuf,
+    filename: String,
+    size: u64,
+}
+
+/// The `--attachment` ids, trimmed; an empty id is refused.
+fn check_attachment_ids(ids: &[String]) -> Result<Vec<String>> {
+    ids.iter()
+        .map(|id| {
+            let id = id.trim();
+            anyhow::ensure!(!id.is_empty(), "`--attachment` must not be empty");
+            Ok(id.to_owned())
+        })
+        .collect()
+}
+
+/// Refuse a turn that would carry more than the per-turn file limit:
+/// `local` files still to upload, plus the `--attachment` ids and distinct
+/// workspace file references already in `scope` (see
+/// [`api::ai::turn_file_count`]).
+fn check_turn_file_count(scope: &ChatScope, local: usize) -> Result<()> {
+    let total = api::ai::turn_file_count(scope, local);
+    anyhow::ensure!(
+        total <= api::ai::CHAT_ATTACHMENT_MAX_PER_TURN,
+        "at most {} files can be sent with one message, counting attachments and workspace file \
+         references together ({total} given)",
+        api::ai::CHAT_ATTACHMENT_MAX_PER_TURN,
+    );
+    Ok(())
+}
+
+/// Check every `--attach-local` file (existence, name, type, size) before
+/// anything is uploaded.
+fn check_local_attachments(paths: &[PathBuf]) -> Result<Vec<LocalAttachment>> {
+    paths
+        .iter()
+        .map(|path| {
+            let meta = std::fs::metadata(path)
+                .with_context(|| format!("cannot attach {}", path.display()))?;
+            anyhow::ensure!(
+                meta.is_file(),
+                "cannot attach {}: not a file",
+                path.display()
+            );
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("cannot attach {}: invalid file name", path.display())
+                })?
+                .to_owned();
+            api::upload::validate_filename(&filename)
+                .map_err(|e| anyhow::anyhow!("cannot attach {}: {e}", path.display()))?;
+            api::ai::check_chat_attachment(&filename, meta.len()).map_err(anyhow::Error::msg)?;
+            Ok(LocalAttachment {
+                path: path.clone(),
+                filename,
+                size: meta.len(),
+            })
+        })
+        .collect()
+}
+
+/// The id of the organization that owns `workspace`.
+///
+/// Workspace details carry the organization's domain (`org_domain`), and the
+/// organization details route accepts a domain in place of the id.
+async fn workspace_org_id(
+    client: &fastio_cli::client::ApiClient,
+    workspace: &str,
+) -> Result<String> {
+    let details = api::workspace::get_workspace(client, workspace)
+        .await
+        .context("failed to read the workspace's organization")?;
+    let ws = details.get("workspace").unwrap_or(&details);
+    let domain = ws
+        .get("org_domain")
+        .and_then(Value::as_str)
+        .filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "workspace {workspace} does not report an owning organization; \
+                 chat attachments need one"
+            )
+        })?;
+    let org = api::org::get_org(client, domain.trim())
+        .await
+        .context("failed to read the workspace's organization")?;
+    org.get("org")
+        .unwrap_or(&org)
+        .get("id")
+        .and_then(json_id_to_string)
+        .ok_or_else(|| anyhow::anyhow!("organization details did not include an id"))
+}
+
+/// Upload each file with no destination, claim it, and return the attachment
+/// ids in order. The claim follows each upload immediately: a finished
+/// destination-less upload is only kept for about three minutes.
+///
+/// If any file fails, the drafts already claimed by THIS call are removed
+/// (best effort) and the original error is returned, naming any draft that
+/// could not be removed. Nothing has been sent at that point, so removing them
+/// is safe; once a send is attempted, nothing is removed automatically.
+async fn attach_local_files(
+    ctx: &CommandContext<'_>,
+    client: &fastio_cli::client::ApiClient,
+    workspace: &str,
+    files: &[LocalAttachment],
+) -> Result<Vec<String>> {
+    let org_id = workspace_org_id(client, workspace).await?;
+    let mut ids = Vec::with_capacity(files.len());
+    for file in files {
+        match attach_local_file(ctx, client, workspace, &org_id, file).await {
+            Ok(id) => {
+                if !ctx.output.quiet {
+                    eprintln!("Attached {} (attachment {id})", file.filename);
+                }
+                ids.push(id);
+            }
+            Err(err) => {
+                let unremoved = remove_drafts(&ids, |id| async move {
+                    api::ai::remove_attachment(client, workspace, &id)
+                        .await
+                        .map(|_| ())
+                })
+                .await;
+                return Err(with_unremoved_drafts(err, workspace, &unremoved));
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Upload one file with no destination and claim it; the attachment id.
+async fn attach_local_file(
+    ctx: &CommandContext<'_>,
+    client: &fastio_cli::client::ApiClient,
+    workspace: &str,
+    org_id: &str,
+    file: &LocalAttachment,
+) -> Result<String> {
+    let upload_id =
+        super::upload::upload_unplaced(ctx, client, org_id, &file.path, &file.filename, file.size)
+            .await
+            .with_context(|| format!("failed to attach {}", file.filename))?;
+    let claimed = api::ai::claim_attachment(client, workspace, &upload_id)
+        .await
+        .with_context(|| format!("failed to attach {}", file.filename))?;
+    api::ai::claimed_attachment_id(&claimed).ok_or_else(|| {
+        anyhow::anyhow!(
+            "attaching {}: no attachment id in the response",
+            file.filename
+        )
+    })
+}
+
+/// Whether `--fields` (when given) selects `name`. Output printed outside the
+/// formatter (such as the table-mode link line) must honour the filter too.
+fn field_selected(fields: Option<&[String]>, name: &str) -> bool {
+    fields.is_none_or(|f| f.iter().any(|x| x.trim() == name))
+}
+
+/// Remove each draft in `ids` with `remove`, returning the ids that could not
+/// be removed (in order). Every id is tried even after a failure.
+async fn remove_drafts<F, Fut>(ids: &[String], mut remove: F) -> Vec<String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), CliError>>,
+{
+    let mut unremoved = Vec::new();
+    for id in ids {
+        if let Err(e) = remove(id.clone()).await {
+            tracing::warn!("could not remove draft attachment {id}: {e}");
+            unremoved.push(id.clone());
+        }
+    }
+    unremoved
+}
+
+/// `err` unchanged when every draft was removed; otherwise `err` with a
+/// context line naming the drafts left behind and how to remove them.
+fn with_unremoved_drafts(
+    err: anyhow::Error,
+    workspace: &str,
+    unremoved: &[String],
+) -> anyhow::Error {
+    if unremoved.is_empty() {
+        return err;
+    }
+    err.context(format!(
+        "nothing was sent, but these draft attachments could not be removed: {}. Remove each with \
+         `fastio ripley attachment remove <id> --workspace {workspace}` (unsent drafts are also \
+         deleted after about 24 hours)",
+        unremoved.join(", ")
+    ))
+}
+
+/// Whether a failed promote may still have saved a copy: anything
+/// [`super::service_account::mint_outcome_unknown`] treats as unknown, and a
+/// hinted 5xx.
+fn promote_outcome_unknown(err: &CliError) -> bool {
+    match err {
+        CliError::MappedApi { api, .. } => api.http_status >= 500,
+        other => super::service_account::mint_outcome_unknown(other),
+    }
+}
+
+/// Run a chat attachment subcommand.
+async fn attachment(ctx: &CommandContext<'_>, action: &AttachmentAction) -> Result<()> {
+    let client = ctx.build_client()?;
+    match action {
+        AttachmentAction::Claim {
+            workspace,
+            upload_id,
+        } => {
+            let value = api::ai::claim_attachment(&client, workspace, upload_id)
+                .await
+                .context("failed to claim the upload as a chat attachment")?;
+            ctx.output.render(&value)?;
+        }
+        AttachmentAction::Remove {
+            workspace,
+            attachment_id,
+        } => {
+            let value = api::ai::remove_attachment(&client, workspace, attachment_id)
+                .await
+                .with_context(|| format!("failed to remove attachment {attachment_id}"))?;
+            ctx.output.render(&value)?;
+        }
+        AttachmentAction::Promote {
+            workspace,
+            attachment_id,
+            parent,
+        } => {
+            let value = promote(&client, workspace, attachment_id, parent).await?;
+            ctx.output.render(&value)?;
+        }
+        AttachmentAction::Download {
+            workspace,
+            attachment_id,
+            output,
+        } => {
+            let path = output.clone().unwrap_or_else(|| {
+                PathBuf::from(fastio_cli::api::download::sanitize_filename(
+                    attachment_id.trim(),
+                ))
+            });
+            super::convert::check_new_output(&path)?;
+            let bytes = api::ai::download_attachment(&client, workspace, attachment_id, &path)
+                .await
+                .with_context(|| format!("failed to download attachment {attachment_id}"))?;
+            ctx.output.render(&serde_json::json!({
+                "attachment_id": attachment_id,
+                "saved_to": path.display().to_string(),
+                "bytes": bytes,
+            }))?;
+        }
+        AttachmentAction::Link {
+            workspace,
+            attachment_id,
+            inline,
+        } => {
+            let resp = api::ai::request_attachment_read(&client, workspace, attachment_id)
+                .await
+                .with_context(|| format!("failed to get a link for attachment {attachment_id}"))?;
+            let token = resp
+                .get("token")
+                .or_else(|| resp.get("response").and_then(|r| r.get("token")))
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("the server did not return a read token"))?;
+            let url = api::ai::attachment_read_url(
+                ctx.api_base,
+                workspace,
+                attachment_id,
+                token,
+                *inline,
+            )?;
+            if ctx.output.format == OutputFormat::Table {
+                // A table wraps a long cell across lines, which would break
+                // the tokenized URL; print it on its own line instead.
+                ctx.output.render(&serde_json::json!({
+                    "attachment_id": attachment_id,
+                    "expires_in": "2 hours",
+                }))?;
+                if !ctx.output.quiet && field_selected(ctx.output.fields.as_deref(), "url") {
+                    println!("{}", labelled_line("url", &url));
+                }
+            } else {
+                ctx.output.render(&serde_json::json!({
+                    "attachment_id": attachment_id,
+                    "url": url,
+                    "expires_in": "2 hours",
+                }))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Save a copy of an attachment into a workspace folder. The request is
+/// sent once; when its outcome is unknown, the error says to check the
+/// destination folder before retrying, since every save adds another copy.
+async fn promote(
+    client: &fastio_cli::client::ApiClient,
+    workspace: &str,
+    attachment_id: &str,
+    parent: &str,
+) -> Result<Value> {
+    // Checked here so a local refusal is never reported as an unknown outcome.
+    anyhow::ensure!(
+        !workspace.trim().is_empty() && !attachment_id.trim().is_empty(),
+        "workspace ID and attachment ID must not be empty"
+    );
+    let parent = parent.trim();
+    anyhow::ensure!(
+        !parent.is_empty(),
+        "`--parent` must not be empty (use `root` for the workspace root)"
+    );
+    match api::ai::promote_attachment(client, workspace, attachment_id, parent).await {
+        Ok(value) => Ok(value),
+        Err(e) if promote_outcome_unknown(&e) => Err(anyhow::Error::from(e).context(format!(
+            "saving attachment {attachment_id} may have succeeded even though this command \
+             failed. Each save adds another copy, so check the destination folder \
+             (`fastio files list --workspace {workspace} --folder {parent}`) before retrying"
+        ))),
+        Err(e) => {
+            Err(anyhow::Error::from(e)
+                .context(format!("failed to save attachment {attachment_id}")))
+        }
     }
 }
 
@@ -1524,6 +1936,27 @@ fn map_publish_error(err: CliError) -> anyhow::Error {
     anyhow::Error::from(err).context(CTX)
 }
 
+/// Map a `chat` send/create error. When the turn carried attachments, an
+/// attachment error code gets its own hint first — several are 409s, which
+/// [`map_ai_send_error`] would otherwise answer with "retry the same
+/// idempotency key", advice that cannot help. Everything else goes to
+/// [`map_ai_send_error`].
+fn map_chat_send_error(
+    err: CliError,
+    ctx: &'static str,
+    idempotency_key: &str,
+    sent_uploads: bool,
+) -> anyhow::Error {
+    if sent_uploads
+        && let CliError::Api(api) = &err
+        && fastio_cli::api::ai::chat_attachment_hint(api.code).is_some()
+    {
+        return anyhow::Error::from(fastio_cli::api::ai::map_chat_attachment_error(err))
+            .context(ctx);
+    }
+    map_ai_send_error(err, ctx, idempotency_key)
+}
+
 /// Map an AI chat send/create error. A 409 (a conversation-too-large
 /// per-call-site code, or any 409 on this path — the size cap is the only
 /// documented 409 cause for these endpoints) means the thread exceeded the size
@@ -1566,6 +1999,20 @@ fn map_ai_send_error(err: CliError, ctx: &'static str, idempotency_key: &str) ->
         return anyhow::Error::from(CliError::Api(api)).context(ctx);
     }
     anyhow::Error::from(err).context(ctx)
+}
+
+#[cfg(test)]
+mod field_selected_tests {
+    use super::field_selected;
+
+    #[test]
+    fn link_url_line_honours_fields() {
+        assert!(field_selected(None, "url"));
+        let only_id = vec!["attachment_id".to_owned()];
+        assert!(!field_selected(Some(&only_id), "url"));
+        let with_url = vec!["attachment_id".to_owned(), " url".to_owned()];
+        assert!(field_selected(Some(&with_url), "url"));
+    }
 }
 
 #[cfg(test)]
@@ -2440,5 +2887,142 @@ mod effort_tests {
                 .is_some_and(|m| m.contains("failed")),
             "the failure message is kept: {out}"
         );
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::{
+        check_attachment_ids, check_local_attachments, check_turn_file_count, map_chat_send_error,
+        promote_outcome_unknown, remove_drafts, with_unremoved_drafts,
+    };
+    use fastio_cli::api::ai::ChatScope;
+    use fastio_cli::error::{ApiError, CliError};
+    use std::path::PathBuf;
+
+    fn temp_file(name: &str, len: usize) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fastio-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(name);
+        std::fs::write(&path, vec![b'x'; len]).expect("write temp file");
+        path
+    }
+
+    #[test]
+    fn local_attachments_are_checked_before_upload() {
+        let ok = temp_file("notes.TXT", 5);
+        let files = check_local_attachments(std::slice::from_ref(&ok)).expect("allowed");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "notes.TXT");
+        assert_eq!(files[0].size, 5);
+
+        let exe = temp_file("tool.exe", 5);
+        let err = check_local_attachments(&[exe]).expect_err("exe is refused");
+        assert!(err.to_string().contains("cannot be attached"), "{err}");
+
+        let missing = std::env::temp_dir().join("fastio-attach-missing-file.pdf");
+        assert!(check_local_attachments(&[missing]).is_err());
+
+        let dir = std::env::temp_dir();
+        let err = check_local_attachments(&[dir]).expect_err("a directory is refused");
+        assert!(err.to_string().contains("not a file"), "{err}");
+
+        // The shared upload filename rules run before anything is uploaded.
+        let bidi = temp_file("evil\u{202e}fdp.txt", 5);
+        let err = check_local_attachments(&[bidi]).expect_err("bidi name is refused");
+        assert!(err.to_string().contains("cannot attach"), "{err}");
+
+        assert!(check_local_attachments(&[]).expect("none").is_empty());
+    }
+
+    #[test]
+    fn turn_limit_counts_local_files_attachment_ids_and_file_references() {
+        let mut scope = ChatScope::default();
+        scope.files_scope = Some("n1,n2:v2".to_owned());
+        scope.files_attach = Some("n2".to_owned());
+        scope.folders_scope = Some("d1".to_owned());
+        scope.uploads =
+            check_attachment_ids(&["at1".to_owned(), " at2 ".to_owned()]).expect("valid ids");
+        assert_eq!(scope.uploads, vec!["at1".to_owned(), "at2".to_owned()]);
+        // 2 distinct file refs + 2 attachment ids + 16 local = 20: allowed.
+        check_turn_file_count(&scope, 16).expect("exactly 20 is allowed");
+        let err = check_turn_file_count(&scope, 17).expect_err("21 is refused");
+        assert!(err.to_string().contains("at most 20"), "{err}");
+        assert!(err.to_string().contains("(21 given)"), "{err}");
+
+        scope = ChatScope::default();
+        check_turn_file_count(&scope, 20).expect("20 local files alone");
+        assert!(check_turn_file_count(&scope, 21).is_err());
+
+        let err = check_attachment_ids(&["  ".to_owned()]).expect_err("empty id");
+        assert!(err.to_string().contains("--attachment"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn partial_failure_removes_claimed_drafts_and_keeps_the_original_error() {
+        let ids = vec!["at1".to_owned(), "at2".to_owned(), "at3".to_owned()];
+        let tried = std::sync::Mutex::new(Vec::new());
+        let unremoved = remove_drafts(&ids, |id| {
+            tried.lock().expect("lock").push(id.clone());
+            async move {
+                if id == "at2" {
+                    Err(CliError::Parse("gone wrong".to_owned()))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        // Every draft is tried, even after one fails.
+        assert_eq!(*tried.lock().expect("lock"), ids);
+        assert_eq!(unremoved, vec!["at2".to_owned()]);
+
+        let original = || anyhow::anyhow!("upload of b.pdf failed");
+        let err = with_unremoved_drafts(original(), "123", &unremoved);
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("upload of b.pdf failed"), "{rendered}");
+        assert!(rendered.contains("at2"), "{rendered}");
+        assert!(rendered.contains("attachment remove"), "{rendered}");
+        assert!(
+            err.chain()
+                .any(|c| c.to_string() == "upload of b.pdf failed")
+        );
+
+        // All removed: the original error, unchanged.
+        let err = with_unremoved_drafts(original(), "123", &[]);
+        assert_eq!(format!("{err:#}"), "upload of b.pdf failed");
+    }
+
+    #[test]
+    fn promote_outcome_is_unknown_only_for_transport_and_server_failures() {
+        let api = |status| ApiError::new(1, None, "x".to_owned(), status);
+        assert!(promote_outcome_unknown(&CliError::Api(api(502))));
+        assert!(promote_outcome_unknown(&CliError::MappedApi {
+            api: api(500),
+            hint: None
+        }));
+        assert!(promote_outcome_unknown(&CliError::Parse(
+            "unexpected redirect".to_owned()
+        )));
+        assert!(!promote_outcome_unknown(&CliError::Api(api(404))));
+        assert!(!promote_outcome_unknown(&CliError::MappedApi {
+            api: api(406),
+            hint: None
+        }));
+        assert!(!promote_outcome_unknown(&CliError::RateLimit {
+            retry_after_secs: 1
+        }));
+    }
+
+    #[test]
+    fn attachment_409_on_send_is_not_answered_with_idempotency_advice() {
+        let err = CliError::Api(ApiError::new(193_858, None, "conflict".to_owned(), 409));
+        let rendered = format!("{:#}", map_chat_send_error(err, "failed", "KEY", true));
+        assert!(!rendered.contains("--idempotency-key"), "{rendered}");
+
+        // Without attachments on the turn the existing 409 advice stands.
+        let err = CliError::Api(ApiError::new(193_858, None, "conflict".to_owned(), 409));
+        let rendered = format!("{:#}", map_chat_send_error(err, "failed", "KEY", false));
+        assert!(rendered.contains("--idempotency-key KEY"), "{rendered}");
     }
 }

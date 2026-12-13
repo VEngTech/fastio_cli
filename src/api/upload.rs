@@ -92,13 +92,37 @@ pub const SINGLE_CALL_MAX_SIZE: u64 = 4 * 1024 * 1024;
 /// Returns the unwrapped response payload with `new_file_id` — no separate assembly
 /// or polling step required. Includes retry logic with exponential backoff for
 /// transient failures (429, 502-504, timeouts, network errors).
-#[allow(clippy::too_many_lines)]
 pub async fn single_call_upload(
     token: &str,
     api_base: &str,
     instance_id: &str,
     profile_type: &str,
     folder_id: &str,
+    filename: &str,
+    file_data: Vec<u8>,
+) -> Result<Value, CliError> {
+    single_call_upload_to(
+        token,
+        api_base,
+        UploadTarget::Storage {
+            instance_id,
+            profile_type,
+            folder_id,
+        },
+        filename,
+        file_data,
+    )
+    .await
+}
+
+/// [`single_call_upload`] with an explicit [`UploadTarget`] — the same request,
+/// retry and integrity handling, for either a storage destination or a
+/// destination-less upload (see [`UploadTarget::Unplaced`]).
+#[allow(clippy::too_many_lines)]
+pub async fn single_call_upload_to(
+    token: &str,
+    api_base: &str,
+    target: UploadTarget<'_>,
     filename: &str,
     file_data: Vec<u8>,
 ) -> Result<Value, CliError> {
@@ -122,11 +146,10 @@ pub async fn single_call_upload(
         let part = multipart::Part::bytes(file_data.clone()).file_name(filename.to_owned());
         let mut form = multipart::Form::new()
             .text("name", filename.to_owned())
-            .text("size", file_size.to_string())
-            .text("action", "create")
-            .text("instance_id", instance_id.to_owned())
-            .text("folder_id", folder_id.to_owned())
-            .text("profile_type", profile_type.to_owned());
+            .text("size", file_size.to_string());
+        for (key, value) in target.form_fields() {
+            form = form.text(key, value);
+        }
         if let Some(hash) = &body_hash {
             form = form
                 .text("hash", hash.hash.clone())
@@ -245,13 +268,95 @@ pub async fn create_upload_session(
     filename: &str,
     filesize: u64,
 ) -> Result<Value, CliError> {
+    create_upload_session_to(
+        client,
+        UploadTarget::Storage {
+            instance_id,
+            profile_type,
+            folder_id,
+        },
+        filename,
+        filesize,
+    )
+    .await
+}
+
+/// [`create_upload_session`] with an explicit [`UploadTarget`].
+///
+/// `POST /upload/`
+pub async fn create_upload_session_to(
+    client: &ApiClient,
+    target: UploadTarget<'_>,
+    filename: &str,
+    filesize: u64,
+) -> Result<Value, CliError> {
     ensure_valid_filename(filename)?;
-    let form = create_upload_session_form(instance_id, profile_type, folder_id, filename, filesize);
+    let form = upload_session_form(target, filename, filesize);
     client.post("/upload/", &form).await
+}
+
+/// Where the file of a new upload session goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UploadTarget<'a> {
+    /// Store the file in a workspace or share folder (`action=create`).
+    Storage {
+        /// Target workspace or share id.
+        instance_id: &'a str,
+        /// `workspace` or `share`.
+        profile_type: &'a str,
+        /// Destination folder id (`root` for the top level).
+        folder_id: &'a str,
+    },
+    /// No storage destination: the session sends NO `action`, `instance_id`
+    /// or `folder_id`, and carries `org` for billing-limit resolution. This is
+    /// the shape a chat attachment upload must have — such a session can only
+    /// be claimed when `org` is the organization that owns the workspace.
+    Unplaced {
+        /// 19-digit id of the organization the upload is billed to.
+        org_id: &'a str,
+    },
+}
+
+impl UploadTarget<'_> {
+    /// The session-create form fields this target contributes (everything
+    /// except `name`, `size` and the integrity fields).
+    #[must_use]
+    pub fn form_fields(&self) -> Vec<(&'static str, String)> {
+        match *self {
+            Self::Storage {
+                instance_id,
+                profile_type,
+                folder_id,
+            } => vec![
+                ("action", "create".to_owned()),
+                ("instance_id", instance_id.to_owned()),
+                ("folder_id", folder_id.to_owned()),
+                ("profile_type", profile_type.to_owned()),
+            ],
+            Self::Unplaced { org_id } => vec![("org", org_id.to_owned())],
+        }
+    }
+}
+
+/// Build the form body for [`create_upload_session_to`].
+fn upload_session_form(
+    target: UploadTarget<'_>,
+    filename: &str,
+    filesize: u64,
+) -> HashMap<String, String> {
+    let mut form = HashMap::new();
+    form.insert("name".to_owned(), filename.to_owned());
+    form.insert("size".to_owned(), filesize.to_string());
+    for (key, value) in target.form_fields() {
+        form.insert(key.to_owned(), value);
+    }
+    form
 }
 
 /// Build the form body for [`create_upload_session`]. `profile_type` is
 /// `workspace` or `share` and `instance_id` is the target workspace/share id.
+#[cfg(test)]
 fn create_upload_session_form(
     instance_id: &str,
     profile_type: &str,
@@ -259,14 +364,15 @@ fn create_upload_session_form(
     filename: &str,
     filesize: u64,
 ) -> HashMap<String, String> {
-    let mut form = HashMap::new();
-    form.insert("name".to_owned(), filename.to_owned());
-    form.insert("size".to_owned(), filesize.to_string());
-    form.insert("action".to_owned(), "create".to_owned());
-    form.insert("instance_id".to_owned(), instance_id.to_owned());
-    form.insert("folder_id".to_owned(), folder_id.to_owned());
-    form.insert("profile_type".to_owned(), profile_type.to_owned());
-    form
+    upload_session_form(
+        UploadTarget::Storage {
+            instance_id,
+            profile_type,
+            folder_id,
+        },
+        filename,
+        filesize,
+    )
 }
 
 // ─── File Share write-back (external edit) ─────────────────────────────────
@@ -1995,6 +2101,28 @@ mod tests {
         let f = create_upload_session_form("55", "share", "fold1", "b.bin", 42);
         assert_eq!(f.get("instance_id").map(String::as_str), Some("55"));
         assert_eq!(f.get("profile_type").map(String::as_str), Some("share"));
+    }
+
+    #[test]
+    fn unplaced_session_form_has_org_and_no_destination() {
+        // A chat attachment upload must carry `org` and NONE of the
+        // destination fields, or the server refuses to claim it.
+        let f = upload_session_form(
+            UploadTarget::Unplaced {
+                org_id: "3000000000000000001",
+            },
+            "notes.pdf",
+            2048,
+        );
+        assert_eq!(
+            f.get("org").map(String::as_str),
+            Some("3000000000000000001")
+        );
+        assert_eq!(f.get("name").map(String::as_str), Some("notes.pdf"));
+        assert_eq!(f.get("size").map(String::as_str), Some("2048"));
+        for key in ["action", "instance_id", "folder_id", "profile_type"] {
+            assert!(!f.contains_key(key), "unplaced form must not carry `{key}`");
+        }
     }
 
     #[test]

@@ -1580,6 +1580,87 @@ async fn upload_large_via_chunked(
     Ok((upload_id, node_id))
 }
 
+/// Upload a local file with NO storage destination, billed to `org_id`, and
+/// wait until the session is `complete`. Returns the upload session id.
+///
+/// This is the upload half of a chat attachment: the session is created
+/// without `action` / `instance_id` / `folder_id` (see
+/// [`api::upload::UploadTarget::Unplaced`]) and must be claimed within about
+/// three minutes, so the session is deliberately NOT deleted here. Files ≤ 4 MB
+/// go in one call; larger ones use the same chunked pipeline (CRC-32C, retry,
+/// plan-sized chunks) as [`upload_file`].
+pub(crate) async fn upload_unplaced(
+    ctx: &CommandContext<'_>,
+    client: &ApiClient,
+    org_id: &str,
+    path: &Path,
+    filename: &str,
+    file_size: u64,
+) -> Result<String> {
+    // The client's own credential, so the upload and the claim that follows
+    // are made by the same identity. Borrowed only for the upload calls.
+    let token_str = client
+        .get_token()
+        .ok_or_else(|| anyhow::anyhow!("authentication required to upload an attachment"))?;
+    let target = api::upload::UploadTarget::Unplaced { org_id };
+
+    if !ctx.output.quiet {
+        eprintln!("Uploading {} ({})", filename, format_bytes(file_size));
+    }
+
+    let upload_id = if file_size <= api::upload::SINGLE_CALL_MAX_SIZE {
+        let file_data =
+            std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        let resp = api::upload::single_call_upload_to(
+            token_str,
+            ctx.api_base,
+            target,
+            filename,
+            file_data,
+        )
+        .await
+        .context("upload failed")?;
+        resp.get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("the upload did not return a session ID"))?
+            .to_owned()
+    } else {
+        let limits = api::upload::upload_limits(client, None, Some(org_id), None, None, None)
+            .await
+            .ok();
+        let plan = plan_chunks(limits.as_ref(), file_size)?;
+        let session = api::upload::create_upload_session_to(client, target, filename, file_size)
+            .await
+            .context("failed to create upload session")?;
+        let upload_id = session
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("upload session did not return an ID"))?
+            .to_owned();
+        let pb = create_progress_bar(file_size, ctx.output.quiet, ctx.output.no_color);
+        let mut file_handle = std::fs::File::open(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        send_chunks(
+            &mut file_handle,
+            file_size,
+            token_str,
+            ctx.api_base,
+            &upload_id,
+            &pb,
+            plan,
+        )
+        .await?;
+        api::upload::complete_upload(client, &upload_id)
+            .await
+            .context("failed to complete upload")?;
+        upload_id
+    };
+
+    poll_upload_completion(client, &upload_id, 60).await?;
+    Ok(upload_id)
+}
+
 /// Upload a local file with chunking and progress bar.
 ///
 /// Files ≤ 4 MB use a single-call upload (one request, immediate result).

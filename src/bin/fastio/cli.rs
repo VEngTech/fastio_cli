@@ -6229,6 +6229,23 @@ pub enum RipleyCommands {
         /// [deprecated] No longer maps to a chat parameter; accepted but ignored.
         #[arg(long, hide = true)]
         intelligence: Option<bool>,
+        /// Attach a local file to this message without adding it to the
+        /// workspace. Repeat for several files (at most 20).
+        ///
+        /// Allowed types: pdf, png, jpg, jpeg, gif, webp, txt, md, csv, docx,
+        /// xlsx; at most 50 MB each. The file is uploaded and attached to the
+        /// chat only: later messages in the chat can still use it, and it is
+        /// deleted with the chat. Save a copy with `ripley attachment promote`.
+        #[arg(long, value_name = "PATH")]
+        attach_local: Vec<std::path::PathBuf>,
+        /// Send an existing chat attachment with this message, by attachment
+        /// ID (repeatable).
+        ///
+        /// For a draft claimed with `ripley attachment claim`, or to send again
+        /// an attachment already sent earlier in the same chat (`--chat-id`).
+        /// Counts toward the same 20-file limit as `--attach-local`.
+        #[arg(long = "attachment", value_name = "ID")]
+        attachments: Vec<String>,
         /// Replay guard for this turn (max 64 chars).
         ///
         /// One is generated automatically. Pass a PREVIOUS turn's key to replay
@@ -6244,6 +6261,10 @@ pub enum RipleyCommands {
         #[arg(long, value_parser = fastio_cli::api::ai::EFFORT_VALUES)]
         effort: Option<String>,
     },
+    /// Manage chat attachments (files sent to a workspace chat without being
+    /// added to the workspace).
+    #[command(subcommand)]
+    Attachment(RipleyAttachmentCommands),
     /// Get chat message history.
     History {
         /// Workspace ID.
@@ -6416,6 +6437,66 @@ pub enum RipleyCommands {
     CancelJob {
         /// Delegated-job ID.
         id: String,
+    },
+}
+
+/// Chat attachment subcommands (workspace chats only).
+#[derive(Subcommand, Debug)]
+#[non_exhaustive]
+pub enum RipleyAttachmentCommands {
+    /// Claim a finished upload as a draft chat attachment.
+    ///
+    /// The upload must have been created with no destination and with `org`
+    /// set to the workspace's organization, and claimed within about 3 minutes
+    /// of finishing. `ripley chat --attach-local` does all of this for you.
+    Claim {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Upload session ID.
+        upload_id: String,
+    },
+    /// Remove one of your unsent draft attachments.
+    Remove {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Attachment ID.
+        attachment_id: String,
+    },
+    /// Save a copy of an attachment into the workspace as an ordinary file.
+    Promote {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Attachment ID.
+        attachment_id: String,
+        /// Destination folder ID, or `root` for the workspace root.
+        #[arg(long, default_value = "root")]
+        parent: String,
+    },
+    /// Download an attachment.
+    Download {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Attachment ID.
+        attachment_id: String,
+        /// Output file path (defaults to the attachment ID in the current
+        /// directory).
+        #[arg(long, short, value_name = "PATH")]
+        output: Option<std::path::PathBuf>,
+    },
+    /// Print a browser link to an attachment (valid for 2 hours).
+    Link {
+        /// Workspace ID.
+        #[arg(long)]
+        workspace: String,
+        /// Attachment ID.
+        attachment_id: String,
+        /// Open in the browser instead of downloading (PDF, image and txt files).
+        #[arg(long)]
+        inline: bool,
     },
 }
 
@@ -8913,6 +8994,164 @@ mod ripley_alias_tests {
             }
             other => panic!("expected Ripley(Chat), got {other:?}"),
         }
+    }
+
+    /// `--attach-local` is repeatable and parses on the `ai` alias too.
+    #[test]
+    fn chat_attach_local_is_repeatable() {
+        let cli = Cli::try_parse_from([
+            "fastio",
+            "ai",
+            "chat",
+            "--workspace",
+            "ws1",
+            "what is the code word?",
+            "--attach-local",
+            "./a.pdf",
+            "--attach-local",
+            "b.txt",
+            "--chat-id",
+            "c1",
+        ])
+        .expect("chat --attach-local should parse");
+        match cli.command {
+            Commands::Ripley(RipleyCommands::Chat {
+                attach_local,
+                chat_id,
+                ..
+            }) => {
+                assert_eq!(
+                    attach_local,
+                    vec![
+                        std::path::PathBuf::from("./a.pdf"),
+                        std::path::PathBuf::from("b.txt")
+                    ]
+                );
+                assert_eq!(chat_id.as_deref(), Some("c1"));
+            }
+            other => panic!("expected Ripley(Chat), got {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["fastio", "ripley", "chat", "--workspace", "w", "hi"])
+            .expect("chat without attachments should parse");
+        match cli.command {
+            Commands::Ripley(RipleyCommands::Chat { attach_local, .. }) => {
+                assert!(attach_local.is_empty());
+            }
+            other => panic!("expected Ripley(Chat), got {other:?}"),
+        }
+    }
+
+    /// `--attachment` is repeatable, parses on both spellings, and sits
+    /// beside `--attach-local`.
+    #[test]
+    fn chat_attachment_ids_are_repeatable() {
+        for group in ["ai", "ripley"] {
+            let cli = Cli::try_parse_from([
+                "fastio",
+                group,
+                "chat",
+                "--workspace",
+                "ws1",
+                "again?",
+                "--chat-id",
+                "c1",
+                "--attachment",
+                "at1",
+                "--attachment",
+                "at2",
+                "--attach-local",
+                "x.txt",
+            ])
+            .expect("chat --attachment should parse");
+            match cli.command {
+                Commands::Ripley(RipleyCommands::Chat {
+                    attachments,
+                    attach_local,
+                    chat_id,
+                    ..
+                }) => {
+                    assert_eq!(attachments, vec!["at1".to_owned(), "at2".to_owned()]);
+                    assert_eq!(attach_local, vec![std::path::PathBuf::from("x.txt")]);
+                    assert_eq!(chat_id.as_deref(), Some("c1"));
+                }
+                other => panic!("expected Ripley(Chat), got {other:?}"),
+            }
+        }
+        let cli = Cli::try_parse_from(["fastio", "ripley", "chat", "--workspace", "w", "hi"])
+            .expect("chat without --attachment should parse");
+        match cli.command {
+            Commands::Ripley(RipleyCommands::Chat { attachments, .. }) => {
+                assert!(attachments.is_empty());
+            }
+            other => panic!("expected Ripley(Chat), got {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "fastio",
+                "ripley",
+                "chat",
+                "--workspace",
+                "w",
+                "hi",
+                "--attachment"
+            ])
+            .is_err(),
+            "--attachment needs a value"
+        );
+    }
+
+    /// The `attachment` subcommands parse with their documented shapes.
+    #[test]
+    fn attachment_subcommands_parse() {
+        use super::RipleyAttachmentCommands as A;
+        let parse = |args: &[&str]| {
+            let mut full = vec!["fastio", "ai", "attachment"];
+            full.extend_from_slice(args);
+            match Cli::try_parse_from(full)
+                .expect("attachment command should parse")
+                .command
+            {
+                Commands::Ripley(RipleyCommands::Attachment(a)) => a,
+                other => panic!("expected Ripley(Attachment), got {other:?}"),
+            }
+        };
+        match parse(&["claim", "--workspace", "w", "up1"]) {
+            A::Claim {
+                workspace,
+                upload_id,
+            } => assert_eq!((workspace.as_str(), upload_id.as_str()), ("w", "up1")),
+            other => panic!("expected Claim, got {other:?}"),
+        }
+        match parse(&["remove", "--workspace", "w", "at1"]) {
+            A::Remove { attachment_id, .. } => assert_eq!(attachment_id, "at1"),
+            other => panic!("expected Remove, got {other:?}"),
+        }
+        match parse(&["promote", "--workspace", "w", "at1"]) {
+            A::Promote { parent, .. } => assert_eq!(parent, "root"),
+            other => panic!("expected Promote, got {other:?}"),
+        }
+        match parse(&["promote", "--workspace", "w", "at1", "--parent", "f1"]) {
+            A::Promote { parent, .. } => assert_eq!(parent, "f1"),
+            other => panic!("expected Promote, got {other:?}"),
+        }
+        match parse(&["download", "--workspace", "w", "at1", "-o", "out.pdf"]) {
+            A::Download { output, .. } => {
+                assert_eq!(output, Some(std::path::PathBuf::from("out.pdf")));
+            }
+            other => panic!("expected Download, got {other:?}"),
+        }
+        match parse(&["download", "--workspace", "w", "at1"]) {
+            A::Download { output, .. } => assert!(output.is_none()),
+            other => panic!("expected Download, got {other:?}"),
+        }
+        match parse(&["link", "--workspace", "w", "at1", "--inline"]) {
+            A::Link { inline, .. } => assert!(inline),
+            other => panic!("expected Link, got {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from(["fastio", "ai", "attachment", "claim", "up1"]).is_err(),
+            "--workspace is required"
+        );
     }
 
     /// The hidden `ai` alias still parses to the same `Ripley` variant
