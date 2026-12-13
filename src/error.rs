@@ -571,6 +571,102 @@ pub const HINT_CONVERSION_DESTINATION: &str = "The result cannot be saved there.
 pub const HINT_CONVERSION_DOWNLOAD_EXPIRED: &str =
     "The converted file is no longer available for download. Run the conversion again.";
 
+// ─── Chat attachments ───────────────────────────────────────────────────────
+//
+// Looked up by `crate::api::ai::chat_attachment_hint`, which is applied only to
+// the attachment routes and to turns that sent `uploads` — never globally.
+
+/// Claim — the upload session is unknown, not the caller's, or claimed elsewhere.
+pub const HINT_ATTACHMENT_UPLOAD_NOT_FOUND: &str = "That upload session was not found, is not yours, \
+     or was already claimed elsewhere. Upload the file again (`fastio ripley chat --attach-local`).";
+
+/// Claim — the upload session has not finished yet.
+pub const HINT_ATTACHMENT_UPLOAD_NOT_COMPLETE: &str =
+    "The upload has not finished yet. Wait until its status is `complete`, then claim it again.";
+
+/// Claim — the upload session was created with a storage destination.
+pub const HINT_ATTACHMENT_UPLOAD_HAS_DESTINATION: &str = "Only an upload created with no destination \
+     can become a chat attachment. Use `fastio ripley chat --attach-local`, which uploads it that way.";
+
+/// Claim — the upload session's `org` is not the workspace's organization.
+pub const HINT_ATTACHMENT_UPLOAD_WRONG_ORG: &str = "The upload was not made for this workspace's \
+     organization. Upload it again with `fastio ripley chat --attach-local`.";
+
+/// Claim — the completed upload is gone (claim within about 3 minutes).
+pub const HINT_ATTACHMENT_UPLOAD_EXPIRED: &str = "The upload is no longer available: a finished \
+     upload must be claimed within about 3 minutes. Upload the file again.";
+
+/// Claim — the finished upload is too large to attach in one request.
+pub const HINT_ATTACHMENT_UPLOAD_TOO_LARGE_TO_CLAIM: &str = "The upload is too large to attach in \
+     one request. Upload the file again (`fastio ripley chat --attach-local`).";
+
+/// Claim — the file is over the 50 MB chat attachment limit.
+pub const HINT_ATTACHMENT_TOO_LARGE: &str =
+    "Chat attachments are limited to 50 MB per file. Attach a smaller file.";
+
+/// Claim — the file is over the organization plan's per-file limit.
+pub const HINT_ATTACHMENT_OVER_PLAN: &str = "The file is larger than the organization's plan allows \
+     for one file. Attach a smaller file, or see `fastio org billing plans`.";
+
+/// Claim — the file type is not allowed.
+pub const HINT_ATTACHMENT_TYPE: &str = "That file type cannot be attached. Allowed types: pdf, png, \
+     jpg, jpeg, gif, webp, txt, md, csv, docx, xlsx.";
+
+/// Claim — chat attachments are unavailable for the organization.
+pub const HINT_ATTACHMENT_UNAVAILABLE: &str =
+    "Chat attachments are not available for this organization.";
+
+/// Send — an attachment id is unknown, expired, removed, or not the caller's.
+pub const HINT_ATTACHMENT_SEND_NOT_FOUND: &str = "An attachment was not found: it may be mistyped, \
+     removed, someone else's, or an unsent draft older than 24 hours. Attach the file again.";
+
+/// Send — the attachment was already sent in a different chat.
+pub const HINT_ATTACHMENT_OTHER_CHAT: &str = "That attachment was already sent in a different chat \
+     and cannot be reused here. Attach the file again for this chat.";
+
+/// Send — the attachments alone exceed 20 files or 2 GB.
+pub const HINT_ATTACHMENT_TURN_LIMIT: &str = "One message may carry at most 20 files and 2 GB, \
+     counting attachments and workspace file references together. Send fewer files.";
+
+/// Send — the reference check failed: a workspace file or folder reference is
+/// invalid, or attachments plus references exceed the per-turn limits.
+pub const HINT_ATTACHMENT_REFERENCES: &str = "The message's files were refused. A workspace file or \
+     folder reference may be malformed, missing its node id, carry an invalid or conflicting \
+     version id, or be the wrong node type (a folder given as a file, or the reverse); or the \
+     message exceeds the per-turn limits (20 files and 2 GB in total, counting attachments and \
+     workspace file references together, plus per-file size limits and at most 100 references). \
+     Check the --files-scope, --folders-scope and --files-attach values, and send fewer files.";
+
+/// Send — the `uploads` field was malformed.
+pub const HINT_ATTACHMENT_MALFORMED: &str =
+    "The server could not read the attachment list. Check the attachment ids and try again.";
+
+/// Send — attachments could not be loaded (temporary).
+pub const HINT_ATTACHMENT_LOAD_RETRY: &str =
+    "The attachments could not be loaded because of a temporary error. Nothing was sent; retry.";
+
+/// Send — an attachment was removed or sent elsewhere mid-send.
+pub const HINT_ATTACHMENT_CHANGED_DURING_SEND: &str = "An attachment was removed, or sent in another \
+     chat, while this message was being sent. Nothing was sent; attach the file again and resend.";
+
+/// Send — attachments are not supported on share chats.
+pub const HINT_ATTACHMENT_SHARE_CHAT: &str =
+    "Share chats do not support attachments; attach files in a workspace chat.";
+
+/// Remove / promote / read — attachment not found or not readable.
+pub const HINT_ATTACHMENT_NOT_FOUND: &str = "Attachment not found. It may be mistyped, removed, \
+     someone else's draft, or in a chat that was deleted or made private (deleting a chat deletes \
+     its attachments). A browser link stops working after 2 hours.";
+
+/// Remove — the attachment was already sent.
+pub const HINT_ATTACHMENT_ALREADY_SENT: &str = "This attachment was already sent on a message, so it \
+     belongs to that chat and is deleted with it. Delete the chat to remove it.";
+
+/// Promote — the destination folder cannot be used.
+pub const HINT_ATTACHMENT_PROMOTE_DESTINATION: &str = "The destination folder cannot be used: check \
+     that it exists, is a folder, is not in the trash, and accepts new files. Use `--parent root` \
+     for the workspace root.";
+
 /// Map a server `reason` to its recovery hint.
 ///
 /// The single place that knows the reason vocabulary. Unknown reasons return

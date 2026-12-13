@@ -364,7 +364,20 @@ fastio ripley chat --workspace WS_ID --chat-id CHAT_ID "Continue"   # follow-up
 fastio ripley list --workspace WS_ID --kind all          # chats
 fastio ripley details CHAT_ID --workspace WS_ID
 fastio ripley messages CHAT_ID --workspace WS_ID
+fastio ripley chat --workspace WS_ID "What does this say?" --attach-local ./report.pdf
+fastio ripley chat --workspace WS_ID --chat-id CHAT_ID "And now?" --attachment ATTACHMENT_ID
+fastio ripley attachment promote ATTACHMENT_ID --workspace WS_ID --parent root
+fastio ripley attachment download ATTACHMENT_ID --workspace WS_ID -o ./report.pdf
 ```
+
+`--attach-local` (repeatable, workspace chats only) sends a local file with the
+message without adding it to the workspace: pdf, png, jpg, jpeg, gif, webp, txt,
+md, csv, docx or xlsx, at most 50 MB each. The attachment stays with the chat and
+is deleted with it; `ripley attachment promote` saves a copy into the workspace,
+and `remove`, `download`, `link` and `claim` manage attachments directly.
+`--attachment ID` (repeatable) sends an existing attachment by id: a claimed
+draft, or one already sent earlier in the same chat. Attachments and workspace
+file references share the 20-file limit per message.
 
 ### Unified search
 

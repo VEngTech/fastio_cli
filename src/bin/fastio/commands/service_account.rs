@@ -354,13 +354,14 @@ fn refuse_secret_suppressing_output(output: &OutputConfig, command: &str) -> Res
     Ok(())
 }
 
-/// Whether a failed mint may nonetheless have been committed server-side.
+/// Whether a failed mint (or other single-attempt, non-idempotent write) may
+/// nonetheless have been committed server-side.
 ///
 /// A transport failure, a 5xx (a gateway may answer after the server already
 /// acted), an unfollowed redirect, or a success body that could not be read or
 /// parsed (the last two surface as [`CliError::Parse`]) all leave the outcome
 /// unknown. A 4xx is the server's definite refusal.
-fn mint_outcome_unknown(err: &CliError) -> bool {
+pub(super) fn mint_outcome_unknown(err: &CliError) -> bool {
     match err {
         CliError::Http(_) | CliError::Parse(_) => true,
         CliError::Api(api) => api.http_status >= 500,

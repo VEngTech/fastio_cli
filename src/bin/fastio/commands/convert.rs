@@ -504,9 +504,9 @@ async fn save_download(
 }
 
 /// Refuse an output path that cannot be written, or that already exists:
-/// a conversion download never overwrites a file. Only a definite "not
-/// found" counts as absent.
-fn check_new_output(path: &Path) -> Result<()> {
+/// a conversion (or chat attachment) download never overwrites a file. Only
+/// a definite "not found" counts as absent.
+pub(super) fn check_new_output(path: &Path) -> Result<()> {
     check_output_path(path)?;
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
