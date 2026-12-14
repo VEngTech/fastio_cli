@@ -386,7 +386,7 @@ async fn run() -> Result<()> {
     // there, while a valid refresh token sits on disk, is the exact complaint
     // this change exists to fix.
     //
-    // The skips: `login` / `signup` have no credential yet; `verify`,
+    // The skips: `login` has no credential yet; `verify`,
     // `email-check` and the password-reset trio are unauthenticated by design;
     // `logout` / `signout` / `invalidate-all` tear a session down, so renewing
     // one to immediately discard it would be absurd and `signout` would revoke a
@@ -403,7 +403,6 @@ async fn run() -> Result<()> {
         cli.command,
         Commands::Auth(
             cli::AuthCommands::Login { .. }
-                | cli::AuthCommands::Signup { .. }
                 | cli::AuthCommands::Verify { .. }
                 | cli::AuthCommands::EmailCheck { .. }
                 | cli::AuthCommands::PasswordResetRequest { .. }
@@ -563,19 +562,6 @@ fn map_auth_command(cmd: AuthCommands) -> AuthCommand {
         AuthCommands::Signout => AuthCommand::Signout,
         AuthCommands::InvalidateAll => AuthCommand::InvalidateAll,
         AuthCommands::Status => AuthCommand::Status,
-        AuthCommands::Signup {
-            email,
-            password,
-            first_name,
-            last_name,
-            agent,
-        } => AuthCommand::Signup {
-            email,
-            password,
-            first_name,
-            last_name,
-            agent,
-        },
         AuthCommands::Verify { email, code } => AuthCommand::Verify { email, code },
         AuthCommands::TwoFa(tfa) => AuthCommand::TwoFa(match tfa {
             cli::TwoFaCommands::Setup { channel } => TwoFaCommand::Setup { channel },

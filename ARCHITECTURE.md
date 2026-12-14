@@ -135,7 +135,7 @@ Each module contains typed functions mapping to Fast.io REST endpoints:
 
 | Module | Endpoints | Description |
 |--------|-----------|-------------|
-| `auth.rs` | 22 functions | Login, signup, 2FA, API keys, OAuth sessions (incl. scope narrowing), PKCE |
+| `auth.rs` | 32 functions | Login, 2FA, API keys, OAuth sessions (incl. scope narrowing), PKCE |
 | `user.rs` | 16 functions | Profile, search, assets, invitations |
 | `org.rs` | 42 functions | CRUD, billing, members, transfer, discovery, assets |
 | `workspace.rs` | 35 functions | CRUD, metadata, notes, archiving |

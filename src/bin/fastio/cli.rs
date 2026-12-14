@@ -1404,25 +1404,6 @@ pub enum AuthCommands {
     InvalidateAll,
     /// Show current authentication status.
     Status,
-    /// Create a new Fast.io account.
-    Signup {
-        /// Email address.
-        #[arg(long)]
-        email: String,
-        /// Password.
-        #[arg(long)]
-        password: String,
-        /// First name.
-        #[arg(long)]
-        first_name: Option<String>,
-        /// Last name.
-        #[arg(long)]
-        last_name: Option<String>,
-        /// Create an AI-agent account (sets `account_type` to "agent"
-        /// permanently).
-        #[arg(long)]
-        agent: bool,
-    },
     /// Send or confirm email verification.
     Verify {
         /// Email address to verify.
@@ -1448,9 +1429,8 @@ pub enum AuthCommands {
     /// lookup and returns a uniform 202 / `result: true` for any well-formed
     /// address, so a success here says nothing about whether the email is
     /// registered. It exists only so existing callers keep receiving a success
-    /// response. To handle an already-registered email, just call signup — it
-    /// notifies the existing account and returns the same success as a new
-    /// signup.
+    /// response. Accounts are created on the website (<https://fast.io>);
+    /// sign in afterwards with `fastio auth login`.
     #[command(name = "email-check")]
     EmailCheck {
         /// Email to check. Any well-formed address returns success.
@@ -8370,20 +8350,6 @@ impl fmt::Debug for AuthCommands {
                 .field("read_only", read_only)
                 .field("account_settings", account_settings)
                 .finish(),
-            Self::Signup {
-                email,
-                password: _,
-                first_name,
-                last_name,
-                agent,
-            } => f
-                .debug_struct("Signup")
-                .field("email", email)
-                .field("password", &"[REDACTED]")
-                .field("first_name", first_name)
-                .field("last_name", last_name)
-                .field("agent", agent)
-                .finish(),
             Self::PasswordReset {
                 code: _,
                 password1: _,
@@ -10677,7 +10643,7 @@ mod lock_org_debug_tests {
 
 #[cfg(test)]
 mod auth_user_secret_debug_tests {
-    use super::{Cli, Commands};
+    use super::Cli;
     use clap::Parser;
 
     /// Helper: parse argv into a [`Cli`], panicking on a parse error with the
@@ -10686,37 +10652,13 @@ mod auth_user_secret_debug_tests {
         Cli::try_parse_from(args).unwrap_or_else(|e| panic!("parse failed: {e}"))
     }
 
-    /// `auth signup --password` must never render the password verbatim — on the
-    /// `AuthCommands` enum or through the full `Cli` Debug tree — while the
-    /// non-secret `agent` flag still renders.
+    /// Accounts are created on the website only, so `auth signup` must not
+    /// parse — no hidden alias or leftover variant may resurrect it.
     #[test]
-    fn auth_signup_debug_redacts_password_renders_agent() {
-        const SECRET: &str = "signup-pw-SECRET";
-        let parsed = cli(&[
-            "fastio",
-            "auth",
-            "signup",
-            "--email",
-            "a@b.c",
-            "--password",
-            SECRET,
-            "--agent",
-        ]);
-        let inner = match &parsed.command {
-            Commands::Auth(c) => format!("{c:?}"),
-            other => panic!("expected Auth, got {other:?}"),
-        };
-        assert!(!inner.contains(SECRET), "password must not leak: {inner}");
-        assert!(inner.contains("[REDACTED]"), "must redact: {inner}");
-        assert!(
-            inner.contains("agent: true"),
-            "non-secret agent flag must render: {inner}"
-        );
-        let full = format!("{parsed:?}");
-        assert!(
-            !full.contains(SECRET),
-            "Cli Debug must not leak the password: {full}"
-        );
+    fn auth_signup_is_not_a_command() {
+        let err = Cli::try_parse_from(["fastio", "auth", "signup"])
+            .expect_err("`auth signup` must be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
     }
 
     /// `user update --password/--current-password` must redact both secrets on

@@ -10,48 +10,11 @@ use serde_json::Value;
 
 use crate::api::types::{
     ApiKeyCreateResponse, ApiKeyListResponse, AuthCheckResponse, EmptyResponse,
-    PkceAuthorizeResponse, PkceTokenResponse, SignUpResponse, TwoFactorEnableResponse,
-    TwoFactorStatusResponse, TwoFactorVerifyResponse,
+    PkceAuthorizeResponse, PkceTokenResponse, TwoFactorEnableResponse, TwoFactorStatusResponse,
+    TwoFactorVerifyResponse,
 };
 use crate::client::ApiClient;
 use crate::error::CliError;
-
-/// Create a new user account.
-///
-/// `POST /user/` with form-encoded body. The response may carry a session
-/// (`auth_token`/`expires_in`); see [`SignUpResponse`].
-///
-/// When `agent` is `true` the `agent` form field is sent as `"true"`, tagging
-/// the account as an AI-agent account (`account_type` becomes `"agent"`
-/// permanently per `auth.txt`). When `false` the field is omitted (default
-/// non-agent account).
-pub async fn sign_up(
-    client: &ApiClient,
-    email: &str,
-    password: &str,
-    first_name: Option<&str>,
-    last_name: Option<&str>,
-    agent: bool,
-) -> Result<SignUpResponse, CliError> {
-    let mut form = HashMap::new();
-    form.insert("email_address".to_owned(), email.to_owned());
-    form.insert("password".to_owned(), password.to_owned());
-    form.insert("tos_agree".to_owned(), "true".to_owned());
-
-    if let Some(first) = first_name {
-        form.insert("first_name".to_owned(), first.to_owned());
-    }
-    if let Some(last) = last_name {
-        form.insert("last_name".to_owned(), last.to_owned());
-    }
-    if agent {
-        form.insert("agent".to_owned(), "true".to_owned());
-    }
-
-    // Single attempt: a retry after a lost success reply would be answered as
-    // an existing email, with no session, and the new account's token is lost.
-    client.post_no_auth_once("/user/", &form).await
-}
 
 /// Check whether a token is valid.
 ///
@@ -582,8 +545,8 @@ pub async fn oauth_revoke_token(
 /// let anyone enumerate accounts. A success tells the caller nothing. Retained
 /// only so existing callers keep receiving a success response.
 ///
-/// To handle an already-registered email, call signup (`POST /user/`) — it
-/// notifies the existing account and returns the same success as a new signup.
+/// Accounts are created on the website only; existing accounts sign in with
+/// browser login.
 pub async fn email_check(client: &ApiClient, email: &str) -> Result<Value, CliError> {
     let mut form = HashMap::new();
     form.insert("email".to_owned(), email.to_owned());
@@ -793,7 +756,7 @@ pub async fn password_reset_check(client: &ApiClient, code: &str) -> Result<Valu
 mod tests {
     use super::{
         ApiKeyScopeSpec, AuthorizeAccess, HINT_KEY_SCOPES_CHANGED, HINT_SESSION_SCOPES_CHANGED,
-        map_scope_update_conflict, oauth_narrow, pkce_authorize, resolve_key_scopes, sign_up,
+        map_scope_update_conflict, oauth_narrow, pkce_authorize, resolve_key_scopes,
     };
     use crate::client::ApiClient;
     use crate::error::{ApiError, CliError};
@@ -895,39 +858,6 @@ mod tests {
             }
         });
         (addr, seen)
-    }
-
-    /// Sign-up sends exactly once: a 502 is surfaced, never retried, because
-    /// a retry after a lost success reply would lose the new session.
-    #[tokio::test]
-    async fn sign_up_does_not_retry_a_gateway_error() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr").to_string();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&hits);
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                counter.fetch_add(1, Ordering::SeqCst);
-                let mut buf = vec![0u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\
-                          Connection: close\r\n\r\n",
-                    )
-                    .await;
-                let _ = sock.flush().await;
-            }
-        });
-        let client = ApiClient::new(&format!("http://{addr}"), None).expect("client builds");
-        let result = sign_up(&client, "a@example.com", "pw", None, None, false).await;
-        assert!(result.is_err(), "a 502 must surface as an error");
-        // A retrying sender only returns after its retries, so the count is final.
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "sign-up must not retry");
     }
 
     async fn authorize_request_line(

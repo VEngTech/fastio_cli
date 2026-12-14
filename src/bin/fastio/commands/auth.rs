@@ -1,6 +1,6 @@
 /// Auth command implementations for `fastio auth *`.
 ///
-/// Handles browser login (PKCE), logout, status, signup, email
+/// Handles browser login (PKCE), logout, status, email
 /// verification, 2FA management, and API key management.
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -60,24 +60,6 @@ pub async fn execute(
         AuthCommand::Signout => signout(config, ctx).await,
         AuthCommand::InvalidateAll => invalidate_all(ctx).await,
         AuthCommand::Status => status(ctx).await,
-        AuthCommand::Signup {
-            email,
-            password,
-            first_name,
-            last_name,
-            agent,
-        } => {
-            signup(
-                config,
-                ctx,
-                email,
-                password,
-                first_name.as_deref(),
-                last_name.as_deref(),
-                *agent,
-            )
-            .await
-        }
         AuthCommand::Verify { email, code } => verify(ctx, email, code.as_deref()).await,
         AuthCommand::TwoFa(cmd) => two_fa(cmd, ctx).await,
         AuthCommand::ApiKey(cmd) => api_key(cmd, ctx).await,
@@ -156,19 +138,6 @@ pub enum AuthCommand {
     InvalidateAll,
     /// Show authentication status.
     Status,
-    /// Create a new account.
-    Signup {
-        /// Email address.
-        email: String,
-        /// Password.
-        password: String,
-        /// First name.
-        first_name: Option<String>,
-        /// Last name.
-        last_name: Option<String>,
-        /// Create an AI-agent account.
-        agent: bool,
-    },
     /// Send or confirm email verification.
     Verify {
         /// Email address.
@@ -431,7 +400,7 @@ pub(crate) fn pkce_credentials(token_resp: &api::types::PkceTokenResponse) -> St
         refresh_token: token_resp.refresh_token.clone().map(SecretString::from),
         api_key: None,
         // An overflowing server lifetime is stored as no known expiry rather
-        // than wrapping into a bogus timestamp (same rule as sign-up).
+        // than wrapping into a bogus timestamp.
         expires_at: chrono::Utc::now()
             .timestamp()
             .checked_add(token_resp.expires_in),
@@ -1266,75 +1235,6 @@ fn apply_stored_scopes(value: &mut Value, from_store: bool, stored: Option<&Stor
     if let Some(map) = value.as_object_mut() {
         map.insert("scopes".to_owned(), json!(stored.scopes));
     }
-}
-
-/// Create a new user account.
-async fn signup(
-    _config: &Config,
-    ctx: &CommandContext<'_>,
-    email: &str,
-    password: &str,
-    first_name: Option<&str>,
-    last_name: Option<&str>,
-    agent: bool,
-) -> Result<()> {
-    let client = ApiClient::new(ctx.api_base, None).context("failed to create API client")?;
-
-    let resp = api::auth::sign_up(&client, email, password, first_name, last_name, agent)
-        .await
-        .context("signup failed")?;
-
-    // A success WITHOUT a session is the server declining to say whether the
-    // address already had an account. Stay neutral: never "created", never
-    // "already exists", and leave any stored credentials alone.
-    let Some(token) = resp.auth_token.filter(|t| !t.trim().is_empty()) else {
-        let value = json!({
-            "status": "signed_up",
-            "message": "Check your email to finish, then run `fastio auth login`.",
-            "email": email,
-        });
-        ctx.output.render(&value)?;
-        return Ok(());
-    };
-
-    let now = chrono::Utc::now().timestamp();
-    let creds = StoredCredentials {
-        token: Some(SecretString::from(token)),
-        // The sign-up session is a plain token: there is nothing to refresh.
-        refresh_token: None,
-        api_key: None,
-        // Overflow is stored as no known expiry (same rule as `pkce_credentials`).
-        expires_at: resp.expires_in.and_then(|secs| now.checked_add(secs)),
-        user_id: None,
-        email: Some(email.to_owned()),
-        auth_method: Some("signup".to_owned()),
-        // No consent page was involved, so there is no granted entity list.
-        scopes: None,
-    };
-    let persisted = CredentialsFile::load(ctx.config_dir)
-        .and_then(|mut creds_file| creds_file.set(ctx.profile_name, creds, ctx.config_dir));
-
-    let value = match persisted {
-        Ok(()) => json!({
-            "status": "signed_up_and_authenticated",
-            "message": "This session is not refreshed automatically; run `fastio auth login` \
-                        for a refreshable session.",
-            "email": email,
-            "profile": ctx.profile_name,
-        }),
-        // The account exists and the server signed it in; only the local save
-        // failed. Saying so keeps the user from retrying the sign-up.
-        Err(e) => json!({
-            "status": "signed_up",
-            "message": format!(
-                "Account created, but the session could not be saved ({e}). \
-                 Run `fastio auth login` to sign in."
-            ),
-            "email": email,
-        }),
-    };
-    ctx.output.render(&value)?;
-    Ok(())
 }
 
 /// Send or confirm email verification.
@@ -2474,93 +2374,8 @@ mod admin_scope_tests {
         }
     }
 
-    fn signup_cmd() -> AuthCommand {
-        AuthCommand::Signup {
-            email: "new@example.com".to_owned(),
-            password: "pw".to_owned(),
-            first_name: None,
-            last_name: None,
-            agent: false,
-        }
-    }
-
-    /// Sign-up makes ONE request and stores the session it returns as
-    /// `signup`, with no refresh token.
-    #[tokio::test]
-    async fn signup_stores_the_returned_session_from_one_request() {
-        let dir = temp_dir("signup");
-        let output = OutputConfig::from_flags(Some("json"), None, true, true);
-        let (addr, seen) = spawn_route_server(
-            vec![(
-                "POST /user/",
-                r#"{"result":"yes","response":{"auth_token":"jwt-signup","expires_in":2592000,"2factor":false}}"#
-                    .to_owned(),
-            )],
-            None,
-        )
-        .await;
-        let base = format!("http://{addr}");
-        let ctx = CommandContext {
-            output: &output,
-            profile_name: "default",
-            api_base: &base,
-            flag_token: None,
-            config_dir: &dir,
-        };
-        execute(&signup_cmd(), &Config::default(), &ctx)
-            .await
-            .expect("signup succeeds");
-        let reqs = seen.lock().expect("capture lock").clone();
-        assert_eq!(reqs.len(), 1, "exactly one request: {reqs:?}");
-        assert!(reqs[0].line.starts_with("POST /user/"), "{}", reqs[0].line);
-        let file = CredentialsFile::load(&dir).expect("load");
-        let stored = file.get("default").expect("stored");
-        assert_eq!(stored.auth_method.as_deref(), Some("signup"));
-        assert_eq!(
-            stored.token.as_ref().map(|t| t.expose_secret().to_owned()),
-            Some("jwt-signup".to_owned())
-        );
-        assert!(stored.refresh_token.is_none());
-        assert!(stored.expires_at.is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// An `expires_in` that would overflow the expiry timestamp is stored as no
-    /// known expiry instead of panicking or wrapping.
-    #[tokio::test]
-    async fn signup_overflowing_expires_in_stores_no_expiry() {
-        let dir = temp_dir("signup-overflow");
-        let output = OutputConfig::from_flags(Some("json"), None, true, true);
-        let (addr, _seen) = spawn_route_server(
-            vec![(
-                "POST /user/",
-                format!(
-                    r#"{{"result":"yes","response":{{"auth_token":"jwt-signup","expires_in":{},"2factor":false}}}}"#,
-                    i64::MAX
-                ),
-            )],
-            None,
-        )
-        .await;
-        let base = format!("http://{addr}");
-        let ctx = CommandContext {
-            output: &output,
-            profile_name: "default",
-            api_base: &base,
-            flag_token: None,
-            config_dir: &dir,
-        };
-        execute(&signup_cmd(), &Config::default(), &ctx)
-            .await
-            .expect("signup succeeds");
-        let file = CredentialsFile::load(&dir).expect("load");
-        let stored = file.get("default").expect("stored");
-        assert!(stored.token.is_some());
-        assert_eq!(stored.expires_at, None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The same overflow rule for the PKCE token exchange.
+    /// An overflowing PKCE token lifetime is stored as no known expiry rather
+    /// than wrapping into a bogus timestamp.
     #[test]
     fn pkce_credentials_overflowing_expires_in_stores_no_expiry() {
         let resp: fastio_cli::api::types::PkceTokenResponse = serde_json::from_str(&format!(
@@ -2569,59 +2384,6 @@ mod admin_scope_tests {
         ))
         .expect("parses");
         assert_eq!(pkce_credentials(&resp).expires_at, None);
-    }
-
-    /// A success without a session writes nothing and leaves existing
-    /// credentials intact.
-    #[tokio::test]
-    async fn signup_without_a_session_writes_no_credentials() {
-        let dir = temp_dir("signup-neutral");
-        let mut existing = CredentialsFile::load(&dir).expect("load");
-        existing
-            .set(
-                "default",
-                StoredCredentials {
-                    token: Some(SecretString::from("old-token".to_owned())),
-                    refresh_token: None,
-                    api_key: None,
-                    expires_at: None,
-                    user_id: None,
-                    email: None,
-                    auth_method: Some("pkce".to_owned()),
-                    scopes: None,
-                },
-                &dir,
-            )
-            .expect("seed");
-        let output = OutputConfig::from_flags(Some("json"), None, true, true);
-        let (addr, seen) = spawn_route_server(
-            vec![(
-                "POST /user/",
-                r#"{"result":"yes","response":{}}"#.to_owned(),
-            )],
-            None,
-        )
-        .await;
-        let base = format!("http://{addr}");
-        let ctx = CommandContext {
-            output: &output,
-            profile_name: "default",
-            api_base: &base,
-            flag_token: None,
-            config_dir: &dir,
-        };
-        execute(&signup_cmd(), &Config::default(), &ctx)
-            .await
-            .expect("a tokenless success is still a success");
-        assert_eq!(seen.lock().expect("capture lock").len(), 1);
-        let file = CredentialsFile::load(&dir).expect("load");
-        let stored = file.get("default").expect("still there");
-        assert_eq!(
-            stored.token.as_ref().map(|t| t.expose_secret().to_owned()),
-            Some("old-token".to_owned())
-        );
-        assert_eq!(stored.auth_method.as_deref(), Some("pkce"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The ceiling is a request for an access MODE, and the two mode flags map

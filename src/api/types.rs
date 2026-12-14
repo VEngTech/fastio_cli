@@ -35,35 +35,6 @@ where
     }
 }
 
-/// Sign-up response from `POST /user/`.
-///
-/// A successful sign-up may carry a session (`auth_token` + `expires_in`). A
-/// success WITHOUT a token is a normal outcome too — the server does not reveal
-/// whether the address already had an account — so both fields are optional.
-///
-/// `Debug` is implemented manually so the token can never reach a log.
-#[derive(Deserialize)]
-pub struct SignUpResponse {
-    /// JWT session token, when the server signed the new account in.
-    #[serde(default)]
-    pub auth_token: Option<String>,
-    /// Session lifetime in seconds.
-    #[serde(default)]
-    pub expires_in: Option<i64>,
-}
-
-impl fmt::Debug for SignUpResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SignUpResponse")
-            .field(
-                "auth_token",
-                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("expires_in", &self.expires_in)
-            .finish()
-    }
-}
-
 /// 2FA verification response.
 #[derive(Deserialize)]
 pub struct TwoFactorVerifyResponse {
@@ -527,28 +498,7 @@ mod search_mode_tests {
 
 #[cfg(test)]
 mod auth_response_tests {
-    use super::{ApiKeyCreateResponse, PkceAuthorizeResponse, PkceTokenResponse, SignUpResponse};
-
-    /// The sign-up session token must never appear in `{:?}`.
-    #[test]
-    fn signup_response_debug_redacts_the_token() {
-        let json = r#"{"auth_token":"jwt-sekrit-value","expires_in":2592000,"2factor":false}"#;
-        let resp: SignUpResponse = serde_json::from_str(json).expect("signup parses");
-        assert_eq!(resp.auth_token.as_deref(), Some("jwt-sekrit-value"));
-        assert_eq!(resp.expires_in, Some(2_592_000));
-        let rendered = format!("{resp:?}");
-        assert!(!rendered.contains("jwt-sekrit-value"), "{rendered}");
-        assert!(rendered.contains("[REDACTED]"), "{rendered}");
-    }
-
-    /// A sign-up success without a session is a normal response, not a parse
-    /// failure.
-    #[test]
-    fn signup_response_without_a_token_parses() {
-        let resp: SignUpResponse = serde_json::from_str("{}").expect("empty signup parses");
-        assert!(resp.auth_token.is_none());
-        assert!(resp.expires_in.is_none());
-    }
+    use super::{ApiKeyCreateResponse, PkceAuthorizeResponse, PkceTokenResponse};
 
     /// `login_url` is optional on the wire so an older server still parses —
     /// the caller decides what its absence means.

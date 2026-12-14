@@ -1152,37 +1152,6 @@ impl ApiClient {
             .await
     }
 
-    /// Perform a form-encoded POST without authentication, with a SINGLE attempt
-    /// and NO retry loop, then unwrap the API envelope.
-    ///
-    /// For **non-idempotent single-use endpoints** where a retry can consume the
-    /// resource and lose the response — specifically the room-invite redeem
-    /// (`POST /room/invites/{token}/redeem`), which atomically burns the one-time
-    /// token and mints an `api_key`. On the shared [`Self::post_no_auth`] retry
-    /// path, a lost response after a server-side burn (a timeout or 502-504 that
-    /// arrives AFTER the server committed) would trigger a re-POST that the
-    /// server answers with the uniform not-found — silently destroying the minted
-    /// key. This method therefore sends exactly once: a transient failure is
-    /// surfaced to the caller (who must treat the invite as possibly-consumed)
-    /// rather than retried. Rate-limit response headers are still parsed for the
-    /// caller's benefit; a 429 is surfaced as [`CliError::RateLimit`].
-    pub async fn post_no_auth_once<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        form: &HashMap<String, String>,
-    ) -> Result<T, CliError> {
-        tracing::trace!(
-            method = "POST",
-            path = %redact_path_for_log(path),
-            form = ?redact_form_for_log(form),
-            "api request (no auth, single-attempt)"
-        );
-        let resp = self
-            .send_request_once(|| self.inner.post(self.url(path)).form(form))
-            .await?;
-        self.handle_response(resp).await
-    }
-
     /// Perform an AUTHENTICATED form-encoded POST with NO retry loop — exactly
     /// one attempt on the wire.
     ///
@@ -1191,7 +1160,7 @@ impl ApiClient {
     /// agent key and revokes the old one on every call): a transport
     /// failure after the server processed the request must surface to the
     /// caller rather than silently minting twice. 429 maps to `RateLimit`
-    /// without sleeping (mirrors [`Self::post_no_auth_once`]).
+    /// without sleeping.
     pub async fn post_once<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -3091,7 +3060,7 @@ impl ApiClient {
     /// Send a request EXACTLY ONCE — no retry loop, no transient-error backoff.
     ///
     /// The single-attempt counterpart to [`Self::send_request_with_retry`], for
-    /// non-idempotent single-use endpoints (see [`Self::post_no_auth_once`])
+    /// non-idempotent single-use endpoints (see [`Self::post_once`])
     /// where a re-send after a lost-but-committed response destroys the resource.
     /// A 429 is still surfaced as [`CliError::RateLimit`] and rate-limit response
     /// headers are still parsed, but a network error, timeout, or 502-504 is
