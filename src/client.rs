@@ -27,6 +27,36 @@ const CLIENT_USER_AGENT: &str = concat!("fastio-cli/", env!("CARGO_PKG_VERSION")
 /// Default request timeout in seconds.
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
+/// Leading text of the [`CliError::Parse`] raised when an envelope response
+/// body could not be read or is not JSON (for example an HTML error page from
+/// a gateway). The HTTP status follows as ` (HTTP {status})`; read it back
+/// with [`unparseable_response_status`].
+pub const UNPARSEABLE_RESPONSE_PREFIX: &str = "failed to parse API response";
+
+/// The [`CliError::Parse`] for an envelope body that could not be read or
+/// parsed, carrying the response's HTTP status.
+fn unparseable_response(status: reqwest::StatusCode, cause: &dyn std::fmt::Display) -> CliError {
+    CliError::Parse(format!(
+        "{UNPARSEABLE_RESPONSE_PREFIX} (HTTP {}): {cause}",
+        status.as_u16()
+    ))
+}
+
+/// The HTTP status of an unreadable / non-JSON envelope response, or `None`
+/// for any other error. Lets a poll loop retry an HTML 5xx page while still
+/// treating an HTML 4xx (or a malformed 200) as the failure it is.
+#[must_use]
+pub fn unparseable_response_status(err: &CliError) -> Option<u16> {
+    let CliError::Parse(msg) = err else {
+        return None;
+    };
+    let rest = msg
+        .strip_prefix(UNPARSEABLE_RESPONSE_PREFIX)?
+        .strip_prefix(" (HTTP ")?;
+    let (status, _) = rest.split_once(')')?;
+    status.parse().ok()
+}
+
 /// Connection timeout (seconds) for the dedicated streaming-download client.
 ///
 /// The streaming client carries this connect timeout but **no** overall body
@@ -167,6 +197,14 @@ const SECRET_LOG_KEYS: &[&str] = &[
     // File Share recipient link password (sent in the `x-ve-password` request
     // header; defense-in-depth in case it ever lands in a logged body/form).
     PASSWORD_HEADER,
+    // Watch delivery destinations: the Anthropic API key of an
+    // `anthropic_session` destination (write-only form field), and a webhook
+    // destination's receiver `url`, which may itself carry a capability token.
+    // The destination calls do not trace bodies at all (see
+    // [`ApiClient::get_body_untraced`]); these entries cover any other path a
+    // value with the same name could take.
+    "anthropic_api_key",
+    "url",
 ];
 
 /// Name of the request header carrying a File Share recipient's link password.
@@ -443,6 +481,28 @@ enum ReplayPolicy {
     Never,
 }
 
+/// Whether a parsed response body may be written to the trace log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyTrace {
+    /// Trace it after [`redact_secret_values_for_log`] (every ordinary call).
+    Redacted,
+    /// Never trace it, redacted or not (the `*_body_untraced` calls).
+    Withheld,
+}
+
+/// How many times a `*_body_untraced` request may go on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Attempts {
+    /// Retry transient failures exactly like the ordinary call with the same
+    /// HTTP method ([`ApiClient::get`] / [`ApiClient::post`]).
+    Retry,
+    /// Exactly one request, and a redirect is never followed — the
+    /// [`ApiClient::post_once_no_redirect`] discipline, for calls whose
+    /// response carries a one-time secret or whose effect must not repeat.
+    Once,
+}
+
 /// A response that has been received (status + headers) but whose body has NOT
 /// been read yet, carried together with the two facts a later body-read retry
 /// needs: the METHOD that produced it (is re-sending it safe?) and the retry
@@ -609,6 +669,14 @@ impl ApiClient {
             reqwest::Client::builder()
                 .default_headers(headers)
                 .redirect(reqwest::redirect::Policy::none())
+                // No protocol-level resend either: the single-attempt mints
+                // (`post_once_no_redirect`, `post_body_untraced(.., Once)`)
+                // ride this client and must put exactly one request on the
+                // wire. This applies to EVERY caller of this client: the
+                // password-bearing File Share calls keep their own retry loop
+                // above reqwest, and `post_json_no_replay` now fails closed on
+                // an HTTP/2 refused-stream instead of reqwest resending it.
+                .retry(reqwest::retry::never())
                 .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
                 .connect_timeout(Duration::from_secs(30))
                 .pool_idle_timeout(Duration::from_secs(POOL_IDLE_TIMEOUT_SECS))
@@ -730,6 +798,24 @@ impl ApiClient {
         self.token
             .as_ref()
             .map(secrecy::ExposeSecret::expose_secret)
+    }
+
+    /// An independent handle with the same base URL, token, detail level and
+    /// connection pools.
+    ///
+    /// For callers that hold this client behind a lock and must not keep the
+    /// lock across a long request (a long-poll): copy, release, then await.
+    #[must_use]
+    pub fn detached(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            base_url: self.base_url.clone(),
+            token: self.token.clone(),
+            detail: self.detail,
+            streaming_client: self.streaming_client.clone(),
+            no_redirect_envelope_client: self.no_redirect_envelope_client.clone(),
+            no_redirect_streaming_client: self.no_redirect_streaming_client.clone(),
+        }
     }
 
     /// Return the base URL for this client.
@@ -1221,6 +1307,136 @@ impl ApiClient {
             ));
         }
         self.handle_response(resp).await
+    }
+
+    /// Authenticated GET whose request query and response body are NEVER
+    /// written to the trace log — only the method and path are.
+    ///
+    /// For endpoints whose responses carry values that must not reach a log
+    /// even redacted by key name (a webhook receiver URL, which can embed a
+    /// capability token). Retries like [`Self::get_with_params`]; no
+    /// `?output=` detail is injected.
+    pub async fn get_body_untraced<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T, CliError> {
+        tracing::trace!(
+            method = "GET",
+            path = %redact_path_for_log(path),
+            "api request (body not traced)"
+        );
+        let buffered = self
+            .send_and_read_with_retry(
+                || {
+                    let mut req = self.inner.get(self.url(path)).query(query);
+                    if let Some(auth) = self.auth_header() {
+                        req = req.header(AUTHORIZATION, auth);
+                    }
+                    req
+                },
+                false,
+                ReplayPolicy::IfMethodIsSafe,
+                false,
+            )
+            .await?;
+        Self::handle_envelope_body_traced(buffered.status, buffered.body, BodyTrace::Withheld)
+    }
+
+    /// Authenticated form POST whose form and response body are NEVER written
+    /// to the trace log — only the method and path are.
+    ///
+    /// For forms that carry a credential (an Anthropic API key) and responses
+    /// that carry a one-time secret (a webhook signing secret). `attempts`
+    /// chooses between [`Self::post`]'s retry behaviour and
+    /// [`Self::post_once_no_redirect`]'s single attempt.
+    pub async fn post_body_untraced<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: &HashMap<String, String>,
+        attempts: Attempts,
+    ) -> Result<T, CliError> {
+        tracing::trace!(
+            method = "POST",
+            path = %redact_path_for_log(path),
+            attempts = ?attempts,
+            "api request (body not traced)"
+        );
+        match attempts {
+            Attempts::Retry => {
+                let buffered = self
+                    .send_and_read_with_retry(
+                        || {
+                            let mut req = self.inner.post(self.url(path)).form(form);
+                            if let Some(auth) = self.auth_header() {
+                                req = req.header(AUTHORIZATION, auth);
+                            }
+                            req
+                        },
+                        false,
+                        ReplayPolicy::IfMethodIsSafe,
+                        false,
+                    )
+                    .await?;
+                Self::handle_envelope_body_traced(
+                    buffered.status,
+                    buffered.body,
+                    BodyTrace::Withheld,
+                )
+            }
+            Attempts::Once => {
+                let url = self.url(path);
+                let resp = self
+                    .send_request_once(|| {
+                        let mut req = self.no_redirect_envelope_client.post(&url).form(form);
+                        if let Some(auth) = self.auth_header() {
+                            req = req.header(AUTHORIZATION, auth);
+                        }
+                        req
+                    })
+                    .await?;
+                if resp.status().is_redirection() {
+                    return Err(CliError::Parse(
+                        "the server answered with an unexpected redirect; it was not followed"
+                            .to_owned(),
+                    ));
+                }
+                let status = resp.status();
+                let body = resp
+                    .bytes()
+                    .await
+                    .map_err(crate::error::without_request_url);
+                Self::handle_envelope_body_traced(status, body, BodyTrace::Withheld)
+            }
+        }
+    }
+
+    /// Authenticated DELETE whose response body is NEVER written to the trace
+    /// log — only the method and path are. Retries like [`Self::delete`].
+    pub async fn delete_body_untraced<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, CliError> {
+        tracing::trace!(
+            method = "DELETE",
+            path = %redact_path_for_log(path),
+            "api request (body not traced)"
+        );
+        let buffered = self
+            .send_and_read_with_retry(
+                || {
+                    let mut req = self.inner.delete(self.url(path));
+                    if let Some(auth) = self.auth_header() {
+                        req = req.header(AUTHORIZATION, auth);
+                    }
+                    req
+                },
+                false,
+                ReplayPolicy::IfMethodIsSafe,
+                false,
+            )
+            .await?;
+        Self::handle_envelope_body_traced(buffered.status, buffered.body, BodyTrace::Withheld)
     }
 
     /// Perform a form-encoded POST without authentication, returning the raw
@@ -3394,15 +3610,23 @@ impl ApiClient {
         status: reqwest::StatusCode,
         body: Result<Bytes, reqwest::Error>,
     ) -> Result<T, CliError> {
-        let raw =
-            body.map_err(|e| CliError::Parse(format!("failed to parse API response: {e}")))?;
-        let body: Value = serde_json::from_slice(&raw)
-            .map_err(|e| CliError::Parse(format!("failed to parse API response: {e}")))?;
+        Self::handle_envelope_body_traced(status, body, BodyTrace::Redacted)
+    }
+
+    /// [`Self::handle_envelope_body`] with an explicit body-trace policy.
+    fn handle_envelope_body_traced<T: DeserializeOwned>(
+        status: reqwest::StatusCode,
+        body: Result<Bytes, reqwest::Error>,
+        trace: BodyTrace,
+    ) -> Result<T, CliError> {
+        let raw = body.map_err(|e| unparseable_response(status, &e))?;
+        let body: Value =
+            serde_json::from_slice(&raw).map_err(|e| unparseable_response(status, &e))?;
         // Redact one-time secrets (subscription create/rotate, realtime token,
         // etc.) BEFORE tracing — the raw body must never reach the log even at
         // `RUST_LOG=trace`. Only build the redacted clone when the trace level
         // is actually enabled so the common (untraced) path stays allocation-free.
-        if tracing::enabled!(tracing::Level::TRACE) {
+        if trace == BodyTrace::Redacted && tracing::enabled!(tracing::Level::TRACE) {
             let redacted = redact_secret_values_for_log(&body);
             tracing::trace!(body = %redacted, "api response body");
         }
@@ -6421,6 +6645,29 @@ mod tests {
             seen.load(Ordering::SeqCst),
             1,
             "a JSON syntax error must NOT be retried"
+        );
+    }
+
+    /// The status of a non-JSON envelope survives into the error, and only
+    /// that error shape yields one.
+    #[test]
+    fn unparseable_response_carries_its_status() {
+        let err = super::unparseable_response(reqwest::StatusCode::BAD_GATEWAY, &"expected value");
+        assert!(
+            matches!(&err, CliError::Parse(m) if m.starts_with("failed to parse API response"))
+        );
+        assert_eq!(super::unparseable_response_status(&err), Some(502));
+        let ok = super::unparseable_response(reqwest::StatusCode::OK, &"x");
+        assert_eq!(super::unparseable_response_status(&ok), Some(200));
+        assert_eq!(
+            super::unparseable_response_status(&CliError::Parse(
+                "failed to parse API response: x".to_owned()
+            )),
+            None
+        );
+        assert_eq!(
+            super::unparseable_response_status(&CliError::Parse("other".to_owned())),
+            None
         );
     }
 

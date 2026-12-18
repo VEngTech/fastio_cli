@@ -242,7 +242,9 @@ Pipelines that need machine-parseable output can opt back in with
 | `suggestion` | Suggested edits on notes: `create` (`--quote` with `--replacement` or `--delete`), `list`, `reply`, `edit`, `withdraw`, `accept`, `reject`. `accept` rewrites the note and exits `5` when it can only be accepted in the editor |
 | `export` | Export a note to pdf, docx, odt, html, txt, or md (`--to`), with optional comments and tracked changes; download it (`--output`) or save a copy to the workspace (`--save-copy`); `export status` resumes a job |
 | `convert` | Server-side file conversion: `rotate`, `flip`, `image` (jpg/png), `to-pdf`, `pages` (keep/remove/rotate PDF pages), `clip` and `media` (video/audio); `--destination new_file\|new_version\|download`, `--wait` to poll and download; `convert status` / `convert download` resume a job |
-| `event` | Activity events, search, polling, org-wide storage change feed (`event changes`) |
+| `event` | Activity events, search, polling; storage change feeds (`event changes --org-id\|--workspace\|--share`, with `--folder` / `--wait` on workspace and share feeds) and `event watch` (follows a workspace or share feed as JSONL; exits `6` on a gap) |
+| `watch` | Workspace Watch: change notifications for a workspace or share (`create`, `list`, `info`, `pause`, `resume`, `delete`), and `listen` — a local receiver on 127.0.0.1 that verifies signed webhook deliveries and prints each as a JSON line (no login needed; front it with your own HTTPS tunnel or reverse proxy). For pull instead of push: `event changes --workspace\|--share [--folder] [--wait]` and `event watch` (JSONL change / checkpoint / gap records; resume from the last checkpoint, dedupe on `event_id`) |
+| `destination` | Where watches deliver (per org): webhook or Anthropic session destinations — `create`, `list`, `info`, `update`, `pause`, `resume`, `rotate`, `replace-key`, `test`, `delete`. Webhook signing secrets are shown once (or written to a new `--secret-file`); Anthropic keys are read only from `--anthropic-key-file` |
 | `preview` | File preview URLs and transforms |
 | `asset` | Org/workspace/user asset management |
 
@@ -280,7 +282,7 @@ The CLI includes a built-in [Model Context Protocol](https://modelcontextprotoco
 fastio mcp
 ```
 
-This exposes the CLI's action-routed tool surface as MCP tools over stdio, compatible with Claude Desktop, VS Code, and other MCP-compatible clients. A few high-risk or local-byte operations (fileshare upload write-back and ws-token, and service account management, which mints secrets) remain CLI-only.
+This exposes the CLI's action-routed tool surface as MCP tools over stdio, compatible with Claude Desktop, VS Code, and other MCP-compatible clients. A few high-risk or local-byte operations (fileshare upload write-back and ws-token, and service account management, which mints secrets) remain CLI-only. Likewise watch destinations: the MCP `watch` tool manages watches and lists destinations, but creating or changing a destination is CLI-only.
 
 Tool responses are rendered as GitHub-flavored Markdown by default,
 byte-equivalent to the Fastio API's `?output=markdown` output.
@@ -374,6 +376,7 @@ fastio configure list
 | `2` | Invalid arguments |
 | `3` | Compare-and-swap conflict — the version or thread state you sent is no longer current; re-read and try again |
 | `5` | The suggestion could not be accepted with the note closed — open the note to accept it, or follow the hint (try again shortly when the note is busy; re-read first when an earlier attempt's outcome is unknown) |
+| `6` | `event watch` stopped on an expired cursor (a `gap` record was written) — re-bootstrap and re-list |
 
 ## Configuration
 

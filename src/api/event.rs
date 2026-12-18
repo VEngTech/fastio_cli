@@ -275,20 +275,120 @@ pub async fn summarize_events(
     }
 }
 
-/// Build the query map for [`org_changes`].
+/// Which storage change feed to read.
+///
+/// The org feed covers every workspace and share in the org that the caller
+/// can read; the workspace and share feeds cover one profile and additionally
+/// accept `wait` (long-poll) and `folder_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangeScope<'a> {
+    /// `GET /org/{org_id}/events/changes/`.
+    Org(&'a str),
+    /// `GET /workspace/{workspace_id}/events/changes/`.
+    Workspace(&'a str),
+    /// `GET /share/{share_id}/events/changes/`.
+    Share(&'a str),
+}
+
+impl ChangeScope<'_> {
+    /// The scope's profile id.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Org(id) | Self::Workspace(id) | Self::Share(id) => id,
+        }
+    }
+
+    /// `org`, `workspace` or `share`.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Org(_) => "org",
+            Self::Workspace(_) => "workspace",
+            Self::Share(_) => "share",
+        }
+    }
+
+    /// The feed route for this scope, with the id percent-encoded.
+    #[must_use]
+    pub fn path(&self) -> String {
+        format!(
+            "/{}/{}/events/changes/",
+            self.kind(),
+            urlencoding::encode(self.id())
+        )
+    }
+
+    /// Whether this is the org-wide feed.
+    fn is_org(&self) -> bool {
+        matches!(self, Self::Org(_))
+    }
+}
+
+/// Largest `wait` (seconds) the workspace and share feeds accept.
+pub const CHANGES_MAX_WAIT_SECS: u32 = 25;
+
+/// Largest `limit` the change feeds accept.
+pub const CHANGES_MAX_LIMIT: u32 = 1000;
+
+/// Query parameters for [`changes`]. Every field is optional; all unset is a
+/// bootstrap with no query string.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ChangesParams<'a> {
+    /// Cursor from the previous page, sent back unchanged. `None` bootstraps.
+    pub cursor: Option<&'a str>,
+    /// Maximum rows to return (1-1000; server default 250).
+    pub limit: Option<u32>,
+    /// Long-poll seconds (0-25). Workspace and share feeds only.
+    pub wait: Option<u32>,
+    /// Restrict to one folder subtree. Workspace and share feeds only.
+    pub folder_id: Option<&'a str>,
+}
+
+/// Build the query map for [`changes`].
 ///
 /// The cursor is inserted RAW: the transport encodes query values, so
 /// pre-encoding here would double-encode the `+`, `/` and `=` an opaque cursor
 /// routinely carries and the server would refuse it as invalid.
-fn build_changes_query(cursor: Option<&str>, limit: Option<u32>) -> HashMap<String, String> {
+fn build_changes_query(params: &ChangesParams<'_>) -> HashMap<String, String> {
     let mut query = HashMap::new();
-    if let Some(c) = cursor {
+    if let Some(c) = params.cursor {
         query.insert("cursor".to_owned(), c.to_owned());
     }
-    if let Some(l) = limit {
+    if let Some(l) = params.limit {
         query.insert("limit".to_owned(), l.to_string());
     }
+    if let Some(w) = params.wait {
+        query.insert("wait".to_owned(), w.to_string());
+    }
+    if let Some(f) = params.folder_id {
+        query.insert("folder_id".to_owned(), f.to_owned());
+    }
     query
+}
+
+/// Read one page of a storage change feed.
+///
+/// Omit `cursor` to bootstrap (no changes plus a head cursor); pass the
+/// returned `cursor` back unchanged to follow. A transient 503 is retried by
+/// the client with the same cursor — nothing is consumed. Map failures with
+/// [`map_changes_error`] for scope-specific recovery hints.
+pub async fn changes(
+    client: &ApiClient,
+    scope: &ChangeScope<'_>,
+    params: &ChangesParams<'_>,
+) -> Result<Value, CliError> {
+    // The scope id goes into the path: refuse anything but 19 digits before a
+    // request exists.
+    crate::api::watch::require_profile_id(scope.id(), &format!("{} ID", scope.kind()))?;
+    let path = scope.path();
+    let query = build_changes_query(params);
+    if query.is_empty() {
+        client.get(&path).await
+    } else {
+        client.get_with_params(&path, &query).await
+    }
 }
 
 /// Read the org-wide storage change feed.
@@ -306,34 +406,49 @@ pub async fn org_changes(
     cursor: Option<&str>,
     limit: Option<u32>,
 ) -> Result<Value, CliError> {
-    let path = format!("/org/{}/events/changes/", urlencoding::encode(org_id));
-    let query = build_changes_query(cursor, limit);
-    if query.is_empty() {
-        client.get(&path).await
-    } else {
-        client.get_with_params(&path, &query).await
-    }
+    changes(
+        client,
+        &ChangeScope::Org(org_id),
+        &ChangesParams {
+            cursor,
+            limit,
+            ..ChangesParams::default()
+        },
+    )
+    .await
 }
 
-/// Per-call-site code the change feed answers (HTTP 406) for a cursor that is
-/// malformed, altered, or minted for a different caller / org / credential
-/// scope. Observed on the live route.
+/// Per-call-site code the org change feed answers (HTTP 406) for a cursor that
+/// is malformed, altered, or minted for a different caller / org / credential
+/// scope. Observed on the live route, which sends no `params.reason` for it.
 ///
 /// A code-keyed mapping is a fuse: numeric codes are unique per call site and
 /// may be reassigned if the site is removed. Delete this arm if the route stops
-/// emitting it.
+/// emitting it. Org feed only.
 const CHANGES_CURSOR_INVALID_CODE: u32 = 158_008;
 
-/// Per-call-site code the change feed answers (HTTP 403) when the caller can
-/// read no workspace or share in the org at all.
+/// Per-call-site code the org change feed answers (HTTP 403) when the caller
+/// can read no workspace or share in the org at all.
 const CHANGES_NOTHING_READABLE_CODE: u32 = 135_626;
 
-/// Stable `params.reason` the change feed sends (HTTP 406) for an expired
-/// cursor. Keyed on the reason rather than a code, since the reason is the
-/// documented discriminator.
+/// Per-call-site code the workspace / share change feeds answer (HTTP 403, no
+/// `params`) when the caller cannot read the scope. A fuse like the org
+/// codes above; scoped feeds only.
+const SCOPED_NOTHING_READABLE_CODE: u32 = 198_608;
+
+/// Stable `params.reason` for a `folder_id` that is not a visible folder in
+/// the scope (HTTP 406). Scoped feeds only.
+const CHANGES_FOLDER_INVALID_REASON: &str = "folder_invalid";
+
+/// Stable `params.reason` for an expired cursor (HTTP 406). The reason, not
+/// the numeric code, is the documented discriminator.
 const CHANGES_CURSOR_EXPIRED_REASON: &str = "cursor_expired";
 
-/// Recovery hint for an expired change-feed cursor.
+/// Stable `params.reason` for a cursor that is not valid for this caller or
+/// scope (HTTP 406).
+const CHANGES_CURSOR_INVALID_REASON: &str = "cursor_invalid";
+
+/// Recovery hint for an expired org change-feed cursor.
 pub const HINT_CHANGES_CURSOR_EXPIRED: &str = "The change-feed cursor has expired — the gap since it was issued is longer \
      than this org's retention allows, so changes may have been missed. Resynchronize: call again \
      WITHOUT a cursor to take a fresh head cursor, then re-list every workspace and share in \
@@ -351,33 +466,110 @@ pub const HINT_CHANGES_NOTHING_READABLE: &str = "This credential can read no wor
      no change feed here. Retrying will not help; access to a workspace or share in the org (or a \
      credential scoped to one) is what changes this.";
 
-/// The change-feed-specific recovery hint for `api`, if it is one of the
-/// feed's own refusals. Every other error keeps its generic hint.
-fn org_changes_hint(api: &crate::error::ApiError) -> Option<&'static str> {
-    match api.http_status {
-        406 if api.field_reason() == Some(CHANGES_CURSOR_EXPIRED_REASON) => {
-            Some(HINT_CHANGES_CURSOR_EXPIRED)
-        }
-        406 if api.code == CHANGES_CURSOR_INVALID_CODE => Some(HINT_CHANGES_CURSOR_INVALID),
-        403 if api.code == CHANGES_NOTHING_READABLE_CODE => Some(HINT_CHANGES_NOTHING_READABLE),
+/// Recovery hint for an expired workspace or share change-feed cursor.
+pub const HINT_SCOPED_CURSOR_EXPIRED: &str = "The change-feed cursor has expired — more time passed since it was issued \
+     than the feed retains, so changes may have been missed. Resynchronize: call again WITHOUT a \
+     cursor to take a fresh head cursor, then re-list this workspace or share (or folder) in full \
+     before following again.";
+
+/// Recovery hint for an invalid workspace or share change-feed cursor.
+pub const HINT_SCOPED_CURSOR_INVALID: &str = "This cursor is not valid here — it is malformed, was altered, or was issued \
+     for a different workspace, share, folder, login or token. Re-bootstrap: call again WITHOUT a \
+     cursor, then re-list this workspace or share in full. Always send the returned cursor back \
+     unchanged, with the same credential and the same scope.";
+
+/// Recovery hint for a `folder_id` the workspace or share feed refused.
+pub const HINT_SCOPED_FOLDER_INVALID: &str = "The folder (`--folder` / `folder_id`) must be a folder you can see inside \
+     this workspace or share — not a file, link, deleted folder, or a folder from somewhere else. \
+     Check the folder ID, or omit it to follow the whole workspace or share.";
+
+/// Recovery hint for a caller that cannot read a workspace or share feed.
+pub const HINT_SCOPED_NOTHING_READABLE: &str = "This credential cannot read changes in this workspace or share — it is not a \
+     member, has lost access, or its token scope does not cover it. Retrying will not help; use a \
+     credential that can read this workspace or share.";
+
+/// A change-feed refusal that needs its own handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangesRefusal {
+    /// The cursor is past the feed's retention: changes may have been missed.
+    CursorExpired,
+    /// The cursor is malformed, altered, or bound to another caller or scope.
+    CursorInvalid,
+    /// The caller can read nothing in the org, or cannot read the workspace
+    /// or share.
+    NothingReadable,
+    /// The `folder_id` is not a visible folder in the scope (scoped feeds).
+    FolderInvalid,
+}
+
+/// Classify a change-feed failure. `None` for every error that is not one of
+/// the feed's own refusals.
+///
+/// Cursor refusals are keyed on `params.reason`; the org feed additionally
+/// keeps its measured per-site codes, since it sends no reason for an invalid
+/// cursor.
+#[must_use]
+pub fn changes_refusal(scope: &ChangeScope<'_>, err: &CliError) -> Option<ChangesRefusal> {
+    match err {
+        CliError::Api(api) | CliError::MappedApi { api, .. } => refusal_for(scope.is_org(), api),
         _ => None,
     }
 }
 
-/// Re-hint an [`org_changes`] failure.
+/// [`changes_refusal`] on a bare [`crate::error::ApiError`].
+fn refusal_for(org: bool, api: &crate::error::ApiError) -> Option<ChangesRefusal> {
+    match api.http_status {
+        406 if api.field_reason() == Some(CHANGES_CURSOR_EXPIRED_REASON) => {
+            Some(ChangesRefusal::CursorExpired)
+        }
+        406 if api.field_reason() == Some(CHANGES_CURSOR_INVALID_REASON) => {
+            Some(ChangesRefusal::CursorInvalid)
+        }
+        406 if org && api.code == CHANGES_CURSOR_INVALID_CODE => {
+            Some(ChangesRefusal::CursorInvalid)
+        }
+        406 if !org && api.field_reason() == Some(CHANGES_FOLDER_INVALID_REASON) => {
+            Some(ChangesRefusal::FolderInvalid)
+        }
+        403 if org && api.code == CHANGES_NOTHING_READABLE_CODE => {
+            Some(ChangesRefusal::NothingReadable)
+        }
+        403 if !org && api.code == SCOPED_NOTHING_READABLE_CODE => {
+            Some(ChangesRefusal::NothingReadable)
+        }
+        _ => None,
+    }
+}
+
+/// The recovery hint for `refusal` on the org feed (`org`) or a scoped feed.
+fn refusal_hint(org: bool, refusal: ChangesRefusal) -> &'static str {
+    match (org, refusal) {
+        (true, ChangesRefusal::CursorExpired) => HINT_CHANGES_CURSOR_EXPIRED,
+        (true, ChangesRefusal::CursorInvalid) => HINT_CHANGES_CURSOR_INVALID,
+        (false, ChangesRefusal::CursorExpired) => HINT_SCOPED_CURSOR_EXPIRED,
+        (false, ChangesRefusal::CursorInvalid) => HINT_SCOPED_CURSOR_INVALID,
+        (true, ChangesRefusal::NothingReadable) => HINT_CHANGES_NOTHING_READABLE,
+        (false, ChangesRefusal::NothingReadable) => HINT_SCOPED_NOTHING_READABLE,
+        (_, ChangesRefusal::FolderInvalid) => HINT_SCOPED_FOLDER_INVALID,
+    }
+}
+
+/// Re-hint a [`changes`] failure.
 ///
-/// The feed's expired-cursor, invalid-cursor and nothing-readable refusals get
-/// a specific recovery hint via [`CliError::MappedApi`]. Anything else — a
-/// credential-scope 403, a 2FA refusal, a validation error — passes through
-/// untouched so its existing hint still renders. Shared by the CLI and MCP
-/// surfaces so both give the same advice.
+/// The feed's own refusals get a scope-specific recovery hint via
+/// [`CliError::MappedApi`]. Anything else — a credential-scope 403, a 2FA
+/// refusal, a validation error — passes through untouched so its existing hint
+/// still renders. Shared by the CLI and MCP surfaces so both give the same
+/// advice.
 #[must_use]
-pub fn map_org_changes_error(err: CliError) -> CliError {
+pub fn map_changes_error(scope: &ChangeScope<'_>, err: CliError) -> CliError {
+    let org = scope.is_org();
     match err {
-        CliError::Api(api) => match org_changes_hint(&api) {
-            Some(hint) => CliError::MappedApi {
+        CliError::Api(api) => match refusal_for(org, &api) {
+            Some(refusal) => CliError::MappedApi {
                 api,
-                hint: Some(hint),
+                hint: Some(refusal_hint(org, refusal)),
             },
             None => CliError::Api(api),
         },
@@ -385,24 +577,36 @@ pub fn map_org_changes_error(err: CliError) -> CliError {
     }
 }
 
+/// Re-hint an [`org_changes`] failure: [`map_changes_error`] on the org feed.
+#[must_use]
+pub fn map_org_changes_error(err: CliError) -> CliError {
+    map_changes_error(&ChangeScope::Org(""), err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        HINT_CHANGES_CURSOR_EXPIRED, HINT_CHANGES_CURSOR_INVALID, HINT_CHANGES_NOTHING_READABLE,
+        ChangeScope, ChangesParams, ChangesRefusal, HINT_CHANGES_CURSOR_EXPIRED,
+        HINT_CHANGES_CURSOR_INVALID, HINT_CHANGES_NOTHING_READABLE, HINT_SCOPED_CURSOR_EXPIRED,
+        HINT_SCOPED_CURSOR_INVALID, HINT_SCOPED_FOLDER_INVALID, HINT_SCOPED_NOTHING_READABLE,
         SearchEventsParams, SummarizeEventsParams, build_changes_query, build_search_query,
-        build_summarize_query, map_org_changes_error,
+        build_summarize_query, changes_refusal, map_changes_error, map_org_changes_error,
     };
     use crate::error::{ApiError, CliError, HINT_ENTITY_SCOPE, HINT_SCOPE_INCORRECT};
     use serde_json::json;
 
     #[test]
     fn changes_query_empty_on_bootstrap() {
-        assert!(build_changes_query(None, None).is_empty());
+        assert!(build_changes_query(&ChangesParams::default()).is_empty());
     }
 
     #[test]
     fn changes_query_forwards_cursor_raw_and_limit() {
-        let q = build_changes_query(Some("ab+c/d=="), Some(500));
+        let q = build_changes_query(&ChangesParams {
+            cursor: Some("ab+c/d=="),
+            limit: Some(500),
+            ..ChangesParams::default()
+        });
         // Raw: the transport encodes query values exactly once.
         assert_eq!(q.get("cursor").map(String::as_str), Some("ab+c/d=="));
         assert_eq!(q.get("limit").map(String::as_str), Some("500"));
@@ -411,9 +615,178 @@ mod tests {
 
     #[test]
     fn changes_query_limit_only() {
-        let q = build_changes_query(None, Some(1));
+        let q = build_changes_query(&ChangesParams {
+            limit: Some(1),
+            ..ChangesParams::default()
+        });
         assert_eq!(q.get("limit").map(String::as_str), Some("1"));
         assert!(!q.contains_key("cursor"));
+    }
+
+    /// `wait=0` is an explicit "do not hold" and must be sent, not dropped.
+    #[test]
+    fn changes_query_forwards_wait_and_folder() {
+        let q = build_changes_query(&ChangesParams {
+            wait: Some(0),
+            folder_id: Some("f1"),
+            ..ChangesParams::default()
+        });
+        assert_eq!(q.get("wait").map(String::as_str), Some("0"));
+        assert_eq!(q.get("folder_id").map(String::as_str), Some("f1"));
+        assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn scope_paths_follow_the_routes() {
+        assert_eq!(
+            ChangeScope::Org("1").path(),
+            "/org/1/events/changes/".to_owned()
+        );
+        assert_eq!(
+            ChangeScope::Workspace("2").path(),
+            "/workspace/2/events/changes/".to_owned()
+        );
+        assert_eq!(
+            ChangeScope::Share("a/b").path(),
+            "/share/a%2Fb/events/changes/".to_owned()
+        );
+    }
+
+    fn reason_406(code: u32, reason: &str) -> CliError {
+        CliError::Api(
+            ApiError::new(code, None, "refused".to_owned(), 406)
+                .with_details(json!({"params": {"reason": reason}})),
+        )
+    }
+
+    /// Scoped feeds branch on `params.reason`, never on the number.
+    #[test]
+    fn scoped_refusals_are_keyed_on_reason() {
+        let ws = ChangeScope::Workspace("1000000000000000001");
+        assert_eq!(
+            changes_refusal(&ws, &reason_406(1, "cursor_expired")),
+            Some(ChangesRefusal::CursorExpired)
+        );
+        assert_eq!(
+            changes_refusal(&ws, &reason_406(187_907, "cursor_invalid")),
+            Some(ChangesRefusal::CursorInvalid)
+        );
+        // The org feed's invalid-cursor CODE does not classify a scoped feed.
+        let bare = CliError::Api(ApiError::new(158_008, None, "x".to_owned(), 406));
+        assert_eq!(changes_refusal(&ws, &bare), None);
+        // A re-hinted error still classifies.
+        let mapped = map_changes_error(&ws, reason_406(1, "cursor_expired"));
+        assert_eq!(
+            changes_refusal(&ws, &mapped),
+            Some(ChangesRefusal::CursorExpired)
+        );
+    }
+
+    #[test]
+    fn scoped_refusals_get_scoped_hints() {
+        let share = ChangeScope::Share("1000000000000000002");
+        assert_eq!(
+            map_changes_error(&share, reason_406(1, "cursor_expired")).suggestion(),
+            Some(HINT_SCOPED_CURSOR_EXPIRED)
+        );
+        assert_eq!(
+            map_changes_error(&share, reason_406(1, "cursor_invalid")).suggestion(),
+            Some(HINT_SCOPED_CURSOR_INVALID)
+        );
+        assert!(!HINT_SCOPED_CURSOR_EXPIRED.contains("profiles."));
+        assert!(!HINT_SCOPED_CURSOR_INVALID.contains("profiles."));
+    }
+
+    /// `changes` refuses a scope id that is not 19 digits before any request.
+    #[tokio::test]
+    async fn changes_refuses_a_bad_scope_id_without_a_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let client = crate::client::ApiClient::new(&base, Some("tok".to_owned())).expect("client");
+        for scope in [
+            ChangeScope::Workspace("1%2F..%2Fping"),
+            ChangeScope::Share("../1"),
+            ChangeScope::Org("123"),
+            ChangeScope::Workspace(""),
+            ChangeScope::Share("100000000000000000a"),
+        ] {
+            let err = super::changes(&client, &scope, &ChangesParams::default())
+                .await
+                .expect_err("refused");
+            assert!(matches!(err, CliError::Parse(_)), "{scope:?}: {err:?}");
+        }
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "no connection may be made"
+        );
+    }
+
+    /// The scoped feed's own folder and access refusals, in the route's shapes.
+    #[test]
+    fn scoped_folder_and_access_refusals_get_scoped_hints() {
+        let ws = ChangeScope::Workspace("1000000000000000001");
+        let share = ChangeScope::Share("1000000000000000002");
+        let folder = || {
+            CliError::Api(
+                ApiError::new(128_346, None, "Invalid folder_id.".to_owned(), 406)
+                    .with_details(json!({"params": {"reason": "folder_invalid"}})),
+            )
+        };
+        let forbidden = || {
+            CliError::Api(ApiError::new(
+                198_608,
+                None,
+                "You do not have permission to read changes here.".to_owned(),
+                403,
+            ))
+        };
+        for scope in [&ws, &share] {
+            assert_eq!(
+                changes_refusal(scope, &folder()),
+                Some(ChangesRefusal::FolderInvalid)
+            );
+            assert_eq!(
+                map_changes_error(scope, folder()).suggestion(),
+                Some(HINT_SCOPED_FOLDER_INVALID)
+            );
+            assert_eq!(
+                changes_refusal(scope, &forbidden()),
+                Some(ChangesRefusal::NothingReadable)
+            );
+            assert_eq!(
+                map_changes_error(scope, forbidden()).suggestion(),
+                Some(HINT_SCOPED_NOTHING_READABLE)
+            );
+        }
+        // The org feed is unchanged: neither shape is re-hinted there, and the
+        // org nothing-readable code does not classify a scoped feed.
+        let org = ChangeScope::Org("1000000000000000003");
+        assert_eq!(changes_refusal(&org, &folder()), None);
+        assert_eq!(changes_refusal(&org, &forbidden()), None);
+        assert!(matches!(
+            map_org_changes_error(forbidden()),
+            CliError::Api(_)
+        ));
+        let org_code = CliError::Api(ApiError::new(135_626, None, "x".to_owned(), 403));
+        assert_eq!(changes_refusal(&ws, &org_code), None);
+        // Another 403 on a scoped feed keeps its existing hint.
+        let scope_403 = CliError::Api(ApiError::new(10545, None, "scope".to_owned(), 403));
+        assert_eq!(
+            map_changes_error(&ws, scope_403).suggestion(),
+            Some(HINT_ENTITY_SCOPE)
+        );
+    }
+
+    /// The org path also honours the documented `cursor_invalid` reason, and
+    /// keeps its `profiles.*` hint text.
+    #[test]
+    fn org_invalid_reason_keeps_the_org_hint() {
+        assert_eq!(
+            map_org_changes_error(reason_406(1, "cursor_invalid")).suggestion(),
+            Some(HINT_CHANGES_CURSOR_INVALID)
+        );
+        assert!(HINT_CHANGES_CURSOR_INVALID.contains("profiles.items"));
     }
 
     /// The body the route sends for an expired cursor: `params` is an OBJECT.

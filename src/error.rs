@@ -1537,7 +1537,7 @@ impl ApiError {
     /// self-inconsistent — and of the two possible readings, "you are locked" is
     /// the one that cannot waste a user's remaining attempts.
     #[must_use]
-    fn is_locked_out(&self) -> bool {
+    pub fn is_locked_out(&self) -> bool {
         self.code == ERR_LOGIN_LOCKED
             || self.param_u64("retry_after_seconds").is_some()
             || self.param_u64("attempts_remaining") == Some(0)

@@ -263,8 +263,9 @@ note points to json/markdown for the note text).
 (no auth, no network) so you know what an id refers to before acting on it —
 handy when an id arrives in a webhook, event, or payload. It reads the
 self-describing length and type prefix: 1-char-type ids are 29 chars; 2-char-type
-ids are 30 chars (this includes the legacy workflow family under `w`, retired
-2026-07 but still decodable for ids minted before the sunset). It reports the
+ids are 30 chars (the legacy workflow types, retired 2026-07 but still decodable
+for ids minted before the sunset, plus non-workflow types such as Task, Comment
+and Watch `ww`/`wx`/`wy`; a leading `w` is not itself workflow). It reports the
 `entity_type`, `family`, `surfacing` tier, and a `recognized` flag. Output is
 always an array of records, so `--format json|table|csv|markdown` and `--fields`
 all apply.
@@ -418,7 +419,127 @@ fastio event changes --org-id ORG_ID --cursor CURSOR --format json
   a rename as `_updated`, can miss some share-only operations and very late
   commits, and never covers user-owned shares.
 
-Over MCP this is the `event` tool's `changes` action (`org_id` required).
+Over MCP this is the `event` tool's `changes` action (exactly one of `org_id`,
+`workspace_id` or `share_id`).
+
+### Watching a workspace or share
+
+The same feed exists per workspace and per share, and watches can push it to
+you.
+
+**Pull one page:** `fastio event changes --workspace WS_ID` (or
+`--share SHARE_ID`), optionally with `--folder NODE_ID` (only changes under
+that folder) and `--wait 0-25` (hold the request until a change arrives). The
+bootstrap / follow / dedupe rules above apply.
+
+**Follow continuously:** `fastio event watch` runs the loop and writes JSONL to
+stdout:
+
+```bash
+fastio event watch --workspace WS_ID [--folder NODE_ID] [--cursor CURSOR] \
+  [--max-events N] [--timeout SECONDS]
+```
+
+- Records: `{"type":"change",…}` per row; `{"type":"checkpoint","cursor":…,
+  "has_more":…}` after each page, EXCEPT an empty page whose cursor did not
+  move and a page cut short by `--max-events`; `{"type":"gap",…}` when the
+  cursor expired, then exit `6`.
+- First run (no `--cursor`): bootstrap first — keep the first checkpoint, THEN
+  list the workspace or share in full, then process the stream. Listing first
+  loses the changes made in between.
+- Resume with `--cursor <last checkpoint's cursor>`: nothing after it is
+  skipped, but rows can arrive again (a held page can redeliver rows), so
+  dedupe on `event_id`.
+- After a `gap` nothing is re-bootstrapped for you: restart without `--cursor`
+  and re-list. `--quiet` is refused.
+
+**Push (watches and destinations):** a watch sends a notification to a
+destination when matching files change.
+
+```bash
+# A webhook destination. The signing secret is shown ONCE:
+fastio destination create --org-id ORG_ID --type webhook --name hooks \
+  --url https://hooks.example.com/fastio --secret-file ./whsec.txt
+# A watch on a workspace (or --share), optionally under one folder:
+fastio watch create --workspace WS_ID --destination DEST_ID --events added,updated
+fastio watch list --workspace WS_ID    # also: info, pause, resume, delete
+```
+
+- `destination create|list|info|update|pause|resume|rotate|replace-key|test|delete`.
+  `create --type webhook` and `rotate` print the `whsec_` secret once: last on
+  stdout, or into `--secret-file` (a new file; an existing path is refused
+  before anything is sent). On Unix the file is created 0600; on Windows the
+  CLI cannot restrict access, so put it in a directory only you can read.
+  `--quiet` / `--fields` are refused
+  there, and `list` / `info` show only a masked secret. After `rotate`, the old
+  secret keeps signing alongside the new one for 24 hours.
+- `--type anthropic_session` and `replace-key` read the Anthropic API key only
+  from `--anthropic-key-file <file|->` (a file, or piped stdin), never from the
+  command line or the environment. On Unix the file must not be readable by
+  group or others; on Windows keep it in a directory only you can read.
+- `destination test` sends a test delivery and exits non-zero when it was not
+  delivered.
+- Create, rotate, replace-key and test are sent once and never retried. If the
+  response is lost, the error says what to do:
+  - create → don't re-run it blindly: `fastio destination list`; if the name
+    is listed, rotate its secret (webhook) or use it (Anthropic session), or
+    delete it;
+  - rotate → rotate again to get a secret you hold (the receiver's current
+    secret keeps verifying for 24 hours);
+  - replace-key → `fastio destination info` and check `key_last4`;
+  - test → check your receiver before testing again.
+- `--folder` matches changes up to 20 folder levels below the folder. Moving a
+  file out of a folder share produces no event on that share's feed (the
+  workspace feed has it).
+
+**Receive webhooks locally:** `fastio watch listen` verifies each delivery's
+Standard Webhooks signature and prints it to stdout as one JSON line:
+
+```bash
+fastio watch listen --port 8787 --secret-file ./whsec.txt \
+  [--secret-file ./previous-whsec.txt]
+```
+
+- Binds 127.0.0.1 only and needs no login. The platform refuses private
+  addresses, so put your own HTTPS tunnel or reverse proxy in front of the port
+  and register that public URL as the destination.
+- Output is always one JSON line per delivery: `--format` / `--fields` do not
+  apply and `--quiet` is refused. On Unix a stdout that cannot be written
+  (for example opened read-only) is refused at startup. On Windows it refuses to
+  start when stdout has no handle (a detached process); run it with stdout
+  attached to a console, file or pipe.
+- Ctrl-C stops accepting, lets in-flight deliveries finish, and exits 0. A
+  second Ctrl-C exits at once (130) and may cut off a response in progress
+  (the sender retries it).
+- Answers 204 only after the line is written and flushed. Refusals: 400 for
+  malformed headers, trailers or a non-JSON body; 401 for a bad signature or
+  a timestamp more than 5 minutes off; 405 for anything but POST; 408 when the
+  body arrives too slowly; 413 over 256 KiB; 431 for an oversized request
+  head (or the connection is reset if the client is still sending the head);
+  503 while the same `webhook-id` is already being written, and 503 if
+  stdout fails (the sender retries either way). After a stdout failure the
+  receiver exits non-zero.
+- A delivery's `webhook-id` is its `eventId`, the same on every retry. The
+  receiver remembers up to 50,000 recent ids for about 20 minutes and drops
+  repeats among them; dedupe on `eventId` yourself as well (and across
+  restarts).
+- A delivery carries `eventId`, `name`, `timestamp`, `data` (including
+  `from_cursor`) and `cursor`. Control messages such as `gap` and
+  `terminated` are emitted as received (they are webhook messages, not the
+  `event watch` gap record). On a `gap`, or to recover anything missed, pull
+  the scoped feed from `data.from_cursor` with the watch's own scope AND
+  folder — the cursor is bound to both, and leaving out `--folder` gets
+  `cursor_invalid`:
+  `fastio event changes --workspace|--share ID [--folder DATA_SCOPE_FOLDER_ID]
+  --cursor FROM_CURSOR`, with a credential that can read that workspace or
+  share (`--folder` is `data.scope.folder_id` when it is set). With no usable
+  `from_cursor`, re-bootstrap the scoped feed and reconcile with a full
+  listing.
+
+Over MCP, the `watch` tool covers `create`, `list`, `details`, `pause`,
+`resume`, `delete` and `destinations` (list only). Destinations cannot be
+created or changed over MCP, and no URL, secret or key is accepted or
+returned; use the CLI for those.
 
 ### Reading a document's text (locate and quote)
 
@@ -973,6 +1094,8 @@ fastio org members list ORG_ID --limit 50 --offset 0
 - Exit code `5` = the suggestion could not be accepted with the note closed —
   open the note to accept it, or follow the hint (try again shortly when the
   note is busy; re-read first when an earlier attempt's outcome is unknown)
+- Exit code `6` = `event watch` stopped on an expired cursor (a `gap` record
+  was written) — re-bootstrap and re-list
 
 Common errors:
 

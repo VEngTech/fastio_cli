@@ -63,6 +63,10 @@ const EXIT_CONFLICT: i32 = 3;
 /// earlier attempt's outcome is unknown and the note must be re-read first).
 const EXIT_NEEDS_EDITOR: i32 = 5;
 
+/// `event watch` stopped because its cursor expired: a `gap` record was
+/// written and changes may have been missed. Re-bootstrap and re-list.
+const EXIT_FEED_GAP: i32 = 6;
+
 // Exit code 4 is intentionally UNASSIGNED. It briefly denoted "contested" —
 // stop retrying, this node is under contention — read from a server-declared
 // flag. That signal was cut 2026-08-24: the field would have shipped as a
@@ -83,10 +87,19 @@ async fn main() -> Result<()> {
             if let Some(hint) = hint {
                 eprintln!("{} {hint}", "hint:".yellow().bold());
             }
-            std::process::exit(exit_code_for(cli_err));
+            std::process::exit(exit_code_for_chain(err, cli_err));
         }
     }
     result
+}
+
+/// [`exit_code_for`], plus markers a command attaches to its error chain.
+fn exit_code_for_chain(err: &anyhow::Error, cli_err: &fastio_cli::error::CliError) -> i32 {
+    if err.downcast_ref::<commands::event::CursorGap>().is_some() {
+        EXIT_FEED_GAP
+    } else {
+        exit_code_for(cli_err)
+    }
 }
 
 /// Classify a `CliError` into the process exit code it should produce.
@@ -277,9 +290,37 @@ fn sign_gate_blocks(command: &Commands) -> bool {
     matches!(command, Commands::Sign(_))
 }
 
+/// The command named in a `--quiet` refusal, if `--quiet` was combined with a
+/// command whose output IS its stdout stream (`event watch`, `watch listen`):
+/// silencing it would discard every record.
+fn quiet_is_refused(command: &Commands, quiet: bool) -> Option<&'static str> {
+    if !quiet {
+        return None;
+    }
+    match command {
+        Commands::Event(cli::EventCommands::Watch { .. }) => Some("event watch"),
+        Commands::Watch(cli::WatchCommands::Listen { .. }) => Some("watch listen"),
+        _ => None,
+    }
+}
+
+/// Refuse [`quiet_is_refused`] combinations as a usage error (exit 2), before
+/// any configuration or network access.
+fn exit_if_quiet_is_refused(command: &Commands, quiet: bool) {
+    if let Some(name) = quiet_is_refused(command, quiet) {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("--quiet cannot be used with `{name}`: its JSONL records are the output"),
+            )
+            .exit();
+    }
+}
+
 /// Core logic extracted so we can intercept errors in `main()`.
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    exit_if_quiet_is_refused(&cli.command, cli.quiet);
 
     // MCP mode: start the MCP server over stdio without tracing (would corrupt stdio).
     if let Commands::Mcp { tools } = &cli.command {
@@ -341,6 +382,12 @@ async fn run() -> Result<()> {
             hint: "Run `fastio --help` to see the available commands.",
         }
         .into());
+    }
+
+    // `watch listen` is a local receiver: it needs no configuration, no login
+    // and no token refresh, so it runs before any of them.
+    if let Commands::Watch(cli::WatchCommands::Listen { port, secret_files }) = &cli.command {
+        return commands::watch_listen::run(*port, secret_files).await;
     }
 
     // Load configuration
@@ -460,6 +507,8 @@ async fn dispatch(
         Commands::Export(c) => commands::export::execute(c, ctx).await,
         Commands::Convert(c) => commands::convert::execute(c, ctx).await,
         Commands::Event(c) => commands::event::execute(&map_event_command(c), ctx).await,
+        Commands::Watch(c) => commands::watch::execute(c, ctx).await,
+        Commands::Destination(c) => commands::destination::execute(c, ctx).await,
         Commands::Dashboard(c) => commands::dashboard::execute(c, ctx).await,
         Commands::Knowledge(c) => commands::knowledge::execute(c, ctx).await,
         Commands::Preview(c) => commands::preview::execute(&map_preview_command(c), ctx).await,
@@ -2129,6 +2178,7 @@ fn map_comment_command(cmd: cli::CommentCommands) -> CommentCommand {
 }
 
 /// Convert clap-parsed event commands to the internal enum.
+#[allow(clippy::too_many_lines)]
 fn map_event_command(cmd: cli::EventCommands) -> EventCommand {
     match cmd {
         cli::EventCommands::List {
@@ -2216,12 +2266,35 @@ fn map_event_command(cmd: cli::EventCommands) -> EventCommand {
         },
         cli::EventCommands::Changes {
             org_id,
+            workspace,
+            share,
+            folder,
             cursor,
             limit,
+            wait,
         } => EventCommand::Changes {
             org_id,
+            workspace,
+            share,
+            folder,
             cursor,
             limit,
+            wait,
+        },
+        cli::EventCommands::Watch {
+            workspace,
+            share,
+            folder,
+            cursor,
+            max_events,
+            timeout,
+        } => EventCommand::Watch {
+            workspace,
+            share,
+            folder,
+            cursor,
+            max_events,
+            timeout,
         },
     }
 }
@@ -3000,8 +3073,34 @@ fn map_system_command(cmd: &cli::SystemCommands) -> SystemCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXIT_CONFLICT, EXIT_FAILURE, EXIT_NEEDS_EDITOR, cli_error_render, exit_code_for};
+    use super::{
+        EXIT_CONFLICT, EXIT_FAILURE, EXIT_FEED_GAP, EXIT_NEEDS_EDITOR, cli_error_render,
+        exit_code_for, exit_code_for_chain,
+    };
     use fastio_cli::error::{ApiError, CliError};
+
+    /// An expired cursor exits with the gap code only when `event watch`
+    /// marked it (after writing the gap record); elsewhere it is a failure.
+    #[test]
+    fn exit_code_feed_gap_only_with_the_marker() {
+        let expired = || {
+            CliError::Api(
+                ApiError::new(187_907, None, "expired".to_owned(), 406)
+                    .with_details(serde_json::json!({"params": {"reason": "cursor_expired"}})),
+            )
+        };
+        let marked = anyhow::Error::new(expired()).context(crate::commands::event::CursorGap);
+        let root = marked
+            .downcast_ref::<CliError>()
+            .expect("root stays a CliError");
+        assert_eq!(exit_code_for_chain(&marked, root), EXIT_FEED_GAP);
+
+        let plain = anyhow::Error::new(expired()).context("failed to read the feed");
+        let root = plain.downcast_ref::<CliError>().expect("root");
+        assert_eq!(exit_code_for_chain(&plain, root), EXIT_FAILURE);
+        assert_ne!(EXIT_FEED_GAP, EXIT_CONFLICT);
+        assert_ne!(EXIT_FEED_GAP, EXIT_NEEDS_EDITOR);
+    }
 
     fn suggestion_refusal(status: u16, params: &serde_json::Value) -> CliError {
         CliError::Api(

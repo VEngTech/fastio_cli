@@ -190,6 +190,20 @@ pub enum Commands {
     /// Activity events.
     #[command(subcommand)]
     Event(EventCommands),
+    /// Watches: get notified when files change in a workspace or share.
+    ///
+    /// A watch delivers a signed notification to a destination (see
+    /// `fastio destination`) or into an agent session when files are added,
+    /// updated, deleted, moved or restored. To consume changes without a
+    /// destination, use `fastio event watch`.
+    #[command(subcommand)]
+    Watch(WatchCommands),
+    /// Watch delivery destinations: signed webhooks and Anthropic sessions.
+    ///
+    /// A webhook destination's signing secret is printed ONCE, by `create`
+    /// and `rotate`; it can never be retrieved again.
+    #[command(subcommand)]
+    Destination(DestinationCommands),
     /// Per-workspace dashboard: the calling member's ranked, actionable card
     /// feed (@mentions, file activity, file versions, and synthesis cards).
     /// Dismiss / snooze / undismiss are per-member and out-of-band — they only
@@ -320,8 +334,8 @@ pub enum Commands {
     /// Inspect Fast.io identifiers offline (no auth, no network).
     ///
     /// Classifies an `OpaqueId` by its self-describing length and type prefix
-    /// (29-char = 1-char type; 30-char = 2-char type — the workflow family
-    /// under `w` plus the non-workflow Task/Comment types), mapping it to its
+    /// (29-char = 1-char type; 30-char = 2-char type — the workflow types plus
+    /// non-workflow types such as Task, Comment and Watch), mapping it to its
     /// entity type and surfacing tier. Useful when an id arrives in a webhook,
     /// event, or payload and you need to know what it refers to before acting
     /// on it.
@@ -5787,29 +5801,34 @@ pub enum EventCommands {
         #[arg(long)]
         offset: Option<u32>,
     },
-    /// Read one page of the org-wide storage change feed.
+    /// Read one page of a storage change feed: the whole org, one workspace,
+    /// or one share.
     ///
-    /// One call and one cursor cover every storage change (file/folder add,
-    /// update, delete, move, copy, restore, links, cloud-sync adds) across every
-    /// workspace and share of the org you can read. This is a single call:
-    /// loop it yourself.
+    /// Exactly one of `--org-id`, `--workspace` or `--share`. The org feed
+    /// covers every storage change (file/folder add, update, delete, move,
+    /// copy, restore, links, cloud-sync adds) across every workspace and share
+    /// of the org you can read; the workspace and share feeds cover one, take
+    /// `--folder` to narrow to a subtree and `--wait` to long-poll. This is a
+    /// single call: loop it yourself, or use `fastio event watch`.
     ///
     /// **Bootstrap:** omit `--cursor`. You get no changes and a head cursor;
-    /// then list every workspace/share in `profiles.items` in full. That
+    /// then list what the feed covers in full (org: every workspace/share in
+    /// `profiles.items`; otherwise the workspace, share or folder). That
     /// listing plus the feed from here on is the complete picture.
     ///
     /// **Follow:** pass the returned `cursor` back unchanged.
-    /// - `has_more: true` → call again now.
-    /// - `has_more: true` with the SAME cursor you sent → the newest changes
-    ///   are still settling; wait about 10 seconds first.
-    /// - `has_more: false` → caught up; poll again later.
+    /// - the SAME cursor you sent comes back (whatever `has_more` says) → the
+    ///   newest changes are still settling; wait about 10 seconds first.
+    /// - otherwise `has_more: true` → call again now.
+    /// - otherwise `has_more: false` → caught up; poll again later (or pass
+    ///   `--wait`).
     ///
     /// An empty `changes` page with `has_more: true` is NOT the end.
     ///
     /// **Dedupe by `event_id`** — a change can be redelivered; the latest
-    /// delivered copy wins. When `profiles.version` changes, re-list
-    /// `profiles.items`. An expired or invalid cursor means re-bootstrap and
-    /// re-list.
+    /// delivered copy wins. On the org feed, when `profiles.version` changes,
+    /// re-list `profiles.items`. An expired or invalid cursor means
+    /// re-bootstrap and re-list.
     ///
     /// **Coverage gaps — reconcile with a periodic full listing:**
     /// - no permanent-delete (purge) events;
@@ -5824,10 +5843,30 @@ pub enum EventCommands {
     /// bootstrap) and print `cursor`, `has_more` and `profiles.version` to
     /// stderr (suppressed by `--quiet`). Use `--format json` for the full
     /// response. See <https://api.fast.io/current/llms/full/>.
+    #[command(group(
+        clap::ArgGroup::new("scope")
+            .required(true)
+            .multiple(false)
+            .args(["org_id", "workspace", "share"])
+    ))]
     Changes {
-        /// Organization ID (19-digit).
+        /// Organization ID (19-digit): the org-wide feed.
         #[arg(long)]
-        org_id: String,
+        org_id: Option<String>,
+        /// Workspace ID (19-digit): this workspace's feed.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Share ID (19-digit): this share's feed.
+        #[arg(long)]
+        share: Option<String>,
+        /// Only changes under this folder (node ID). Workspace and share feeds
+        /// only.
+        #[arg(
+            long,
+            conflicts_with = "org_id",
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
+        folder: Option<String>,
         /// Cursor from the previous response, sent back unchanged. Omit to
         /// bootstrap.
         #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
@@ -5835,6 +5874,385 @@ pub enum EventCommands {
         /// Maximum number of changes to return (1-1000; server default 250).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
         limit: Option<u32>,
+        /// Hold the request up to this many seconds (0-25) until a change
+        /// arrives. Workspace and share feeds only.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            conflicts_with = "org_id",
+            value_parser = clap::value_parser!(u32).range(0..=25)
+        )]
+        wait: Option<u32>,
+    },
+    /// Follow a workspace or share change feed, writing one JSON object per
+    /// line to stdout.
+    ///
+    /// Exactly one of `--workspace` or `--share`. Records (always JSONL;
+    /// `--format` and `--fields` do not apply):
+    /// - `{"type":"change", …}` — one per change, with the feed row's fields
+    ///   (`event_id`, `event`, `object_id`, `created`, …);
+    /// - `{"type":"checkpoint","cursor":…,"has_more":…}` — after each page,
+    ///   including the bootstrap page, EXCEPT an empty page whose cursor did
+    ///   not move and a page cut short by `--max-events`;
+    /// - `{"type":"gap","reason":"cursor_expired",…}` — the cursor expired and
+    ///   changes may have been missed; the command then exits 6.
+    ///
+    /// **Resume:** after a stop or crash, pass the last checkpoint's `cursor`
+    /// as `--cursor`. No change after it is skipped; some may be delivered
+    /// again, so dedupe on `event_id`. Without `--cursor` the watch
+    /// bootstraps from now: keep its first checkpoint, THEN list the workspace
+    /// or share in full, then process the feed from that checkpoint (a change
+    /// made during the listing arrives through the feed; dedupe on
+    /// `event_id`). Listing before bootstrapping loses changes made in
+    /// between. `--quiet` is refused: the JSONL is the output.
+    ///
+    /// After a `gap`, nothing is re-bootstrapped for you: restart without
+    /// `--cursor` and re-list. An invalid cursor exits 1.
+    ///
+    /// Pacing follows the feed: a cursor that has not moved is not asked again
+    /// for about 10 seconds, whatever `has_more` says; otherwise waiting pages
+    /// are read at once and an idle feed is long-polled. Transient errors are
+    /// retried with backoff.
+    ///
+    /// Stops with exit 0 at `--timeout`, after `--max-events` changes, or on
+    /// Ctrl-C (the current line is finished first).
+    #[command(group(
+        clap::ArgGroup::new("scope")
+            .required(true)
+            .multiple(false)
+            .args(["workspace", "share"])
+    ))]
+    Watch {
+        /// Workspace ID (19-digit).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Share ID (19-digit).
+        #[arg(long)]
+        share: Option<String>,
+        /// Only changes under this folder (node ID).
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        folder: Option<String>,
+        /// Resume from this checkpoint cursor. Omit to start from now.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        cursor: Option<String>,
+        /// Stop after writing this many change records.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        max_events: Option<u64>,
+        /// Stop after this many seconds. One deadline covers requests, retries
+        /// and pauses.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+    },
+}
+
+// ─── Watch ──────────────────────────────────────────────────────────────────
+
+/// Watch subcommands.
+#[derive(Subcommand, Debug)]
+#[non_exhaustive]
+pub enum WatchCommands {
+    /// Create a watch on a workspace or share.
+    ///
+    /// The request is sent once and never retried: if the outcome is unknown,
+    /// list the watches before creating another.
+    #[command(group(
+        clap::ArgGroup::new("scope")
+            .required(true)
+            .args(["workspace", "share"])
+    ))]
+    Create {
+        /// Workspace ID (19 digits) to watch.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Share ID (19 digits) to watch.
+        #[arg(long)]
+        share: Option<String>,
+        /// Change kinds to deliver, comma-separated: added, updated,
+        /// deleted, moved, restored. The server default is added,updated.
+        #[arg(long)]
+        events: Option<String>,
+        /// Only changes under this folder (node ID) and its subfolders.
+        #[arg(long)]
+        folder: Option<String>,
+        /// Destination ID (`wx…`) to deliver to.
+        #[arg(long)]
+        destination: Option<String>,
+        /// Seconds of quiet before a delivery is sent (10-300; server
+        /// default 30).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(10..=300))]
+        debounce: Option<u32>,
+        /// Longest a delivery is held back while changes keep arriving
+        /// (10-600 seconds, at least the debounce; server default 120).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(10..=600))]
+        max_wait: Option<u32>,
+        /// Whether changes you make yourself are ignored (`true` or `false`;
+        /// server default true).
+        #[arg(long, value_parser = clap::value_parser!(bool))]
+        exclude_self: Option<bool>,
+        /// The agent session ID to deliver into.
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    /// List watches on a workspace or share, or across an org.
+    ///
+    /// Non-admins see only their own watches. The output carries `total` and
+    /// `has_more`; page with `--limit` / `--offset`.
+    #[command(group(
+        clap::ArgGroup::new("scope")
+            .required(true)
+            .args(["workspace", "share", "org_id"])
+    ))]
+    List {
+        /// Workspace ID (19 digits).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Share ID (19 digits).
+        #[arg(long)]
+        share: Option<String>,
+        /// Org ID (19 digits): every watch in the org you can see.
+        #[arg(long)]
+        org_id: Option<String>,
+        /// Only watches delivering to this destination (`--org-id` only).
+        #[arg(long, requires = "org_id")]
+        destination: Option<String>,
+        /// Only watches in this state (`--org-id` only).
+        #[arg(long, requires = "org_id", value_parser = ["active", "paused", "disabled"])]
+        state: Option<String>,
+        /// Rows per page (1-200; server default 50).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+        /// Rows to skip.
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    /// Show a watch.
+    Info {
+        /// Watch ID (`ww…`).
+        watch_id: String,
+    },
+    /// Pause a watch: nothing is delivered until it is resumed.
+    Pause {
+        /// Watch ID (`ww…`).
+        watch_id: String,
+    },
+    /// Resume a paused watch.
+    Resume {
+        /// Watch ID (`ww…`).
+        watch_id: String,
+    },
+    /// Delete a watch.
+    Delete {
+        /// Watch ID (`ww…`).
+        watch_id: String,
+        /// Skip the confirmation prompt (required when not interactive).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Receive signed webhook deliveries locally and print each one as a
+    /// JSON line.
+    ///
+    /// Listens on 127.0.0.1 only and needs no login. The platform delivers
+    /// only to public HTTPS URLs, so put your own HTTPS tunnel or reverse
+    /// proxy in front of this port and register that URL as the webhook
+    /// destination.
+    ///
+    /// Each delivery's Standard Webhooks signature is checked over the exact
+    /// body (timestamp within 5 minutes; either `--secret-file` may match).
+    /// A verified body is written to stdout as one compact JSON line, and the
+    /// sender gets 204 only after the line is written and flushed. The JSON
+    /// lines are the output: `--format` and `--fields` do not apply, and
+    /// `--quiet` is refused. Refusals: 400 malformed headers, trailers or a
+    /// non-JSON body, 401 bad signature or stale timestamp, 405 not POST, 408
+    /// body too slow, 413 over 256 KiB, 431 request head too large (or the
+    /// connection is reset if the client is still sending the head), 503 the
+    /// same id is already being written or stdout failed (the sender retries;
+    /// after a stdout failure the receiver stops). A delivery's `webhook-id` is
+    /// its `eventId`, the same on every retry; one of the last 50,000 ids
+    /// written within about 20 minutes is acknowledged without printing it
+    /// again. Dedupe on `eventId` yourself as well, and across restarts.
+    ///
+    /// On Unix a stdout that cannot be written is refused at startup. On
+    /// Windows it refuses to start when stdout has no handle (a detached
+    /// process); run it with stdout attached to a console, file or pipe.
+    ///
+    /// Ctrl-C stops accepting, lets in-flight deliveries finish and exits 0; a
+    /// second Ctrl-C exits at once (130) and may cut off a response in
+    /// progress.
+    ///
+    /// A `gap` record, or any doubt, means: pull the scoped change feed from
+    /// `data.from_cursor` with the watch's own scope AND folder (the cursor is
+    /// bound to both): `fastio event changes --workspace|--share <id>
+    /// [--folder <data.scope.folder_id>] --cursor <from_cursor>`, with a
+    /// credential that can read that workspace or share.
+    Listen {
+        /// Port on 127.0.0.1. `0` picks a free port; the address is printed
+        /// to stderr.
+        #[arg(long)]
+        port: u16,
+        /// File holding the destination's `whsec_` signing secret (one line;
+        /// on Unix it must not be readable by group or others; on Windows
+        /// keep it in a directory only you can read). Pass it twice while a
+        /// rotated secret overlaps the previous one.
+        #[arg(long = "secret-file", value_name = "FILE", required = true)]
+        secret_files: Vec<std::path::PathBuf>,
+    },
+}
+
+// ─── Destination ────────────────────────────────────────────────────────────
+
+/// Destination kinds accepted by `destination create --type`.
+pub const DESTINATION_TYPES: [&str; 2] = ["webhook", "anthropic_session"];
+
+/// Destination subcommands.
+#[derive(Subcommand, Debug)]
+#[non_exhaustive]
+pub enum DestinationCommands {
+    /// Create a destination.
+    ///
+    /// `--type webhook` needs `--url` and prints the signing secret ONCE: to
+    /// stdout (last), or into `--secret-file`, which must not exist yet.
+    /// `--quiet` and `--fields` are refused. `--type anthropic_session` reads
+    /// the Anthropic API key from `--anthropic-key-file` (a file only you can
+    /// read, or `-` for piped stdin); it is never accepted on the command line
+    /// or from the environment. The request is sent once and never retried.
+    Create {
+        /// Org ID (19 digits).
+        #[arg(long)]
+        org_id: String,
+        /// Destination kind.
+        #[arg(long = "type", value_parser = DESTINATION_TYPES)]
+        destination_type: String,
+        /// Display name.
+        #[arg(long)]
+        name: String,
+        /// Receiver URL (webhook): public HTTPS, no credentials or fragment.
+        #[arg(long)]
+        url: Option<String>,
+        /// File holding the Anthropic API key (`anthropic_session`), or `-` to
+        /// read it from piped stdin. One line; on Unix the file must not be
+        /// readable by group or others (on Windows, keep it in a directory
+        /// only you can read).
+        #[arg(long)]
+        anthropic_key_file: Option<String>,
+        /// Agent ID allowed to use this destination (repeatable).
+        #[arg(long = "allowed-agent-id")]
+        allowed_agent_ids: Vec<String>,
+        /// Write the webhook signing secret to this NEW file (0600 on Unix;
+        /// on Windows use a directory only you can read) instead of stdout.
+        /// Refused, before anything is sent, if the path exists.
+        #[arg(long)]
+        secret_file: Option<std::path::PathBuf>,
+    },
+    /// List the org's destinations (secrets and keys are never shown; only
+    /// `secret_masked` / `key_set` / `key_last4`).
+    List {
+        /// Org ID (19 digits).
+        #[arg(long)]
+        org_id: String,
+        /// Every member's destinations, not only yours (org admins only).
+        #[arg(long)]
+        all: bool,
+        /// Rows per page (1-200; server default 50).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+        /// Rows to skip.
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    /// Show a destination (secrets and keys are never shown).
+    Info {
+        /// Destination ID (`wx…`).
+        destination_id: String,
+        /// Org ID (19 digits).
+        #[arg(long)]
+        org_id: String,
+    },
+    /// Change a destination's name, URL or allowed agents.
+    #[command(group(
+        clap::ArgGroup::new("changes")
+            .required(true)
+            .multiple(true)
+            .args(["name", "url", "allowed_agent_ids"])
+    ))]
+    Update {
+        /// Destination ID (`wx…`).
+        destination_id: String,
+        /// Org ID (19 digits).
+        #[arg(long)]
+        org_id: String,
+        /// New display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// New receiver URL (webhook).
+        #[arg(long)]
+        url: Option<String>,
+        /// Agent ID allowed to use this destination (repeatable; replaces
+        /// the list).
+        #[arg(long = "allowed-agent-id")]
+        allowed_agent_ids: Vec<String>,
+    },
+    /// Pause deliveries to a destination.
+    Pause {
+        /// Destination ID (`wx…`).
+        destination_id: String,
+        /// Org ID (19 digits).
+        #[arg(long)]
+        org_id: String,
+    },
+    /// Resume deliveries to a destination.
+    Resume {
+        /// Destination ID (`wx…`).
+        destination_id: String,
+        /// Org ID (19 digits).
+        #[arg(long)]
+        org_id: String,
+    },
+    /// Issue a new webhook signing secret, printed ONCE.
+    ///
+    /// The previous secret keeps verifying for 24 hours, so a receiver can
+    /// switch over. `--quiet` and `--fields` are refused. Sent once and never
+    /// retried.
+    Rotate {
+        /// Destination ID (`wx…`).
+        destination_id: String,
+        /// Org ID (19 digits).
+        #[arg(long)]
+        org_id: String,
+        /// Write the new secret to this NEW file (0600 on Unix; on Windows use
+        /// a directory only you can read) instead of stdout. Refused, before
+        /// anything is sent, if the path exists.
+        #[arg(long)]
+        secret_file: Option<std::path::PathBuf>,
+    },
+    /// Replace an `anthropic_session` destination's Anthropic API key.
+    ReplaceKey {
+        /// Destination ID (`wx…`).
+        destination_id: String,
+        /// Org ID (19 digits).
+        #[arg(long)]
+        org_id: String,
+        /// File holding the new key, or `-` for piped stdin (see `create`).
+        #[arg(long)]
+        anthropic_key_file: String,
+    },
+    /// Send a test delivery. Exits non-zero when it was not delivered.
+    Test {
+        /// Destination ID (`wx…`).
+        destination_id: String,
+        /// Org ID (19 digits).
+        #[arg(long)]
+        org_id: String,
+    },
+    /// Delete a destination. Watches delivering to it stop.
+    Delete {
+        /// Destination ID (`wx…`).
+        destination_id: String,
+        /// Org ID (19 digits).
+        #[arg(long)]
+        org_id: String,
+        /// Skip the confirmation prompt (required when not interactive).
+        #[arg(long)]
+        yes: bool,
     },
 }
 

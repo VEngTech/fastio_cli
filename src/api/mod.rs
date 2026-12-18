@@ -65,6 +65,9 @@ pub mod upload;
 pub mod upload_integrity;
 /// User profile endpoints.
 pub mod user;
+/// Workspace Watch endpoints: change-notification watches and their
+/// delivery destinations.
+pub mod watch;
 /// Workspace management endpoints.
 pub mod workspace;
 
