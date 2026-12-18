@@ -7,9 +7,12 @@
 //!   types).
 //! - **2-character** type prefix → **30 chars**. This space is shared by the
 //!   **workflow family** (a master `w` plus a sub-type) AND the newer
-//!   **non-workflow** 30-char types — Task (`ta`/`tb`/`tc`) and Comment
-//!   (`ca`/`cb`). A length-30 id is therefore classified by looking its 2-char
-//!   prefix up in a combined map, NOT by assuming it must be workflow.
+//!   **non-workflow** 30-char types — Task (`ta`/`tb`/`tc`), Comment
+//!   (`ca`/`cb`), and Workspace Watch (`ww` watch, `wx` destination, `wy`
+//!   delivery). A length-30 id is therefore classified by looking its 2-char
+//!   prefix up in a combined map, NOT by assuming it must be workflow — and NOT
+//!   by assuming a leading `w` means workflow: the Watch types lead with `w`
+//!   too.
 //!
 //! A formatted (display) id inserts a `-` every 5 characters, so the hyphenated
 //! forms are 34 (29-char) and 35 (30-char) chars; the raw, dash-free form is
@@ -30,7 +33,8 @@
 //!
 //! A length-30 id is classified by its 2-char prefix against a combined map:
 //! the workflow family (`w*`) plus the non-workflow 30-char Task (`ta`/`tb`/
-//! `tc`) and Comment (`ca`/`cb`) types. An unmapped 2-char prefix is `unknown`.
+//! `tc`), Comment (`ca`/`cb`) and Watch (`ww`/`wx`/`wy`) types. An unmapped
+//! 2-char prefix is `unknown`.
 //! The old single-character workflow codes (`g`, `h`, `j`, …) are
 //! **transitional** and will be **reassigned to new, non-workflow types** in a
 //! later cleanup. A 29-char id whose 1-char code is not in the documented
@@ -83,9 +87,9 @@ pub struct Classification {
     /// Length of [`raw`](Self::raw) — 29 or 30 for an `OpaqueId`; some other
     /// value for non-`OpaqueId` input.
     pub length: usize,
-    /// The type code read from the prefix: 2 chars for the shared 30-char family
-    /// (the workflow `w*` types plus the non-workflow Task `ta`/`tb`/`tc` and
-    /// Comment `ca`/`cb` types), 1 char otherwise. `None` when the input is not
+    /// The type code read from the prefix: 2 chars for the 30-char ids (the
+    /// workflow types plus non-workflow types such as Task `ta`/`tb`/`tc`,
+    /// Comment `ca`/`cb` and Watch `ww`/`wx`/`wy`), 1 char otherwise. `None` when the input is not
     /// `OpaqueId`-shaped.
     pub type_code: Option<String>,
     /// The mapped entity type, or `"Unknown"` when unrecognized.
@@ -125,8 +129,9 @@ pub fn canonicalize(id: &str) -> String {
 /// the server accepts).
 ///
 /// Per the §4 contract, a length-30 id is classified by its 2-char prefix
-/// against the combined workflow (`w*`) + non-workflow 30-char (Task `ta`/`tb`/
-/// `tc`, Comment `ca`/`cb`) map; an unmapped 2-char prefix is `unknown`. A
+/// against the combined workflow + non-workflow 30-char (Task `ta`/`tb`/`tc`,
+/// Comment `ca`/`cb`, Watch `ww`/`wx`/`wy`) map; an unmapped 2-char prefix is
+/// `unknown`. A
 /// 29-char id whose single-char code is unmapped is reported `unknown` (it may
 /// be a transitional workflow code pending reassignment) rather than guessed.
 #[must_use]
@@ -169,9 +174,9 @@ pub fn classify(id: &str) -> Classification {
         .to_ascii_lowercase();
 
     if length == 30 {
-        // Length-30 family: a 2-char type prefix. This is the workflow family
-        // (`w*`) PLUS the newer non-workflow 30-char Task (`ta`/`tb`/`tc`) and
-        // Comment (`ca`/`cb`) types. An unmapped 2-char prefix is unknown.
+        // Length-30 ids: a 2-char type prefix. The workflow types PLUS the
+        // newer non-workflow Task (`ta`/`tb`/`tc`), Comment (`ca`/`cb`) and
+        // Watch (`ww`/`wx`/`wy`) types. An unmapped 2-char prefix is unknown.
         if let Some((entity_type, family, surfacing, note)) = lookup_len30(&code) {
             Classification {
                 input: input.to_owned(),
@@ -186,7 +191,7 @@ pub fn classify(id: &str) -> Classification {
             }
         } else {
             let note = if code.starts_with('w') {
-                "unrecognized workflow subtype code (length-30, leads with 'w')"
+                "length-30 with an unmapped 2-char type code beginning with 'w'"
             } else {
                 "length-30 with an unmapped 2-char type prefix — not a recognized Fast.io OpaqueId"
             };
@@ -270,15 +275,30 @@ pub fn to_json(c: &Classification) -> Value {
 /// Resolve a length-30 (2-char prefix) id to `(entity, family, surfacing,
 /// note)`. The length-30 space is shared by the workflow family (`w*`, looked
 /// up via [`lookup_workflow`]) and the newer NON-workflow 30-char types: Task
-/// (`ta`/`tb`/`tc`) and Comment (`ca`/`cb`). An unmapped 2-char prefix returns
-/// `None` (classified as unknown).
+/// (`ta`/`tb`/`tc`), Comment (`ca`/`cb`) and Watch (`ww`/`wx`/`wy`). An
+/// unmapped 2-char prefix returns `None` (classified as unknown).
 fn lookup_len30(code: &str) -> Option<(&'static str, &'static str, Surfacing, &'static str)> {
-    // Non-workflow 30-char types take precedence over the `w*` family lookup;
-    // their prefixes never start with `w`, so there is no overlap, but listing
-    // them first keeps the family assignment explicit.
+    // Non-workflow 30-char types take precedence over the `w*` family lookup.
+    // Most never start with `w`, but the Workspace Watch types (`ww` watch,
+    // `wx` delivery destination, `wy` delivery / event) DO: they share the `w`
+    // lead with the workflow family without belonging to it. Matching them
+    // here, first, is what keeps them from being read as workflow codes — none
+    // of the three is in [`lookup_workflow`], and they must never be added
+    // there.
     let non_workflow = match code {
         "ta" | "tb" | "tc" => Some(("Task", Surfacing::Surfaced, "a task record")),
         "ca" | "cb" => Some(("Comment", Surfacing::Surfaced, "a comment record")),
+        "ww" => Some(("Watch", Surfacing::Surfaced, "a change-notification watch")),
+        "wx" => Some((
+            "WatchDestination",
+            Surfacing::Surfaced,
+            "a watch delivery destination",
+        )),
+        "wy" => Some((
+            "WatchDelivery",
+            Surfacing::Surfaced,
+            "a watch delivery (its event id)",
+        )),
         _ => None,
     };
     if let Some((entity, surfacing, note)) = non_workflow {
@@ -587,6 +607,34 @@ mod tests {
         }
     }
 
+    /// The Workspace Watch types lead with `w` but are NOT workflow codes:
+    /// each classifies as its own non-workflow entity, hyphenated or raw.
+    #[test]
+    fn length_30_watch_prefixes_are_non_workflow_not_workflow() {
+        for (code, entity) in [
+            ("ww", "Watch"),
+            ("wx", "WatchDestination"),
+            ("wy", "WatchDelivery"),
+        ] {
+            for id in [id_of(code, 30), hyphenate(&id_of(code, 30))] {
+                let c = classify(&id);
+                assert!(c.recognized, "{id} should be recognized");
+                assert_eq!(c.family, "non-workflow", "{id}");
+                assert_eq!(c.entity_type, entity, "{id}");
+                assert_eq!(c.type_code.as_deref(), Some(code));
+                assert_eq!(c.surfacing, Some(Surfacing::Surfaced));
+            }
+            assert!(
+                lookup_workflow(code).is_none(),
+                "{code} must never be in the workflow map"
+            );
+        }
+        // The workflow trigger keeps its own classification.
+        let trigger = classify(&id_of("wd", 30));
+        assert_eq!(trigger.family, "workflow");
+        assert_eq!(trigger.entity_type, "WorkflowTrigger");
+    }
+
     #[test]
     fn length_30_unmapped_t_or_c_prefix_is_unknown() {
         // Only the specific Task/Comment subtypes are mapped; a sibling like
@@ -605,7 +653,7 @@ mod tests {
         assert!(!c.recognized);
         assert_eq!(c.family, "unknown");
         assert_eq!(c.type_code.as_deref(), Some("wz"));
-        assert!(c.note.contains("workflow subtype"));
+        assert!(c.note.contains("beginning with 'w'"), "{}", c.note);
     }
 
     #[test]

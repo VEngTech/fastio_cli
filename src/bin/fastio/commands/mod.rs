@@ -326,8 +326,8 @@ pub(crate) fn validate_json_object_array(
 /// Distinguishes the three cases the previous `Err(_) => {}` collapsed into one
 /// (silent loop-to-timeout):
 /// - [`PollAction::RateLimited`] — honor the server's `retry_after`;
-/// - [`PollAction::RetryTransient`] — a 5xx / network / I/O blip; back off and
-///   retry on the next tick;
+/// - [`PollAction::RetryTransient`] — a 5xx / network blip or an unreadable
+///   response body; back off and retry on the next tick;
 /// - [`PollAction::Fatal`] — a persistent, non-transient error (404 / 403 /
 ///   400 / parse / a non-rate-limit 4xx). Surface it instead of looping.
 ///
@@ -343,21 +343,35 @@ pub(crate) enum PollAction {
     Fatal(fastio_cli::error::CliError),
 }
 
+/// Back-off for a 429 that reached the poll loop as an API error but is not an
+/// account lockout. Never zero: an immediate retry of a 429 is refused again.
+const POLL_API_429_BACKOFF_SECS: u64 = 30;
+
 /// Classify a poll-tick [`CliError`] into a [`PollAction`].
 ///
 /// The 401 re-auth short-circuit is handled by the caller before this is
 /// reached. Rate limits sleep their advertised interval; all 5xx (`500..=599`),
-/// request timeouts, transport, and I/O errors are transient; everything else
-/// (4xx other than 408/429, parse, config) is fatal so a 404/403 no longer
-/// loops silently to the deadline.
+/// request timeouts, transport errors, and an unreadable or non-JSON 5xx
+/// response body (an HTML gateway page once the client's own retries are spent)
+/// are transient; everything else (4xx other than 408/429, other parse errors
+/// including a non-JSON 4xx or 2xx, a request that cannot be built, config,
+/// local I/O) is fatal so a 404/403 no longer loops silently to the deadline.
 ///
-/// `pub(crate)` so the Ripley/metadata wait loops share this exact policy.
+/// An account lockout (a 429 the client keeps as an API error) is fatal:
+/// retrying during the lockout cannot succeed. A local I/O error — a closed
+/// stdout, a full disk — is fatal too: repeating the request does not fix it.
+///
+/// `pub(crate)` so the Ripley/metadata/feed wait loops share this exact policy.
 pub(crate) fn classify_poll_error(err: fastio_cli::error::CliError) -> PollAction {
     use fastio_cli::error::CliError;
     match err {
         CliError::RateLimit { retry_after_secs } => PollAction::RateLimited { retry_after_secs },
         CliError::Api(ref e) => match e.http_status {
-            429 | 408 => PollAction::RateLimited {
+            429 if e.is_locked_out() => PollAction::Fatal(err),
+            429 => PollAction::RateLimited {
+                retry_after_secs: POLL_API_429_BACKOFF_SECS,
+            },
+            408 => PollAction::RateLimited {
                 retry_after_secs: 0,
             },
             // All server errors are transient — a 500 during a long-running
@@ -366,10 +380,20 @@ pub(crate) fn classify_poll_error(err: fastio_cli::error::CliError) -> PollActio
             500..=599 => PollAction::RetryTransient,
             _ => PollAction::Fatal(err),
         },
-        // Transport/timeout and transient I/O are worth another tick.
-        CliError::Http(_) | CliError::Io(_) => PollAction::RetryTransient,
-        // Parse / config / auth(other) — and, conservatively, any future
-        // non-exhaustive variant — are surfaced rather than looped.
+        // A request that cannot even be built (a bad base URL), or a redirect
+        // the policy refuses, fails the same way every time.
+        CliError::Http(ref e) if e.is_builder() || e.is_redirect() => PollAction::Fatal(err),
+        // Transport/timeout is worth another tick.
+        CliError::Http(_) => PollAction::RetryTransient,
+        // A non-JSON 5xx page is a gateway blip; a non-JSON 4xx or 2xx is not.
+        CliError::Parse(_)
+            if fastio_cli::client::unparseable_response_status(&err)
+                .is_some_and(|s| (500..=599).contains(&s)) =>
+        {
+            PollAction::RetryTransient
+        }
+        // Local I/O, other parse, config, auth(other) — and, conservatively,
+        // any future non-exhaustive variant — are surfaced rather than looped.
         _ => PollAction::Fatal(err),
     }
 }
@@ -392,6 +416,8 @@ pub mod confirm;
 pub mod convert;
 /// Per-workspace dashboard (actionable card feed) commands.
 pub mod dashboard;
+/// Watch delivery destination commands (webhooks, Anthropic sessions).
+pub mod destination;
 /// File and folder download commands.
 pub mod download;
 /// Audit and activity event commands.
@@ -444,6 +470,12 @@ pub mod upload;
 pub mod user;
 /// Terminal markdown viewer command (`fastio view`).
 pub mod view;
+/// Watch management commands (change notifications on a workspace or share).
+pub mod watch;
+/// `fastio watch listen`: a loopback receiver for signed webhook deliveries.
+pub mod watch_listen;
+/// Signature verification for `fastio watch listen` (private to the binary).
+mod watch_verify;
 /// Workspace management commands.
 pub mod workspace;
 
@@ -501,6 +533,111 @@ mod tests {
             classify_poll_error(CliError::Parse("x".to_owned())),
             PollAction::Fatal(_)
         ));
+    }
+
+    /// A lockout is never retried; any other API-shaped 429 waits first.
+    #[test]
+    fn classify_poll_error_lockout_429_is_not_retried_immediately() {
+        let lockout = CliError::Api(fastio_cli::error::ApiError::new(
+            10760,
+            None,
+            "Too many failed sign-in attempts.".to_owned(),
+            429,
+        ));
+        assert!(matches!(classify_poll_error(lockout), PollAction::Fatal(_)));
+        match classify_poll_error(api_err(429)) {
+            PollAction::RateLimited { retry_after_secs } => assert!(retry_after_secs > 0),
+            _ => panic!("a non-lockout API 429 must back off"),
+        }
+    }
+
+    /// An HTML 5xx surfaces as an unparseable-body error once the client's own
+    /// retries are spent; that is transient, unlike other parse failures.
+    #[test]
+    fn classify_poll_error_unparseable_body_backs_off_only_for_5xx() {
+        let html = |status: u16| {
+            CliError::Parse(format!(
+                "{} (HTTP {status}): expected value at line 1 column 1",
+                fastio_cli::client::UNPARSEABLE_RESPONSE_PREFIX
+            ))
+        };
+        assert!(matches!(
+            classify_poll_error(html(503)),
+            PollAction::RetryTransient
+        ));
+        for status in [200u16, 401, 403, 404] {
+            assert!(
+                matches!(classify_poll_error(html(status)), PollAction::Fatal(_)),
+                "non-JSON {status} must stay fatal"
+            );
+        }
+        let deserialize = CliError::Parse("failed to deserialize response: x".to_owned());
+        assert!(matches!(
+            classify_poll_error(deserialize),
+            PollAction::Fatal(_)
+        ));
+    }
+
+    /// A request that cannot be built (a malformed base URL) is not retried.
+    #[test]
+    fn classify_poll_error_builder_error_is_fatal() {
+        let built = reqwest::Client::new()
+            .get("not a url")
+            .build()
+            .expect_err("an unparseable URL cannot build");
+        assert!(built.is_builder());
+        assert!(matches!(
+            classify_poll_error(CliError::Http(built)),
+            PollAction::Fatal(_)
+        ));
+    }
+
+    /// A redirect the client's policy refuses is not retried either.
+    #[tokio::test]
+    async fn classify_poll_error_redirect_error_is_fatal() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /again\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::limited(0))
+            .build()
+            .expect("client");
+        let err = client
+            .get(format!("http://{addr}/start"))
+            .send()
+            .await
+            .expect_err("the redirect is refused");
+        assert!(err.is_redirect(), "{err:?}");
+        assert!(matches!(
+            classify_poll_error(CliError::Http(err)),
+            PollAction::Fatal(_)
+        ));
+    }
+
+    /// A local I/O failure (a closed stdout) is fatal, never retried.
+    #[test]
+    fn classify_poll_error_io_is_fatal() {
+        let broken = CliError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "closed",
+        ));
+        assert!(matches!(classify_poll_error(broken), PollAction::Fatal(_)));
     }
 
     #[test]

@@ -240,7 +240,7 @@ fn parse_conversion(record: &Value) -> Result<Conversion> {
 }
 
 /// Whether an error is an expired or rejected credential (HTTP 401).
-fn is_auth_expired(err: &CliError) -> bool {
+pub(crate) fn is_auth_expired(err: &CliError) -> bool {
     matches!(
         err,
         CliError::Api(api) | CliError::MappedApi { api, .. } if api.http_status == 401
@@ -275,14 +275,14 @@ fn should_rebuild(
 /// Whether a 401 during polling may trigger a renewal: always the first
 /// time, and again only if a status read succeeded since the last renewal,
 /// so two 401s in a row surface instead of looping.
-fn may_renew(renewed_before: bool, read_succeeded_since: bool) -> bool {
+pub(crate) fn may_renew(renewed_before: bool, read_succeeded_since: bool) -> bool {
     !renewed_before || read_succeeded_since
 }
 
 /// After a 401, renew a stored session the same way startup does and build a
 /// new client. `None` when the client should not be rebuilt (see
 /// [`should_rebuild`]), so the caller keeps the original error.
-async fn renewed_client(ctx: &CommandContext<'_>) -> Option<ApiClient> {
+pub(crate) async fn renewed_client(ctx: &CommandContext<'_>) -> Option<ApiClient> {
     let outcome = fastio_cli::auth::token::refresh_if_needed(
         ctx.api_base,
         ctx.profile_name,

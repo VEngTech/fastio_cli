@@ -20,8 +20,8 @@ Both modes share a common API layer, ensuring zero code duplication.
         v                    v                         v
 +----------------+   +------------------+     +------------------+
 |  cli.rs        |   |  commands/       |     |  mcp/            |
-|  Clap derive   |   |  30 command      |     |  MCP server      |
-|  definitions   |   |  modules         |     |  26 action-      |
+|  Clap derive   |   |  40 command      |     |  MCP server      |
+|  definitions   |   |  modules         |     |  27 action-      |
 +----------------+   +------------------+     |  routed tools    |
                                               +------------------+
                           |         |               |
@@ -29,7 +29,7 @@ Both modes share a common API layer, ensuring zero code duplication.
                     v                        v      |
             +-------------+          +------+------+
             |  api/       |          |  output/    |
-            |  26 endpoint|          |  JSON,Table,|
+            |  32 endpoint|          |  JSON,Table,|
             |  modules    |          |  CSV render |
             +-------------+          +-------------+
                     |
@@ -62,12 +62,13 @@ Both modes share a common API layer, ensuring zero code duplication.
 - Tokio async entry point
 - MCP mode detection — routes to MCP server before tracing init (to avoid corrupting stdio)
 - CLI mode: parses args via clap, initializes tracing (stderr), loads config, dispatches to commands
+- `watch listen` (`commands/watch_listen.rs`, verifier in `commands/watch_verify.rs`) is dispatched right after tracing init, before config load and token refresh: it needs no login and makes no outbound request
 - Error interception with colored output and suggestions via `cli_error_render()`, which renders the anyhow chain through `render_chain_dedup()` (collapsing the `#[from]` forward-to-source duplicate `thiserror` generates for `CliError::Api`) and appends the `CliError`'s own `suggestion()` as a `hint:` line
 
 ### `cli.rs`
 - Defines `Cli` struct with `#[derive(Parser)]`
 - Global flags: `--format`, `--fields`, `--no-color`, `--quiet`, `--verbose`, `--profile`, `--token`, `--api-base`
-- `Commands` enum with 32 top-level subcommands
+- `Commands` enum with 39 top-level variants (38 visible; `sign` is hidden)
 - Nested subcommand enums for complex groups (org billing, org members, share files, etc.)
 
 ### `error.rs`
@@ -127,9 +128,9 @@ Both modes share a common API layer, ensuring zero code duplication.
   `state`, treated as a deny; a different `state` is refused), refusing invalid requests while it
   waits, then shuts down — bounded by a 10-minute timeout
 
-### `api/` — 28 Modules
+### `api/` — 34 Modules
 
-Count convention: **26 endpoint modules** = `src/api/*.rs` excluding `mod.rs` (declarations) and `types.rs` (shared structs; the `—` table row). The table below lists representative modules, not all 26.
+Count convention: **32 endpoint modules** = `src/api/*.rs` excluding `mod.rs` (declarations) and `types.rs` (shared structs; the `—` table row). The table below lists representative modules, not all 32.
 
 Each module contains typed functions mapping to Fast.io REST endpoints:
 
@@ -146,7 +147,8 @@ Each module contains typed functions mapping to Fast.io REST endpoints:
 | `search.rs` | 2 functions | Unified grouped-bucket search (`/search/`) — one query across a workspace or share, returned as `files` / `metadata` / `comments` buckets. The primary search surface; `storage.rs`'s `search_files` is the flat filename/content leg |
 | `ai.rs` | 14 functions | Chat CRUD, messages (search is NOT here — see `search.rs`) |
 | `comment.rs` | 12 functions | CRUD, reactions |
-| `event.rs` | 5 functions | Search, summarize, details, polling |
+| `event.rs` | 7 functions | Search, summarize, details, polling, and the change feeds (`changes` for org / workspace / share scopes, `org_changes`) |
+| `watch.rs` | 14 functions | Workspace Watch: watch and destination routes, request validation (strict id charsets before any request), secret-bearing response parsing with redacting `Debug` wrappers, refusal mapping |
 | `member.rs` | 9 functions | Add, remove, transfer, leave, join |
 | `apps.rs` | 4 functions | List, details, launch, tool-apps |
 | `import.rs` | 22 functions | Providers, identities, sources, jobs, writebacks |
@@ -155,9 +157,9 @@ Each module contains typed functions mapping to Fast.io REST endpoints:
 | `fileshare.rs` | 10 functions | File Shares — durable single-file link shares (replacing the retired QuickShare): management create/list/update/delete + grants, password-capable anonymous consumption (details/versions), write-back path builders, websocket-auth token, named-key extractors |
 | `types.rs` | — | Shared response structs |
 
-### `commands/` — 31 Modules
+### `commands/` — 41 Modules
 
-Count convention: **30 command modules** = `src/bin/fastio/commands/*.rs` excluding `mod.rs` (declarations); there is no `types.rs` here. (Note: `secret_output.rs` is a shared HELPER module, not a command group — it is counted here because the convention counts every `*.rs` under `commands/` except `mod.rs`.) The table below lists representative modules, not all 30.
+Count convention: **40 command modules** = `src/bin/fastio/commands/*.rs` excluding `mod.rs` (declarations); there is no `types.rs` here. (Note: `secret_output.rs` is a shared HELPER module, not a command group — it is counted here because the convention counts every `*.rs` under `commands/` except `mod.rs`.) The table below lists representative modules, not all 40.
 
 Each module handles one command group, orchestrating API calls and output rendering:
 
@@ -174,7 +176,11 @@ Each module handles one command group, orchestrating API calls and output render
 | `search.rs` | 2 | Unified search across a workspace or share, with a client-side `--only` bucket filter |
 | `ai.rs` | 14 | Chat with async polling, message management |
 | `comment.rs` | 12 | Comments, reactions |
-| `event.rs` | 5 | Activity events and polling |
+| `event.rs` | 7 | Activity events and polling, `changes` (one feed page) and `watch` (JSONL feed follower) |
+| `watch.rs` | 6 | Watch management (create/list/info/pause/resume/delete); explicit row rendering shared with `destination.rs` |
+| `destination.rs` | 10 | Watch destinations; webhook secrets shown once or written to a new file (0600 on Unix; no access restriction is applied on Windows); Anthropic key read only from a file (owner-only enforced on Unix) or piped stdin |
+| `watch_listen.rs` | 1 | `watch listen`: a hyper HTTP/1 receiver bound to 127.0.0.1, dispatched before config load (no login). Per request: capped body read → signature check → `webhook-id` dedupe → compact JSON line through a single stdout writer → 204 only after the write is flushed (503 if it fails) |
+| `watch_verify.rs` | — | Private Standard Webhooks verifier: exact body bytes, each header exactly once, ±300 s timestamp, any `v1` signature against any configured secret, constant-time compare |
 | `member.rs` | 9 | Member management |
 | `invitation.rs` | 4 | Invitation management |
 | `preview.rs` | 3 | Preview URLs and transforms |
@@ -184,7 +190,7 @@ Each module handles one command group, orchestrating API calls and output render
 | `lock.rs` | 3 | File locking |
 | `sign.rs` | 10 | E-signature — disabled: every command is refused (envelope create/list/get/update/send/void, document download/preview/signed, audit download) |
 | `fileshare.rs` | 12 | File Shares: create/list/info/update/delete, grants list/add/remove, download/versions/preview, upload (write-back, CAS), activity, ws-token. `map_fileshare_error` + anonymous-capable consumption client |
-| `secret_output.rs` | — | Shared helper (not a command group): `extract_secret` / `write_secret_file` (0600) / `redact_secret_field` for realtime / ws tokens (used by `fileshare`) |
+| `secret_output.rs` | — | Shared helper (not a command group): `extract_secret` / `write_secret_file` (0600 on Unix) / `redact_secret_field` for realtime / ws tokens (used by `fileshare`); the secret-once helpers shared by `service-account` and `destination` (`refuse_secret_suppressing_output`, `print_secret_once`, `mint_outcome_unknown`); and `ReservedSecretFile`, which creates a NEW `--secret-file` before the minting request and removes it again if nothing is written |
 | `configure.rs` | 4 | CLI configuration |
 | `mod.rs` | — | Module declarations |
 
@@ -200,7 +206,7 @@ Each module handles one command group, orchestrating API calls and output render
 - Tracing disabled to keep stdout clean for JSON-RPC
 
 #### `tools.rs`
-- 26 action-routed tools in `TOOL_DEFS`; 25 are advertised on a default server, because `import` is filtered from `list_tools` while the cloud-import kill-switch is off. Each multiplexes many actions via its `action` parameter
+- 27 action-routed tools in `TOOL_DEFS`; 25 are advertised on a default server, because `import` (cloud-import kill-switch off) and `sign` (e-signatures disabled) are filtered from `list_tools`. Each multiplexes many actions via its `action` parameter
 - Each tool has an `action` parameter for routing (mirrors the remote MCP server pattern)
 - All handlers call existing `src/api/` functions — zero duplicated API logic
 - Returns MCP text content blocks with markdown-formatted data,
@@ -339,8 +345,9 @@ variant.
 
 1. **Direct REST API** — calls `api.fast.io` directly, not through the MCP server, for single-hop latency
 2. **Shared API layer** — both CLI and MCP modes use `src/api/`, ensuring feature parity
-3. **Action-based MCP tools** — mirrors the remote MCP server's consolidated tool pattern (26 registered action-routed tools, 25 advertised by default since `import` is filtered, rather than one tool per individual action)
+3. **Action-based MCP tools** — mirrors the remote MCP server's consolidated tool pattern (27 registered action-routed tools, 25 advertised by default since `import` and `sign` are filtered, rather than one tool per individual action)
 4. **Form-encoded POST bodies** — matches the Fast.io API convention (not JSON, unless specifically required)
 5. **Cursor-based pagination** — for storage endpoints; offset-based for other list endpoints
 6. **CSPRNG for PKCE** — `getrandom` crate, not `HashMap::RandomState`
 7. **120s HTTP timeout** — supports event long-polling (up to 95s server-side)
+8. **Workspace Watch consumers write through one stdout owner** — `event watch` and `watch listen` each route every line through a single writer task, so lines are never torn; `watch listen` acknowledges a delivery only after its line is flushed, and binds loopback only (no `--bind`) — public exposure is the operator's own HTTPS tunnel or reverse proxy

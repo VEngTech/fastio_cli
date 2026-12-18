@@ -982,12 +982,12 @@ fn with_unremoved_drafts(
 }
 
 /// Whether a failed promote may still have saved a copy: anything
-/// [`super::service_account::mint_outcome_unknown`] treats as unknown, and a
+/// [`super::secret_output::mint_outcome_unknown`] treats as unknown, and a
 /// hinted 5xx.
 fn promote_outcome_unknown(err: &CliError) -> bool {
     match err {
         CliError::MappedApi { api, .. } => api.http_status >= 500,
-        other => super::service_account::mint_outcome_unknown(other),
+        other => super::secret_output::mint_outcome_unknown(other),
     }
 }
 

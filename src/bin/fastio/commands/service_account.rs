@@ -23,19 +23,23 @@
 //!   shared [`confirm_destructive`] gate, before any request.
 
 use std::collections::HashSet;
-use std::io::Write as _;
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
 use fastio_cli::api::service_account::{self as sa_api, CreateParams, MintedKey};
-use fastio_cli::error::CliError;
-use fastio_cli::output::{OutputConfig, OutputFormat, csv_output, table};
+use fastio_cli::output::OutputConfig;
 
 use crate::cli::{ServiceAccountCommands, ServiceAccountKeyCommands};
 
 use super::CommandContext;
 use super::confirm::confirm_destructive;
+use super::secret_output::{self, mint_outcome_unknown};
+// The unit tests below reach these through `use super::*`.
+#[cfg(test)]
+use super::secret_output::{table_with_secret_line, with_secret_last};
+#[cfg(test)]
+use fastio_cli::{error::CliError, output::table};
 
 /// Printed to stderr after a secret has been written to stdout.
 const SECRET_NOTICE: &str = "The new key's secret was written to stdout. Store it now: it is shown only once and cannot be retrieved again. \
@@ -333,40 +337,15 @@ async fn key_revoke(
 
 // ─── Secret handling ─────────────────────────────────────────────────────────
 
-/// Refuse output flags that would discard a one-time secret.
-///
-/// Runs before authentication and before any request: once the server has
-/// minted the key it is too late, because the secret cannot be fetched again.
+/// Refuse output flags that would discard a one-time secret (the shared check,
+/// with this command's wording).
 fn refuse_secret_suppressing_output(output: &OutputConfig, command: &str) -> Result<()> {
-    if output.quiet {
-        anyhow::bail!(
-            "`{command}` prints the new key's secret once, and it can never be retrieved again, \
-             so --quiet is not allowed here (it would discard the secret). Re-run without --quiet; \
-             to capture the output, redirect stdout to a file only you can read."
-        );
-    }
-    if output.fields.is_some() {
-        anyhow::bail!(
-            "`{command}` prints the new key's secret once, and it can never be retrieved again, \
-             so --fields is not allowed here (it could filter the secret out). Re-run without --fields."
-        );
-    }
-    Ok(())
-}
-
-/// Whether a failed mint (or other single-attempt, non-idempotent write) may
-/// nonetheless have been committed server-side.
-///
-/// A transport failure, a 5xx (a gateway may answer after the server already
-/// acted), an unfollowed redirect, or a success body that could not be read or
-/// parsed (the last two surface as [`CliError::Parse`]) all leave the outcome
-/// unknown. A 4xx is the server's definite refusal.
-pub(super) fn mint_outcome_unknown(err: &CliError) -> bool {
-    match err {
-        CliError::Http(_) | CliError::Parse(_) => true,
-        CliError::Api(api) => api.http_status >= 500,
-        _ => false,
-    }
+    secret_output::refuse_secret_suppressing_output(
+        output,
+        command,
+        "the new key's secret",
+        "to capture the output, redirect stdout to a file only you can read",
+    )
 }
 
 /// Recovery guidance when a `create` may have succeeded but its response
@@ -394,16 +373,9 @@ fn key_create_outcome_unknown_message(workspace: &str, service_account_id: &str)
     )
 }
 
-/// Render a payload carrying a one-time secret, then print the stderr notice.
-///
-/// JSON / CSV / markdown get the flat object with `secret` as its LAST field
-/// (CSV goes straight to the CSV writer, skipping the generic flattening).
-/// The table renders the object WITHOUT the secret and then prints the secret
-/// on its own `secret: …` line: the table's dynamic layout wraps long cells to
-/// the terminal width, which would split the secret mid-token.
-///
-/// A render failure must not lose the secret silently: the error says the key
-/// cannot be recovered and how to replace it. It never embeds the payload.
+/// Render a payload carrying a key's one-time secret through the shared
+/// [`secret_output::print_secret_once`], with this command's notice and
+/// render-failure recovery text.
 fn render_secret_once(
     output: &OutputConfig,
     value: Map<String, Value>,
@@ -421,54 +393,7 @@ fn render_secret_once(
             key_id.unwrap_or("<key-id>"),
         )
     };
-    match output.format {
-        OutputFormat::Table => {
-            let text = table_with_secret_line(&value, secret, output.no_color, None);
-            std::io::stdout()
-                .lock()
-                .write_all(text.as_bytes())
-                .with_context(failure)?;
-        }
-        // Straight to the CSV writer: the generic path flattens first, and a
-        // future array field would then win and drop the secret.
-        OutputFormat::Csv => {
-            csv_output::render(&Value::Object(with_secret_last(value, secret)))
-                .with_context(failure)?;
-        }
-        _ => {
-            output
-                .render(&Value::Object(with_secret_last(value, secret)))
-                .with_context(failure)?;
-        }
-    }
-    eprintln!("{SECRET_NOTICE}");
-    Ok(())
-}
-
-/// `value` with the secret as its LAST field — after every server field, so a
-/// same-named server field can neither replace nor duplicate it.
-fn with_secret_last(mut value: Map<String, Value>, secret: &str) -> Map<String, Value> {
-    value.shift_remove("secret");
-    value.insert("secret".to_owned(), Value::String(secret.to_owned()));
-    value
-}
-
-/// The table form of a secret-bearing payload: the table without the secret,
-/// then the secret on its own unwrapped line. `width` pins the table layout
-/// (tests); `None` uses the terminal's.
-fn table_with_secret_line(
-    value: &Map<String, Value>,
-    secret: &str,
-    no_color: bool,
-    width: Option<u16>,
-) -> String {
-    let mut rows = value.clone();
-    rows.shift_remove("secret");
-    format!(
-        "{}\n{}\n",
-        table::to_text(&Value::Object(rows), no_color, width),
-        table::labelled_line("secret", secret)
-    )
+    secret_output::print_secret_once(output, value, secret, SECRET_NOTICE, failure)
 }
 
 /// Append a minted key's metadata as `key_*` fields. The secret is added

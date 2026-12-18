@@ -17,12 +17,346 @@
 //! These live here as shared helpers so the File Share `ws-token` command
 //! (and any future secret-minting command) reuses the exact same tested
 //! behavior rather than a weaker hand-rolled copy.
+//!
+//! A second pattern serves commands whose secret IS the output and is shown
+//! exactly once (`service-account create` / `key create`, `destination create`
+//! / `rotate`): [`refuse_secret_suppressing_output`] refuses `--quiet` /
+//! `--fields` before any request, [`print_secret_once`] renders the payload
+//! with the secret last (on its own line for the table), [`mint_outcome_unknown`]
+//! classifies a failure that may still have minted, and
+//! [`ReservedSecretFile`] captures the secret to a file that must not exist
+//! yet, created before the request. Each caller supplies its own wording, so no
+//! command's recovery text leaks into another's.
 
-use std::path::Path;
+use std::fs::File;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+use fastio_cli::error::CliError;
+use fastio_cli::output::{OutputConfig, OutputFormat, csv_output, table};
+
+/// Refuse output flags that would discard a one-time secret.
+///
+/// Runs before authentication and before any request: once the server has
+/// minted the secret it is too late, because it cannot be fetched again.
+/// `secret` names it ("the new key's secret"); `capture` is the advice
+/// appended to the `--quiet` refusal.
+pub(crate) fn refuse_secret_suppressing_output(
+    output: &OutputConfig,
+    command: &str,
+    secret: &str,
+    capture: &str,
+) -> Result<()> {
+    if output.quiet {
+        anyhow::bail!(
+            "`{command}` prints {secret} once, and it can never be retrieved again, \
+             so --quiet is not allowed here (it would discard the secret). Re-run without --quiet; \
+             {capture}."
+        );
+    }
+    if output.fields.is_some() {
+        anyhow::bail!(
+            "`{command}` prints {secret} once, and it can never be retrieved again, \
+             so --fields is not allowed here (it could filter the secret out). Re-run without --fields."
+        );
+    }
+    Ok(())
+}
+
+/// Whether a failed mint (or other single-attempt, non-idempotent write) may
+/// nonetheless have been committed server-side.
+///
+/// A transport failure, a 5xx (a gateway may answer after the server already
+/// acted), an unfollowed redirect, or a success body that could not be read or
+/// parsed (the last two surface as [`CliError::Parse`]) all leave the outcome
+/// unknown. So does a SUCCESS status (2xx) whose envelope is missing or garbles
+/// `result`: the client reads it as a failed envelope, but the server answered
+/// success and may well have committed. A 2xx that carries a server error
+/// code (`code` / `error_code`, so an explicit error envelope) is a definite
+/// refusal, like a 4xx. A request that could not even be built (a bad base
+/// URL) was never sent, so that is definite too.
+pub(crate) fn mint_outcome_unknown(err: &CliError) -> bool {
+    match err {
+        CliError::Http(e) if e.is_builder() => false,
+        CliError::Http(_) | CliError::Parse(_) => true,
+        CliError::Api(api) => {
+            api.http_status >= 500
+                || ((200..300).contains(&api.http_status)
+                    && api.code == 0
+                    && api.error_code.is_none())
+        }
+        _ => false,
+    }
+}
+
+/// Render a payload carrying a one-time secret, then print `notice` on
+/// stderr.
+///
+/// JSON / CSV / markdown get the flat object with `secret` as its LAST field
+/// (CSV goes straight to the CSV writer, skipping the generic flattening).
+/// The table renders the object WITHOUT the secret and then prints the secret
+/// on its own `secret: …` line: the table's dynamic layout wraps long cells to
+/// the terminal width, which would split the secret mid-token.
+///
+/// A render failure must not lose the secret silently: the error is
+/// `failure()`, the caller's per-operation recovery text. It never embeds the
+/// payload.
+pub(crate) fn print_secret_once(
+    output: &OutputConfig,
+    value: Map<String, Value>,
+    secret: &str,
+    notice: &str,
+    failure: impl Fn() -> String,
+) -> Result<()> {
+    match output.format {
+        OutputFormat::Table => {
+            let text = table_with_secret_line(&value, secret, output.no_color, None);
+            std::io::stdout()
+                .lock()
+                .write_all(text.as_bytes())
+                .with_context(failure)?;
+        }
+        // Straight to the CSV writer: the generic path flattens first, and a
+        // future array field would then win and drop the secret.
+        OutputFormat::Csv => {
+            csv_output::render(&Value::Object(with_secret_last(value, secret)))
+                .with_context(failure)?;
+        }
+        _ => {
+            output
+                .render(&Value::Object(with_secret_last(value, secret)))
+                .with_context(failure)?;
+        }
+    }
+    // Best effort: the secret is already out; a closed stderr must not turn
+    // that success into a failure (or a panic).
+    let _ = writeln!(std::io::stderr().lock(), "{notice}");
+    Ok(())
+}
+
+/// `value` with the secret as its LAST field — after every server field, so a
+/// same-named server field can neither replace nor duplicate it.
+pub(crate) fn with_secret_last(mut value: Map<String, Value>, secret: &str) -> Map<String, Value> {
+    value.shift_remove("secret");
+    value.insert("secret".to_owned(), Value::String(secret.to_owned()));
+    value
+}
+
+/// The table form of a secret-bearing payload: the table without the secret,
+/// then the secret on its own unwrapped line. `width` pins the table layout
+/// (tests); `None` uses the terminal's.
+pub(crate) fn table_with_secret_line(
+    value: &Map<String, Value>,
+    secret: &str,
+    no_color: bool,
+    width: Option<u16>,
+) -> String {
+    let mut rows = value.clone();
+    rows.shift_remove("secret");
+    format!(
+        "{}\n{}\n",
+        table::to_text(&Value::Object(rows), no_color, width),
+        table::labelled_line("secret", secret)
+    )
+}
+
+/// A `--secret-file` created (empty, 0600 on Unix) BEFORE the request that mints the
+/// secret, so every way the file could fail — it exists, a symlink sits there,
+/// the directory is missing or unwritable, the path names a directory — is
+/// found while nothing has been minted yet.
+///
+/// The secret is later written through the held handle ([`Self::write`]).
+/// Until that succeeds the reservation is provisional: discarding or dropping
+/// it (the request failed, the outcome is unknown, the response lacked the
+/// secret, or the write itself failed) removes the empty file again.
+///
+/// The path is not trusted between reservation and commit: before writing,
+/// after writing, and before removing, the directory entry must still name
+/// the HELD file (Unix: same device + inode, still linked). If it does not —
+/// the file was removed or replaced meanwhile — nothing at the path is
+/// written to or removed, and the write reports the secret as lost. Off Unix
+/// there is no portable file identity, so the check is best effort: the path
+/// must still be a regular file of the length written through the handle.
+pub(crate) struct ReservedSecretFile {
+    path: PathBuf,
+    file: Option<File>,
+    /// Bytes written through the handle (the non-Unix identity fallback).
+    written: u64,
+    /// The reservation's fate is decided (kept, removed, or left alone
+    /// because the path no longer names it): `Drop` does nothing more.
+    settled: bool,
+}
+
+/// Whether `path` still names the file behind `file`.
+#[cfg(unix)]
+fn path_names_file(path: &Path, file: &File, _written: u64) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let held = file.metadata()?;
+    let at_path = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(held.nlink() >= 1
+        && at_path.file_type().is_file()
+        && at_path.dev() == held.dev()
+        && at_path.ino() == held.ino())
+}
+
+/// Best-effort stand-in for [`path_names_file`] where no file identity is
+/// available: a regular file whose length matches what was written.
+#[cfg(not(unix))]
+fn path_names_file(path: &Path, _file: &File, written: u64) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_file() && meta.len() == written),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+impl ReservedSecretFile {
+    /// Create the file now. Only [`std::io::ErrorKind::NotFound`] counts as
+    /// "absent"; anything else the pre-check meets is a refusal, and the
+    /// creation itself (`create_new`, 0600 on Unix, never following a symlink) is the
+    /// final word.
+    pub(crate) fn reserve(path: &Path, flag: &str) -> Result<Self> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => anyhow::bail!(
+                "{flag} '{}' already exists; it is never overwritten (it may hold an earlier \
+                 secret). Choose a path that does not exist yet.",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!(
+                    "{flag} '{}' cannot be checked, so it is refused before anything is sent",
+                    path.display()
+                )));
+            }
+        }
+        let file = fastio_cli::config::create_secure_file_new(path).with_context(|| {
+            format!(
+                "cannot create {flag} '{}' (nothing was sent)",
+                path.display()
+            )
+        })?;
+        Ok(Self {
+            path: path.to_owned(),
+            file: Some(file),
+            written: 0,
+            settled: false,
+        })
+    }
+
+    /// The reserved path.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the path still names the held file (an I/O error counts as
+    /// "no": nothing is then written to or removed from the path).
+    fn still_ours(&self) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|file| path_names_file(&self.path, file, self.written).unwrap_or(false))
+    }
+
+    /// Give the reservation up: remove the file, but only while the path
+    /// still names the held file (a replacement is never touched). The error
+    /// is the failed removal, for the caller to report.
+    pub(crate) fn discard(mut self) -> std::io::Result<()> {
+        self.discard_in_place()
+    }
+
+    fn discard_in_place(&mut self) -> std::io::Result<()> {
+        if self.settled {
+            return Ok(());
+        }
+        self.settled = true;
+        let Some(file) = self.file.as_ref() else {
+            return Ok(());
+        };
+        let ours = path_names_file(&self.path, file, self.written)?;
+        let removed = if ours {
+            std::fs::remove_file(&self.path)
+        } else {
+            Ok(())
+        };
+        self.file.take();
+        removed
+    }
+
+    /// Write the secret through the held handle and keep the file, then print
+    /// a stderr confirmation. `failure()` is the caller's per-operation
+    /// recovery text, used when the secret could not be saved: the write
+    /// failed (the partial file is removed), or the path no longer names the
+    /// reserved file (nothing at the path is touched).
+    pub(crate) fn write(
+        mut self,
+        secret: &str,
+        label: &str,
+        failure: impl Fn() -> String,
+    ) -> Result<()> {
+        let path = self.path.display().to_string();
+        let replaced = || {
+            format!(
+                "{} ('{path}' was removed or replaced after it was reserved; nothing at that \
+                 path was changed)",
+                failure()
+            )
+        };
+        if !self.still_ours() {
+            self.settled = true;
+            anyhow::bail!(replaced());
+        }
+        let Some(file) = self.file.as_mut() else {
+            anyhow::bail!(failure());
+        };
+        let written = file
+            .write_all(secret.as_bytes())
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all());
+        if let Err(e) = written {
+            let err = anyhow::Error::from(e).context(failure());
+            return Err(match self.discard_in_place() {
+                Ok(()) => err,
+                Err(removal) => err.context(format!(
+                    "the partial file '{path}' could not be removed ({removal}); delete it yourself"
+                )),
+            });
+        }
+        self.written = u64::try_from(secret.len()).unwrap_or(u64::MAX);
+        if !self.still_ours() {
+            self.settled = true;
+            anyhow::bail!(replaced());
+        }
+        self.settled = true;
+        self.file.take();
+        #[cfg(unix)]
+        let how = "(0600)";
+        #[cfg(not(unix))]
+        let how = "as a new file; restrict who can read it";
+        // Best effort, as above: the secret is already safely written.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{label} written to '{path}' {how}. Store it now — it is shown ONLY once and is not \
+             retrievable later."
+        );
+        Ok(())
+    }
+}
+
+impl Drop for ReservedSecretFile {
+    fn drop(&mut self) {
+        // Best effort: a caller that can report a failed removal uses
+        // `discard` instead.
+        let _ = self.discard_in_place();
+    }
+}
 
 /// Write a one-time secret to `path` with 0600 permissions, without ever
 /// echoing it to stdout. Emits a stderr confirmation (suppressed under
@@ -307,5 +641,163 @@ mod tests {
             !rendered.contains(secret),
             "capturing to a file must ALSO redact stdout: {rendered}"
         );
+    }
+
+    /// A 2xx whose envelope did not parse as success may still have minted.
+    #[test]
+    fn a_request_that_could_not_be_built_is_a_definite_failure() {
+        let built = reqwest::Client::new()
+            .get("not a url")
+            .build()
+            .expect_err("an unparseable URL cannot build");
+        assert!(built.is_builder());
+        assert!(!mint_outcome_unknown(&CliError::Http(built)));
+    }
+
+    #[test]
+    fn a_success_status_with_a_broken_envelope_is_an_unknown_outcome() {
+        use fastio_cli::error::ApiError;
+        for status in [200, 201, 204] {
+            assert!(mint_outcome_unknown(&CliError::Api(ApiError::new(
+                0,
+                None,
+                "Unknown API error".to_owned(),
+                status
+            ))));
+        }
+        assert!(!mint_outcome_unknown(&CliError::Api(ApiError::new(
+            1,
+            None,
+            "no".to_owned(),
+            403
+        ))));
+        // An explicit error envelope on a 2xx is a definite refusal.
+        assert!(!mint_outcome_unknown(&CliError::Api(ApiError::new(
+            123_456,
+            None,
+            "refused".to_owned(),
+            200
+        ))));
+        assert!(!mint_outcome_unknown(&CliError::Api(ApiError::new(
+            0,
+            Some("APP_REFUSED".to_owned()),
+            "refused".to_owned(),
+            200
+        ))));
+    }
+
+    fn reserve_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("so-reserve-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Reserved = an empty file (0600 on Unix) exists before anything is minted; the
+    /// write keeps it; dropping an unwritten reservation removes it.
+    #[test]
+    fn reserved_secret_file_lifecycle() {
+        let dir = reserve_dir("life");
+        let path = dir.join("s");
+        let reserved = ReservedSecretFile::reserve(&path, "--secret-file").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+        drop(reserved);
+        assert!(!path.exists(), "an unwritten reservation is removed");
+
+        let reserved = ReservedSecretFile::reserve(&path, "--secret-file").unwrap();
+        reserved
+            .write("whsec_x", "Signing secret", || "lost".to_owned())
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "whsec_x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reserved file removed while the request runs: the write reports
+    /// the secret as lost (never success) and creates nothing at the path.
+    #[cfg(unix)]
+    #[test]
+    fn reserved_path_unlinked_meanwhile_is_a_lost_secret() {
+        let dir = reserve_dir("unlinked");
+        let path = dir.join("s");
+        let reserved = ReservedSecretFile::reserve(&path, "--secret-file").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let err = reserved
+            .write("whsec_x", "Signing secret", || "LOST-SECRET".to_owned())
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("LOST-SECRET"), "{err:#}");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reserved path replaced meanwhile: neither a write nor a discard
+    /// (explicit or on drop) touches the replacement.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_reservation_is_never_written_or_removed() {
+        let dir = reserve_dir("replaced");
+        let path = dir.join("s");
+        for how in ["write", "discard", "drop"] {
+            let reserved = ReservedSecretFile::reserve(&path, "--secret-file").unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, "replacement").unwrap();
+            match how {
+                "write" => {
+                    let err = reserved
+                        .write("whsec_x", "Signing secret", || "LOST-SECRET".to_owned())
+                        .unwrap_err();
+                    assert!(format!("{err:#}").contains("LOST-SECRET"), "{err:#}");
+                }
+                "discard" => reserved.discard().unwrap(),
+                _ => drop(reserved),
+            }
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "replacement",
+                "{how}"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A removal that fails is reported by `discard`, not swallowed.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_removal_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = reserve_dir("stuck");
+        let path = dir.join("s");
+        let reserved = ReservedSecretFile::reserve(&path, "--secret-file").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = reserved.discard();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if path.exists() {
+            assert!(result.is_err(), "the failed removal must be reported");
+        } else {
+            // Privileged runs can unlink in a read-only directory.
+            assert!(result.is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserving_refuses_existing_missing_and_directory_paths() {
+        let dir = reserve_dir("refuse");
+        let existing = dir.join("existing");
+        std::fs::write(&existing, "earlier").unwrap();
+        assert!(ReservedSecretFile::reserve(&existing, "--secret-file").is_err());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "earlier");
+        assert!(ReservedSecretFile::reserve(&dir.join("no/such"), "--secret-file").is_err());
+        assert!(ReservedSecretFile::reserve(&dir, "--secret-file").is_err());
+        let slash = PathBuf::from(format!("{}/x/", dir.display()));
+        assert!(ReservedSecretFile::reserve(&slash, "--secret-file").is_err());
+        assert!(!dir.join("x").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

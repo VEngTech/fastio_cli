@@ -153,6 +153,21 @@ pub fn write_secure_file(path: &std::path::Path, data: &str) -> Result<(), CliEr
     })
 }
 
+/// Create a NEW, empty file at `path`, owner-only (0600) from the moment it
+/// is created on Unix, and return its handle.
+///
+/// Fails — without touching anything — when `path` exists in any form,
+/// including a dangling symlink (never followed), or cannot be created. Lets a
+/// caller reserve the destination of a one-time secret BEFORE minting it, then
+/// write through the handle afterwards.
+///
+/// # Errors
+///
+/// Returns [`CliError::Io`] when the file cannot be created.
+pub fn create_secure_file_new(path: &std::path::Path) -> Result<std::fs::File, CliError> {
+    create_secure_temp(path)
+}
+
 /// Create the unique temp sibling, owner-only at creation time on Unix.
 ///
 /// Uses `create_new(true)` so the call FAILS (rather than truncating /
@@ -408,6 +423,56 @@ mod tests {
         assert_eq!(mode, 0o600, "result file must be 0600, got {mode:o}");
         // The predictable race-prone sibling must never exist after the call.
         assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_secure_file_new_creates_a_new_owner_only_file() {
+        use std::io::Write as _;
+        let dir = unique_temp_dir("new");
+        let path = dir.join("secret.txt");
+        let mut file = create_secure_file_new(&path).expect("create");
+        file.write_all(b"whsec_abc").expect("write");
+        drop(file);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "whsec_abc");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "must be 0600 from creation, got {mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The no-clobber create refuses an existing file and leaves it intact.
+    #[test]
+    fn create_secure_file_new_never_clobbers() {
+        let dir = unique_temp_dir("noclobber");
+        let path = dir.join("secret.txt");
+        std::fs::write(&path, "the earlier secret").expect("seed");
+        let err = create_secure_file_new(&path).expect_err("must refuse");
+        assert!(
+            matches!(&err, CliError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "the earlier secret"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink at the path — even a dangling one — is refused, never
+    /// followed.
+    #[cfg(unix)]
+    #[test]
+    fn create_secure_file_new_refuses_a_dangling_symlink() {
+        let dir = unique_temp_dir("symlink");
+        let target = dir.join("elsewhere.txt");
+        let link = dir.join("secret.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(create_secure_file_new(&link).is_err());
+        assert!(!target.exists(), "the symlink target must not be created");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

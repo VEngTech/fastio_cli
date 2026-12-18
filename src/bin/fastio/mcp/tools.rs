@@ -198,6 +198,21 @@ fn optional_u32(args: &Map<String, Value>, key: &str) -> Option<u32> {
     })
 }
 
+/// A `wait` given as a JSON number that is not an integer in `0..=u32::MAX`.
+/// [`optional_u32`] would read it as absent (no long-poll at all); the
+/// activity polls refuse it instead, matching the published schema.
+fn wait_number_out_of_range(args: &Map<String, Value>) -> Option<CallToolResult> {
+    let out_of_range = args
+        .get("wait")
+        .is_some_and(|v| v.is_number() && v.as_u64().and_then(|n| u32::try_from(n).ok()).is_none());
+    out_of_range.then(|| {
+        error_text(&format!(
+            "wait must be an integer between 0 and {}",
+            u32::MAX
+        ))
+    })
+}
+
 /// Extract an optional bool parameter.
 fn optional_bool(args: &Map<String, Value>, key: &str) -> Option<bool> {
     args.get(key).and_then(|v| {
@@ -530,7 +545,9 @@ fn property_schema(name: &str, desc: &str) -> Value {
     // schema-validating client rejects the array form against a bare
     // `"type": "string"`, which would make the accepted spelling unreachable
     // for exactly the callers that validate.
-    if name == "only" {
+    // The `watch` tool's `events` takes the same two forms (see
+    // `watch_events_arg`).
+    if name == "only" || name == "events" {
         return json!({
             "description": desc,
             "oneOf": [
@@ -539,10 +556,94 @@ fn property_schema(name: &str, desc: &str) -> Value {
             ],
         });
     }
+    // The `watch` tool's numeric and boolean settings are read strictly
+    // (`optional_u32_strict` / `optional_bool_strict`), which accept the
+    // native JSON type AND its string spelling; the schema publishes both.
+    if name == "debounce_seconds" {
+        return json!({
+            "description": desc,
+            "oneOf": [
+                {
+                    "type": "integer",
+                    "minimum": api::watch::DEBOUNCE_MIN_SECS,
+                    "maximum": api::watch::DEBOUNCE_MAX_SECS,
+                },
+                { "type": "string" },
+            ],
+        });
+    }
+    if name == "max_wait_seconds" {
+        return json!({
+            "description": desc,
+            "oneOf": [
+                {
+                    "type": "integer",
+                    "minimum": api::watch::DEBOUNCE_MIN_SECS,
+                    "maximum": api::watch::MAX_WAIT_MAX_SECS,
+                },
+                { "type": "string" },
+            ],
+        });
+    }
+    // `wait` (the `event` tool's long-poll seconds, and the activity poll's)
+    // is read as a native number or its string spelling (`optional_u32` /
+    // `optional_u32_strict`); the schema publishes both.
+    if name == "wait" {
+        return json!({
+            "description": desc,
+            "oneOf": [
+                { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                { "type": "string" },
+            ],
+        });
+    }
+    if name == "exclude_self" {
+        return json!({
+            "description": desc,
+            "oneOf": [
+                { "type": "boolean" },
+                { "type": "string", "enum": ["true", "false"] },
+            ],
+        });
+    }
     json!({
         "type": "string",
         "description": desc,
     })
+}
+
+/// The published input schema of one tool: [`action_schema`], plus the
+/// `watch` tool's paging parameters as integer OR string. Its handler reads
+/// them strictly (`optional_u32_strict`, native number or numeric string);
+/// `limit` / `offset` stay string-only for every other tool, whose readers
+/// are not all the same.
+fn tool_schema(def: &ToolDef) -> Arc<Map<String, Value>> {
+    let schema = action_schema(def.actions, def.params);
+    if def.name != "watch" {
+        return schema;
+    }
+    let mut schema = Arc::unwrap_or_clone(schema);
+    if let Some(Value::Object(props)) = schema.get_mut("properties") {
+        for (name, integer) in [
+            (
+                "limit",
+                json!({"type": "integer", "minimum": 1, "maximum": api::watch::LIST_MAX_LIMIT}),
+            ),
+            (
+                "offset",
+                json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+            ),
+        ] {
+            if let Some(prop) = props.get_mut(name) {
+                let description = prop.get("description").cloned().unwrap_or(Value::Null);
+                *prop = json!({
+                    "description": description,
+                    "oneOf": [integer, { "type": "string" }],
+                });
+            }
+        }
+    }
+    Arc::new(schema)
 }
 
 /// Build the JSON Schema for a tool with an action parameter plus additional optional props.
@@ -2160,7 +2261,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "event",
-        description: "Events & audit log: search, summarize, details, ack, activity-list, activity-poll, changes. SEARCH/SUMMARIZE PAGING: STOP ON AN EMPTY PAGE, NEVER A SHORT ONE (this rule does NOT apply to changes — see CHANGES below). SUMMARIZE SPENDS AI CREDITS AND SUMMARISES ONLY WHAT THIS CALLER CAN SEE: it is built from the same page search returns, after inaccessible rows are dropped, so on partial access it narrates a fraction of what happened in confident prose with NO marker that anything was withheld — and the reported date range is derived from the surviving rows, so it can assert a period it never saw. Credits are spent the same either way. Do not present a summary as complete without checking search with identical filters first. Rows you cannot see are removed AFTER the page is cut, so a short page does NOT mean end-of-data — the usual loop-while-page-size-equals-limit exits early and reports success, silently reading a fraction of what exists. A small count is therefore not a measure of how much happened. Narrow with event/category so the page is spent on rows of the kind you asked for. search AND summarize forward the same audit-log filters — visibility (external_audit_log|external), created_min/created_max time bounds, parent_event_id (serial/batch drill; cannot combine with filters other than acknowledged/limit/offset), acknowledged, calling_user_id (distinct from user_id), object_id, and subcategory; summarize additionally takes user_context. Pass the global --detail (terse|standard|full) on the CLI to select the server output verbosity. CHANGES (org storage change feed; org_id REQUIRED): one call and one forward-only cursor cover every storage change across every workspace and share of the org this caller can read. BOOTSTRAP: omit cursor → changes:[] plus a head cursor; then list every workspace/share in profiles.items in full — that listing plus the feed from then on is the complete picture. FOLLOW: send the returned cursor back unchanged. PACING: has_more=true → call again now; has_more=true AND the returned cursor equals the one you sent → the newest changes are still settling, wait about 10 seconds before calling again (never tight-loop); has_more=false → caught up, poll again slowly. An EMPTY changes page with has_more=true is NOT caught up. DEDUPE BY event_id: a row can be redelivered, and the LATEST delivered copy wins. When profiles.version changes, re-list profiles.items and reconcile. An expired (cursor_expired) or invalid cursor → re-bootstrap (omit cursor) and do a full re-list. A missing calling_user_id means the actor is not visible to you, not a system action. COVERAGE GAPS — reconcile with a periodic full listing: no purge (permanent delete) events; a rename arrives as an _updated event; some share-only operations have no workspace twin; a commit later than the ~10 s settling window can be missed; user-owned shares are in no org feed (poll those per share); a folder share you can also read through its workspace is omitted from profiles.items and its changes arrive once, via the workspace.",
+        description: "Events & audit log: search, summarize, details, ack, activity-list, activity-poll, changes. SEARCH/SUMMARIZE PAGING: STOP ON AN EMPTY PAGE, NEVER A SHORT ONE (this rule does NOT apply to changes — see CHANGES below). SUMMARIZE SPENDS AI CREDITS AND SUMMARISES ONLY WHAT THIS CALLER CAN SEE: it is built from the same page search returns, after inaccessible rows are dropped, so on partial access it narrates a fraction of what happened in confident prose with NO marker that anything was withheld — and the reported date range is derived from the surviving rows, so it can assert a period it never saw. Credits are spent the same either way. Do not present a summary as complete without checking search with identical filters first. Rows you cannot see are removed AFTER the page is cut, so a short page does NOT mean end-of-data — the usual loop-while-page-size-equals-limit exits early and reports success, silently reading a fraction of what exists. A small count is therefore not a measure of how much happened. Narrow with event/category so the page is spent on rows of the kind you asked for. search AND summarize forward the same audit-log filters — visibility (external_audit_log|external), created_min/created_max time bounds, parent_event_id (serial/batch drill; cannot combine with filters other than acknowledged/limit/offset), acknowledged, calling_user_id (distinct from user_id), object_id, and subcategory; summarize additionally takes user_context. Pass the global --detail (terse|standard|full) on the CLI to select the server output verbosity. CHANGES (storage change feed; send EXACTLY ONE scope: org_id, workspace_id or share_id): with org_id, one call and one forward-only cursor cover every storage change across every workspace and share of the org this caller can read; with workspace_id or share_id the feed covers that one profile and also takes folder_id (only changes under that folder) and wait (0-25 s: hold the call until a change arrives — wait and folder_id are refused with org_id). BOOTSTRAP: omit cursor → changes:[] plus a head cursor; then list in full what the feed covers (org: every workspace/share in profiles.items; otherwise the workspace, share or folder) — that listing plus the feed from then on is the complete picture. A cursor is bound to the scope it was issued for. FOLLOW: send the returned cursor back unchanged. PACING: the returned cursor equals the one you sent (whatever has_more says) → the newest changes are still settling, wait about 10 seconds before calling again (never tight-loop); otherwise has_more=true → call again now; otherwise has_more=false → caught up, poll again slowly. An EMPTY changes page with has_more=true is NOT caught up. DEDUPE BY event_id: a row can be redelivered, and the LATEST delivered copy wins. When profiles.version changes, re-list profiles.items and reconcile. An expired (cursor_expired: changes may have been missed) or invalid (cursor_invalid) cursor → re-bootstrap (omit cursor) and do a full re-list. A missing calling_user_id means the actor is not visible to you, not a system action. COVERAGE GAPS — reconcile with a periodic full listing: no purge (permanent delete) events; a rename arrives as an _updated event; some share-only operations have no workspace twin; a commit later than the ~10 s settling window can be missed; user-owned shares are in no org feed (poll those per share); a folder share you can also read through its workspace is omitted from profiles.items and its changes arrive once, via the workspace.",
         actions: &[
             "search",
             "summarize",
@@ -2175,8 +2276,18 @@ const TOOL_DEFS: &[ToolDef] = &[
             "describe",
         ],
         params: &[
-            ("workspace_id", "Workspace ID", false),
-            ("share_id", "Share ID", false),
+            (
+                "workspace_id",
+                "Workspace ID (19-digit). Filter for search/summarize; for changes, this \
+                 workspace's feed (exactly one of org_id / workspace_id / share_id)",
+                false,
+            ),
+            (
+                "share_id",
+                "Share ID (19-digit). Filter for search/summarize; for changes, this share's \
+                 feed (exactly one of org_id / workspace_id / share_id)",
+                false,
+            ),
             (
                 "user_id",
                 "Narrows by user id, but DOES NOT RELIABLY IDENTIFY ANYONE — do not read a match as \
@@ -2194,7 +2305,8 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "org_id",
-                "Organization ID (19-digit, as a string). Filter for search/summarize; REQUIRED for changes",
+                "Organization ID (19-digit, as a string). Filter for search/summarize; for \
+                 changes, the org-wide feed (exactly one of org_id / workspace_id / share_id)",
                 false,
             ),
             ("event_id", "Event ID (details, ack)", false),
@@ -2290,7 +2402,18 @@ const TOOL_DEFS: &[ToolDef] = &[
             ("profile_id", "Profile ID (activity-list)", false),
             ("entity_id", "Entity ID (activity-poll)", false),
             ("lastactivity", "Last activity timestamp", false),
-            ("wait", "Long-poll seconds (activity-poll)", false),
+            (
+                "wait",
+                "Long-poll seconds (integer). activity-poll; changes: 0-25, workspace_id / \
+                 share_id feeds only",
+                false,
+            ),
+            (
+                "folder_id",
+                "changes: only changes under this folder (node ID); workspace_id / share_id \
+                 feeds only",
+                false,
+            ),
             (
                 "cursor",
                 "Cursor (activity-list; changes: the previous response's cursor, sent back unchanged — omit to bootstrap; a non-empty string)",
@@ -2302,6 +2425,84 @@ const TOOL_DEFS: &[ToolDef] = &[
                 false,
             ),
             ("offset", "Pagination offset (integer)", false),
+        ],
+    },
+    ToolDef {
+        name: "watch",
+        description: "Watches: get a change notification delivered when files are added, updated, deleted, moved or restored in a workspace or share. create (exactly one of workspace_id / share_id; optional events, folder_id, destination_id, session_id, debounce_seconds, max_wait_seconds, exclude_self — sent ONCE: if the result is unknown, list before creating again), list (exactly one of workspace_id / share_id / org_id; org_id also takes destination_id and state filters; limit up to 200, offset; returns total and has_more), details / pause / resume / delete (watch_id), destinations (org_id: the destinations you can deliver to — id, type, name, state, can_manage). Destinations are created and managed by a person with the `fastio destination` CLI command, never through this tool, and their URLs, secrets and keys are never returned here. Every action accepts ONLY the parameters listed for it; any other parameter is refused before anything is sent. To read changes without a destination, use the event tool's changes action (workspace_id / share_id with wait).",
+        actions: &[
+            "create",
+            "list",
+            "details",
+            "pause",
+            "resume",
+            "delete",
+            "destinations",
+            "describe",
+        ],
+        params: &[
+            (
+                "workspace_id",
+                "Workspace ID (19-digit): create a watch on it, or list its watches",
+                false,
+            ),
+            (
+                "share_id",
+                "Share ID (19-digit): create a watch on it, or list its watches",
+                false,
+            ),
+            (
+                "org_id",
+                "Org ID (19-digit): list every watch in the org you can see, or (destinations) \
+                 the org's destinations",
+                false,
+            ),
+            (
+                "watch_id",
+                "Watch ID (ww…): details, pause, resume, delete",
+                false,
+            ),
+            (
+                "events",
+                "create: change kinds — an array (or comma-separated string) of added, updated, \
+                 deleted, moved, restored. Server default: added, updated",
+                false,
+            ),
+            (
+                "folder_id",
+                "create: only changes under this folder (node ID) and its subfolders",
+                false,
+            ),
+            (
+                "destination_id",
+                "create: deliver to this destination (wx…, from the destinations action); \
+                 list (with org_id): only watches delivering to it",
+                false,
+            ),
+            ("session_id", "create: agent session to deliver into", false),
+            (
+                "debounce_seconds",
+                "create: seconds of quiet before a delivery (10-300; server default 30)",
+                false,
+            ),
+            (
+                "max_wait_seconds",
+                "create: longest a delivery is held back (10-600, at least the debounce; \
+                 server default 120)",
+                false,
+            ),
+            (
+                "exclude_self",
+                "create: ignore changes made by this caller (boolean; server default true)",
+                false,
+            ),
+            (
+                "state",
+                "list (with org_id): only watches in this state — active, paused, disabled",
+                false,
+            ),
+            ("limit", "list / destinations: rows per page (1-200)", false),
+            ("offset", "list / destinations: rows to skip", false),
         ],
     },
     ToolDef {
@@ -3102,7 +3303,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "id",
-        description: "Inspect Fast.io identifiers OFFLINE (no auth, no network): classify an OpaqueId by its self-describing length + type prefix (29-char = 1-char type; 30-char = 2-char type — the workflow family under 'w' plus the non-workflow Task and Comment types) into its entity type, family, and surfacing tier. Useful for routing an id that arrived in a webhook / event / payload to the right tool before acting. Pass `id` (one) or `ids` (many).",
+        description: "Inspect Fast.io identifiers OFFLINE (no auth, no network): classify an OpaqueId by its self-describing length + type prefix (29-char = 1-char type; 30-char = 2-char type — the workflow types plus non-workflow types such as Task, Comment and Watch) into its entity type, family, and surfacing tier. Useful for routing an id that arrived in a webhook / event / payload to the right tool before acting. Pass `id` (one) or `ids` (many).",
         actions: &["describe", "info"],
         params: &[
             ("id", "A single id to classify (info)", false),
@@ -3269,13 +3470,7 @@ impl ToolRouter {
         let tools = TOOL_DEFS
             .iter()
             .filter(|def| self.tool_visible(def.name))
-            .map(|def| {
-                Tool::new(
-                    def.name,
-                    def.description,
-                    action_schema(def.actions, def.params),
-                )
-            })
+            .map(|def| Tool::new(def.name, def.description, tool_schema(def)))
             .collect();
         ListToolsResult {
             tools,
@@ -3349,13 +3544,7 @@ impl ToolRouter {
     pub fn list_tools_all() -> ListToolsResult {
         let tools = TOOL_DEFS
             .iter()
-            .map(|def| {
-                Tool::new(
-                    def.name,
-                    def.description,
-                    action_schema(def.actions, def.params),
-                )
-            })
+            .map(|def| Tool::new(def.name, def.description, tool_schema(def)))
             .collect();
         ListToolsResult {
             tools,
@@ -3428,6 +3617,7 @@ impl ToolRouter {
             "member" => handle_member(&self.state, action, &args).await,
             "comment" => handle_comment(&self.state, action, &args).await,
             "event" => handle_event(&self.state, action, &args).await,
+            "watch" => handle_watch(&self.state, action, &args).await,
             "dashboard" => handle_dashboard(&self.state, action, &args).await,
             // `how-to` is accepted as an alias for the `howto` tool name so a
             // caller that mirrors the CLI's `how-to` spelling still routes.
@@ -11311,6 +11501,11 @@ async fn handle_event(
     if let Err(e) = require_auth(state).await {
         return Ok(e);
     }
+    // `changes` can long-poll, so it must not hold the client lock: it takes
+    // its own copy of the client instead.
+    if action == "changes" {
+        return handle_event_changes(state, args).await;
+    }
     let client = state.client().read().await;
     match action {
         "search" => {
@@ -11434,6 +11629,9 @@ async fn handle_event(
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
+            if let Some(refusal) = wait_number_out_of_range(args) {
+                return Ok(refusal);
+            }
             match api::event::poll_activity(
                 &client,
                 entity_id,
@@ -11447,44 +11645,682 @@ async fn handle_event(
                 Err(e) => Ok(cli_err_to_result(&e)),
             }
         }
-        "changes" => {
-            // org_id is the whole scope of the call, so it is required here
-            // (and only here) — a string or a JSON number, like every id.
-            let org_id = match optional_id(args, "org_id") {
-                Ok(Some(v)) => v,
-                Ok(None) => return Ok(error_text("Missing required parameter: org_id")),
-                Err(e) => return Ok(e),
-            };
-            let org_id = org_id.trim();
-            if !crate::commands::is_profile_id(org_id) {
-                return Ok(error_text(&format!(
-                    "invalid org_id '{org_id}': expected a 19-digit numeric ID"
-                )));
+        _ => Ok(error_text(&format!("Unknown event action: {action}"))),
+    }
+}
+
+/// `event` → `changes`: one page of the org, workspace or share change feed.
+///
+/// The scope ids decide which feed is read, so exactly one must be present
+/// (a string or a JSON number, like every id) and a mistyped one is refused.
+/// The request runs on a detached copy of the client, so a long-poll never
+/// holds the shared client lock.
+async fn handle_event_changes(
+    state: &McpState,
+    args: &Map<String, Value>,
+) -> Result<CallToolResult, McpError> {
+    let (org_id, workspace_id, share_id) = match (
+        optional_id(args, "org_id"),
+        optional_id(args, "workspace_id"),
+        optional_id(args, "share_id"),
+    ) {
+        (Ok(o), Ok(w), Ok(s)) => (o, w, s),
+        (Err(e), ..) | (_, Err(e), _) | (_, _, Err(e)) => return Ok(e),
+    };
+    let scope = match (
+        org_id.as_deref().map(str::trim),
+        workspace_id.as_deref().map(str::trim),
+        share_id.as_deref().map(str::trim),
+    ) {
+        (Some(id), None, None) => api::event::ChangeScope::Org(id),
+        (None, Some(id), None) => api::event::ChangeScope::Workspace(id),
+        (None, None, Some(id)) => api::event::ChangeScope::Share(id),
+        (None, None, None) => {
+            return Ok(error_text(
+                "Missing scope: changes needs exactly one of org_id, workspace_id or share_id",
+            ));
+        }
+        _ => {
+            return Ok(error_text(
+                "changes takes exactly one of org_id, workspace_id or share_id, not several",
+            ));
+        }
+    };
+    let id = scope.id();
+    if !crate::commands::is_profile_id(id) {
+        return Ok(error_text(&format!(
+            "invalid {}_id '{id}': expected a 19-digit numeric ID",
+            scope.kind()
+        )));
+    }
+    // Strict: a mistyped or empty cursor must never read as "omitted", which
+    // would silently re-bootstrap and skip every pending change.
+    let cursor = match optional_str_strict(args, "cursor") {
+        Ok(Some("")) => {
+            return Ok(error_text(
+                "cursor must not be empty — omit it (or send null) to bootstrap",
+            ));
+        }
+        Ok(c) => c,
+        Err(e) => return Ok(e),
+    };
+    let limit = match optional_u32_strict(args, "limit") {
+        Ok(Some(l)) if !(1..=api::event::CHANGES_MAX_LIMIT).contains(&l) => {
+            return Ok(error_text("limit must be between 1 and 1000"));
+        }
+        Ok(l) => l,
+        Err(e) => return Ok(e),
+    };
+    // Strict: a mistyped wait is refused, never silently sent as no wait.
+    let wait = match optional_u32_strict(args, "wait") {
+        Ok(Some(w)) if w > api::event::CHANGES_MAX_WAIT_SECS => {
+            return Ok(error_text("wait must be between 0 and 25 (seconds)"));
+        }
+        Ok(w) => w,
+        Err(e) => return Ok(e),
+    };
+    let folder_id = match optional_str_strict(args, "folder_id") {
+        Ok(Some(f)) if f.trim().is_empty() => {
+            return Ok(error_text(
+                "folder_id must not be empty — omit it (or send null) for the whole feed",
+            ));
+        }
+        Ok(f) => f.map(str::trim),
+        Err(e) => return Ok(e),
+    };
+    if matches!(scope, api::event::ChangeScope::Org(_)) && (wait.is_some() || folder_id.is_some()) {
+        return Ok(error_text(
+            "wait and folder_id apply to the workspace_id and share_id feeds only",
+        ));
+    }
+    let params = api::event::ChangesParams {
+        cursor,
+        limit,
+        wait,
+        folder_id,
+    };
+    let client = state.client().read().await.detached();
+    match api::event::changes(&client, &scope, &params).await {
+        Ok(v) => Ok(success_json(&v)),
+        Err(e) => Ok(cli_err_to_result(&api::event::map_changes_error(&scope, e))),
+    }
+}
+
+// ─── watch ───────────────────────────────────────────────────────────────────
+
+/// The `watch` tool's per-action argument allowlist (besides `action`).
+///
+/// This is the boundary that keeps destination management out of the MCP
+/// server: no action accepts a URL, a secret, an Anthropic key, allowed agent
+/// ids or the admin `all` listing, so none can ever be sent from here.
+fn watch_action_params(action: &str) -> Option<&'static [&'static str]> {
+    Some(match action {
+        "create" => &[
+            "workspace_id",
+            "share_id",
+            "events",
+            "folder_id",
+            "destination_id",
+            "session_id",
+            "debounce_seconds",
+            "max_wait_seconds",
+            "exclude_self",
+        ],
+        "list" => &[
+            "workspace_id",
+            "share_id",
+            "org_id",
+            "destination_id",
+            "state",
+            "limit",
+            "offset",
+        ],
+        "details" | "pause" | "resume" | "delete" => &["watch_id"],
+        "destinations" => &["org_id", "limit", "offset"],
+        _ => return None,
+    })
+}
+
+/// The value shape an MCP-projected field must have; a value of any other
+/// shape is dropped, so a nested object or array can never ride along inside
+/// an allowlisted key.
+#[derive(Clone, Copy)]
+enum McpShape {
+    /// A string, number, boolean or null.
+    Scalar,
+    /// A boolean.
+    Bool,
+    /// An array; only its string members are kept.
+    Strings,
+    /// An object; only [`MCP_WATCH_SCOPE_FIELDS`] with scalar values are kept.
+    Scope,
+}
+
+/// Watch fields an MCP result may carry, with their shapes; everything else
+/// (owner and credential ids, target, timestamps, …) is dropped.
+const MCP_WATCH_FIELDS: &[(&str, McpShape)] = &[
+    ("id", McpShape::Scalar),
+    ("scope", McpShape::Scope),
+    ("events", McpShape::Strings),
+    ("state", McpShape::Scalar),
+    ("state_reason", McpShape::Scalar),
+    ("destination_id", McpShape::Scalar),
+    ("can_manage", McpShape::Bool),
+    ("expires_at", McpShape::Scalar),
+];
+/// Fields of a watch's `scope` an MCP result may carry (scalars only).
+const MCP_WATCH_SCOPE_FIELDS: &[&str] = &["type", "id", "folder_id", "name", "folder_name"];
+/// Destination fields an MCP result may carry, with their shapes — never the
+/// URL, the owner or credential ids, or anything secret.
+const MCP_DESTINATION_FIELDS: &[(&str, McpShape)] = &[
+    ("id", McpShape::Scalar),
+    ("type", McpShape::Scalar),
+    ("name", McpShape::Scalar),
+    ("state", McpShape::Scalar),
+    ("can_manage", McpShape::Bool),
+];
+
+/// Whether `value` is a string, number, boolean or null.
+fn is_mcp_scalar(value: &Value) -> bool {
+    !matches!(value, Value::Array(_) | Value::Object(_))
+}
+
+/// `value` if it has `shape` (reduced to its allowed members), else `None`.
+fn mcp_shaped(value: &Value, shape: McpShape) -> Option<Value> {
+    match shape {
+        McpShape::Scalar => is_mcp_scalar(value).then(|| value.clone()),
+        McpShape::Bool => value.as_bool().map(Value::Bool),
+        McpShape::Strings => value
+            .as_array()
+            .map(|items| Value::Array(items.iter().filter(|i| i.is_string()).cloned().collect())),
+        McpShape::Scope => value.as_object().map(|inner| {
+            Value::Object(
+                MCP_WATCH_SCOPE_FIELDS
+                    .iter()
+                    .filter_map(|field| {
+                        inner
+                            .get(*field)
+                            .filter(|v| is_mcp_scalar(v))
+                            .map(|v| ((*field).to_owned(), v.clone()))
+                    })
+                    .collect(),
+            )
+        }),
+    }
+}
+
+/// `src` reduced to `fields`, each value checked against its shape.
+fn mcp_project(src: &Map<String, Value>, fields: &[(&str, McpShape)]) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .filter_map(|(field, shape)| {
+                src.get(*field)
+                    .and_then(|v| mcp_shaped(v, *shape))
+                    .map(|v| ((*field).to_owned(), v))
+            })
+            .collect(),
+    )
+}
+
+/// Refuse any argument the `watch` action does not accept, before anything
+/// else happens (so before any request).
+///
+/// A key the tool does not declare at all is refused whatever its value. A
+/// key the tool declares for a DIFFERENT action is refused unless it is
+/// `null`, which is how MCP clients spell an unset optional.
+fn reject_undeclared_watch_args(
+    action: &str,
+    args: &Map<String, Value>,
+) -> Result<(), CallToolResult> {
+    let Some(allowed) = watch_action_params(action) else {
+        return Err(error_text(&format!(
+            "Unknown watch action: {action}. Actions: create, list, details, pause, resume, \
+             delete, destinations, describe"
+        )));
+    };
+    let declared = TOOL_DEFS
+        .iter()
+        .find(|def| def.name == "watch")
+        .map_or(&[][..], |def| def.params);
+    for (key, value) in args {
+        if key == "action" || allowed.contains(&key.as_str()) {
+            continue;
+        }
+        let in_schema = declared.iter().any(|(name, _, _)| *name == key.as_str());
+        if in_schema && value.is_null() {
+            continue;
+        }
+        return Err(error_text(&format!(
+            "parameter `{key}` is not accepted by watch {action}; it is refused rather than \
+             ignored, and nothing was sent. Accepted: {}",
+            allowed.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// A watch projected to [`MCP_WATCH_FIELDS`] (its scope to
+/// [`MCP_WATCH_SCOPE_FIELDS`]).
+fn mcp_watch_projection(watch: &Map<String, Value>) -> Value {
+    mcp_project(watch, MCP_WATCH_FIELDS)
+}
+
+/// A destination projected to [`MCP_DESTINATION_FIELDS`].
+fn mcp_destination_projection(destination: &Map<String, Value>) -> Value {
+    mcp_project(destination, MCP_DESTINATION_FIELDS)
+}
+
+/// A list response as `{<plural>: [projected rows], total, has_more}`. A
+/// response whose rows cannot be identified is an error, never echoed.
+fn mcp_projected_list(
+    response: &Value,
+    keys: &[&str],
+    plural: &str,
+    project_row: fn(&Map<String, Value>) -> Value,
+) -> CallToolResult {
+    let Some(rows) = api::watch::list_rows(response, keys) else {
+        return error_text(&format!(
+            "the server's {plural} list was not in a recognised shape, so it is not shown"
+        ));
+    };
+    let (total, has_more) = api::watch::page_info(response);
+    let mut out = Map::new();
+    out.insert(
+        plural.to_owned(),
+        Value::Array(
+            rows.iter()
+                .filter_map(Value::as_object)
+                .map(project_row)
+                .collect(),
+        ),
+    );
+    // Paging metadata only in its documented shapes.
+    if let Some(total) = total.filter(Value::is_number) {
+        out.insert("total".to_owned(), total);
+    }
+    if let Some(has_more) = has_more.filter(Value::is_boolean) {
+        out.insert("has_more".to_owned(), has_more);
+    }
+    success_json(&Value::Object(out))
+}
+
+/// A single-watch response projected, or `fallback` when it carries no
+/// watch object (e.g. an empty pause / resume response).
+fn mcp_projected_watch(response: &Value, fallback: &Value) -> CallToolResult {
+    match api::watch::single_object(response, api::watch::WATCH_KEY) {
+        Some(watch) => success_json(&mcp_watch_projection(watch)),
+        None => success_json(fallback),
+    }
+}
+
+/// A watch / destination failure, sanitised: the server message (URL-like
+/// tokens removed) plus `reason` / `limit` / `detail`.
+fn watch_err_to_result(err: &fastio_cli::error::CliError) -> CallToolResult {
+    error_text(&api::watch::sanitized_error_text(err))
+}
+
+/// A validation failure from the watch api module (never carries a URL).
+fn watch_invalid(err: &fastio_cli::error::CliError) -> CallToolResult {
+    error_text(&err.to_string())
+}
+
+/// A required, validated watch id.
+fn watch_id_arg(args: &Map<String, Value>) -> Result<String, CallToolResult> {
+    let id = match optional_str_strict(args, "watch_id") {
+        Ok(Some(id)) => id.trim(),
+        Ok(None) => return Err(error_text("Missing required parameter: watch_id")),
+        Err(e) => return Err(e),
+    };
+    api::watch::require_opaque_id(id, "watch_id").map_err(|e| watch_invalid(&e))?;
+    Ok(id.to_owned())
+}
+
+/// An optional 19-digit profile id (string or JSON number), validated.
+fn watch_profile_arg(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, CallToolResult> {
+    let Some(id) = optional_id(args, key)? else {
+        return Ok(None);
+    };
+    let id = id.trim().to_owned();
+    api::watch::require_profile_id(&id, key).map_err(|e| watch_invalid(&e))?;
+    Ok(Some(id))
+}
+
+/// `events` as an array of strings or a comma-separated string, validated.
+fn watch_events_arg(args: &Map<String, Value>) -> Result<Option<Vec<String>>, CallToolResult> {
+    let events = match args.get("events") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(list)) => list.split(',').map(|e| e.trim().to_owned()).collect(),
+        Some(Value::Array(items)) => {
+            let mut events = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err(error_text("events must be an array of strings"));
+                };
+                events.push(name.trim().to_owned());
             }
-            // Strict: a mistyped or empty cursor must never read as "omitted",
-            // which would silently re-bootstrap and skip every pending change.
-            let cursor = match optional_str_strict(args, "cursor") {
-                Ok(Some("")) => {
-                    return Ok(error_text(
-                        "cursor must not be empty — omit it (or send null) to bootstrap",
+            events
+        }
+        Some(_) => {
+            return Err(error_text(
+                "events must be an array of strings or a comma-separated string",
+            ));
+        }
+    };
+    api::watch::validate_events(&events).map_err(|e| watch_invalid(&e))?;
+    Ok(Some(events))
+}
+
+/// `limit` / `offset`, strict.
+fn watch_page_args(args: &Map<String, Value>) -> Result<api::watch::Page, CallToolResult> {
+    let limit = optional_u32_strict(args, "limit")?;
+    if let Some(l) = limit
+        && !(1..=api::watch::LIST_MAX_LIMIT).contains(&l)
+    {
+        return Err(error_text(&format!(
+            "limit must be between 1 and {}",
+            api::watch::LIST_MAX_LIMIT
+        )));
+    }
+    let offset = optional_u32_strict(args, "offset")?;
+    Ok(api::watch::Page { limit, offset })
+}
+
+/// The `watch` tool.
+///
+/// Every argument is checked against the action's allowlist and validated
+/// BEFORE authentication or any request; results are projected to an
+/// allowlist of fields; errors are sanitised. The client lock is released
+/// before any request (a detached client), so a slow call never blocks the
+/// rest of the server.
+async fn handle_watch(
+    state: &McpState,
+    action: &str,
+    args: &Map<String, Value>,
+) -> Result<CallToolResult, McpError> {
+    if let Err(e) = reject_undeclared_watch_args(action, args) {
+        return Ok(e);
+    }
+    match watch_request(action, args) {
+        Ok(request) => {
+            if let Err(e) = require_auth(state).await {
+                return Ok(e);
+            }
+            let client = state.client().read().await.detached();
+            Ok(run_watch_request(&client, request).await)
+        }
+        Err(e) => Ok(e),
+    }
+}
+
+/// A fully validated `watch` tool call.
+enum WatchRequest {
+    Create {
+        scope: (bool, String),
+        events: Option<Vec<String>>,
+        folder_id: Option<String>,
+        destination_id: Option<String>,
+        session_id: Option<String>,
+        debounce_seconds: Option<u32>,
+        max_wait_seconds: Option<u32>,
+        exclude_self: Option<bool>,
+    },
+    List {
+        scope: WatchListTarget,
+        page: api::watch::Page,
+        destination_id: Option<String>,
+        state: Option<String>,
+    },
+    Details(String),
+    SetPaused(String, bool),
+    Delete(String),
+    Destinations {
+        org_id: String,
+        page: api::watch::Page,
+    },
+}
+
+/// The owner of a `watch list` call.
+enum WatchListTarget {
+    Workspace(String),
+    Share(String),
+    Org(String),
+}
+
+/// An optional string argument (strict), trimmed.
+fn watch_str_arg(args: &Map<String, Value>, key: &str) -> Result<Option<String>, CallToolResult> {
+    Ok(optional_str_strict(args, key)?.map(|s| s.trim().to_owned()))
+}
+
+/// Validate a `watch create` call (no I/O).
+fn watch_create_request(args: &Map<String, Value>) -> Result<WatchRequest, CallToolResult> {
+    let strict = |key: &str| watch_str_arg(args, key);
+    let scope = match (
+        watch_profile_arg(args, "workspace_id")?,
+        watch_profile_arg(args, "share_id")?,
+    ) {
+        (Some(ws), None) => (true, ws),
+        (None, Some(sh)) => (false, sh),
+        (None, None) => {
+            return Err(error_text(
+                "Missing scope: create needs exactly one of workspace_id or share_id",
+            ));
+        }
+        _ => {
+            return Err(error_text(
+                "create takes exactly one of workspace_id or share_id, not both",
+            ));
+        }
+    };
+    let request = WatchRequest::Create {
+        scope,
+        events: watch_events_arg(args)?,
+        folder_id: strict("folder_id")?,
+        destination_id: strict("destination_id")?,
+        session_id: strict("session_id")?,
+        debounce_seconds: optional_u32_strict(args, "debounce_seconds")?,
+        max_wait_seconds: optional_u32_strict(args, "max_wait_seconds")?,
+        exclude_self: optional_bool_strict(args, "exclude_self")?,
+    };
+    if let WatchRequest::Create {
+        events,
+        folder_id,
+        destination_id,
+        session_id,
+        debounce_seconds,
+        max_wait_seconds,
+        exclude_self,
+        ..
+    } = &request
+    {
+        api::watch::WatchCreate {
+            events: events.as_deref(),
+            folder_id: folder_id.as_deref(),
+            destination_id: destination_id.as_deref(),
+            session_id: session_id.as_deref(),
+            debounce_seconds: *debounce_seconds,
+            max_wait_seconds: *max_wait_seconds,
+            exclude_self: *exclude_self,
+        }
+        .validate()
+        .map_err(|e| watch_invalid(&e))?;
+    }
+    Ok(request)
+}
+
+/// Validate a `watch` call into a [`WatchRequest`] (no I/O).
+fn watch_request(action: &str, args: &Map<String, Value>) -> Result<WatchRequest, CallToolResult> {
+    let strict = |key: &str| watch_str_arg(args, key);
+    match action {
+        "create" => watch_create_request(args),
+        "list" => {
+            let scope = match (
+                watch_profile_arg(args, "workspace_id")?,
+                watch_profile_arg(args, "share_id")?,
+                watch_profile_arg(args, "org_id")?,
+            ) {
+                (Some(ws), None, None) => WatchListTarget::Workspace(ws),
+                (None, Some(sh), None) => WatchListTarget::Share(sh),
+                (None, None, Some(org)) => WatchListTarget::Org(org),
+                (None, None, None) => {
+                    return Err(error_text(
+                        "Missing scope: list needs exactly one of workspace_id, share_id or org_id",
                     ));
                 }
-                Ok(c) => c,
-                Err(e) => return Ok(e),
-            };
-            let limit = match optional_u32_strict(args, "limit") {
-                Ok(Some(l)) if !(1..=1000).contains(&l) => {
-                    return Ok(error_text("limit must be between 1 and 1000"));
+                _ => {
+                    return Err(error_text(
+                        "list takes exactly one of workspace_id, share_id or org_id, not several",
+                    ));
                 }
-                Ok(l) => l,
-                Err(e) => return Ok(e),
             };
-            match api::event::org_changes(&client, org_id, cursor, limit).await {
-                Ok(v) => Ok(success_json(&v)),
-                Err(e) => Ok(cli_err_to_result(&api::event::map_org_changes_error(e))),
+            let destination_id = strict("destination_id")?;
+            let state = strict("state")?;
+            if !matches!(scope, WatchListTarget::Org(_))
+                && (destination_id.is_some() || state.is_some())
+            {
+                return Err(error_text(
+                    "destination_id and state filter the org-wide list only (pass org_id)",
+                ));
+            }
+            if let Some(id) = &destination_id {
+                api::watch::require_opaque_id(id, "destination_id")
+                    .map_err(|e| watch_invalid(&e))?;
+            }
+            if let Some(s) = &state
+                && !api::watch::WATCH_STATES.contains(&s.as_str())
+            {
+                return Err(error_text(&format!(
+                    "state must be one of {}",
+                    api::watch::WATCH_STATES.join(", ")
+                )));
+            }
+            Ok(WatchRequest::List {
+                scope,
+                page: watch_page_args(args)?,
+                destination_id,
+                state,
+            })
+        }
+        "details" => Ok(WatchRequest::Details(watch_id_arg(args)?)),
+        "pause" => Ok(WatchRequest::SetPaused(watch_id_arg(args)?, true)),
+        "resume" => Ok(WatchRequest::SetPaused(watch_id_arg(args)?, false)),
+        "delete" => Ok(WatchRequest::Delete(watch_id_arg(args)?)),
+        "destinations" => {
+            let Some(org_id) = watch_profile_arg(args, "org_id")? else {
+                return Err(error_text("Missing required parameter: org_id"));
+            };
+            Ok(WatchRequest::Destinations {
+                org_id,
+                page: watch_page_args(args)?,
+            })
+        }
+        // `reject_undeclared_watch_args` already refused any other action.
+        other => Err(error_text(&format!("Unknown watch action: {other}"))),
+    }
+}
+
+/// Send a validated `watch` call and project its result.
+async fn run_watch_request(
+    client: &fastio_cli::client::ApiClient,
+    request: WatchRequest,
+) -> CallToolResult {
+    use api::watch::{WatchListScope, WatchScope};
+    match request {
+        WatchRequest::Create {
+            scope,
+            events,
+            folder_id,
+            destination_id,
+            session_id,
+            debounce_seconds,
+            max_wait_seconds,
+            exclude_self,
+        } => {
+            let target = if scope.0 {
+                WatchScope::Workspace(&scope.1)
+            } else {
+                WatchScope::Share(&scope.1)
+            };
+            let params = api::watch::WatchCreate {
+                events: events.as_deref(),
+                folder_id: folder_id.as_deref(),
+                destination_id: destination_id.as_deref(),
+                session_id: session_id.as_deref(),
+                debounce_seconds,
+                max_wait_seconds,
+                exclude_self,
+            };
+            match api::watch::watch_create(client, &target, &params).await {
+                Ok(v) => mcp_projected_watch(&v, &json!({"status": "created"})),
+                Err(e) if crate::commands::secret_output::mint_outcome_unknown(&e) => {
+                    error_text(&format!(
+                        "the watch may have been created even though this call failed (the \
+                         response was lost): list the watches before creating another. {}",
+                        api::watch::sanitized_error_text(&e)
+                    ))
+                }
+                Err(e) => watch_err_to_result(&e),
             }
         }
-        _ => Ok(error_text(&format!("Unknown event action: {action}"))),
+        WatchRequest::List {
+            scope,
+            page,
+            destination_id,
+            state,
+        } => {
+            let list_scope = match &scope {
+                WatchListTarget::Workspace(id) => {
+                    WatchListScope::Profile(WatchScope::Workspace(id))
+                }
+                WatchListTarget::Share(id) => WatchListScope::Profile(WatchScope::Share(id)),
+                WatchListTarget::Org(id) => WatchListScope::Org(id),
+            };
+            let filters = api::watch::WatchListFilters {
+                destination_id: destination_id.as_deref(),
+                state: state.as_deref(),
+            };
+            match api::watch::watch_list(client, &list_scope, page, &filters).await {
+                Ok(v) => mcp_projected_list(
+                    &v,
+                    api::watch::WATCH_LIST_KEYS,
+                    "watches",
+                    mcp_watch_projection,
+                ),
+                Err(e) => watch_err_to_result(&e),
+            }
+        }
+        WatchRequest::Details(id) => match api::watch::watch_details(client, &id).await {
+            Ok(v) => mcp_projected_watch(&v, &json!({"watch_id": id})),
+            Err(e) => watch_err_to_result(&e),
+        },
+        WatchRequest::SetPaused(id, pause) => {
+            match api::watch::watch_set_paused(client, &id, pause).await {
+                Ok(v) => {
+                    let status = if pause { "paused" } else { "resumed" };
+                    mcp_projected_watch(&v, &json!({"watch_id": id, "status": status}))
+                }
+                Err(e) => watch_err_to_result(&e),
+            }
+        }
+        WatchRequest::Delete(id) => match api::watch::watch_delete(client, &id).await {
+            Ok(_) => success_json(&json!({"watch_id": id, "status": "deleted"})),
+            Err(e) => watch_err_to_result(&e),
+        },
+        WatchRequest::Destinations { org_id, page } => {
+            // Never the admin `all=true` listing over MCP.
+            match api::watch::destination_list(client, &org_id, page, false).await {
+                Ok(v) => mcp_projected_list(
+                    &v,
+                    api::watch::DESTINATION_LIST_KEYS,
+                    "destinations",
+                    mcp_destination_projection,
+                ),
+                Err(e) => watch_err_to_result(&e),
+            }
+        }
     }
 }
 
@@ -14750,6 +15586,9 @@ async fn handle_fileshare(
                     "invalid request: `fileshare_id` must not be empty for the activity action.",
                 ));
             }
+            if let Some(refusal) = wait_number_out_of_range(args) {
+                return Ok(refusal);
+            }
             // A SINGLE poll — pass wait / lastactivity / updated through; no loop.
             match event::poll_activity(
                 &client,
@@ -15255,15 +16094,17 @@ fn id_describe() -> CallToolResult {
         "tool": "id",
         "summary": "Offline OpaqueId classifier — maps a Fast.io id to its entity type by its \
                     self-describing length + type prefix (29-char carries a 1-char type; 30-char \
-                    carries a 2-char type — the workflow family under 'w' plus the non-workflow \
-                    Task and Comment types). No auth, no network.",
+                    carries a 2-char type — the workflow types plus non-workflow types such as \
+                    Task, Comment and Watch). No auth, no network.",
         "destructive_actions": [],
         "side_effects": "none — pure local classification; no network calls and no credentials.",
         "guidance": {
             "one_of_required_body": ["id", "ids"],
-            "classification": "A 30-char id is classified by its 2-char prefix against the combined \
-                               workflow ('w*') + non-workflow 30-char (Task 'ta'/'tb'/'tc', Comment \
-                               'ca'/'cb') map; an unmapped 2-char prefix is family='unknown'. A \
+            "classification": "A 30-char id carries a 2-char type code, classified against the \
+                               combined map of workflow types plus non-workflow types such as Task \
+                               'ta'/'tb'/'tc', Comment 'ca'/'cb' and Watch 'ww'/'wx'/'wy' (a \
+                               leading 'w' is not itself workflow); an unmapped 2-char prefix is \
+                               family='unknown'. A \
                                29-char id whose 1-char code is unmapped is reported \
                                family='unknown' (it may be a transitional workflow code pending \
                                reassignment), NEVER guessed.",
@@ -21185,6 +22026,28 @@ mod ripley_tool_tests {
     }
 
     #[test]
+    fn wait_numbers_outside_the_schema_are_refused() {
+        use super::wait_number_out_of_range;
+        for bad in [json!(4_294_967_296_u64), json!(-1), json!(2.5)] {
+            let mut args = Map::new();
+            args.insert("wait".to_owned(), bad.clone());
+            assert!(wait_number_out_of_range(&args).is_some(), "{bad}");
+        }
+        for ok in [
+            json!(0),
+            json!(95),
+            json!(u32::MAX),
+            json!("30"),
+            json!(null),
+        ] {
+            let mut args = Map::new();
+            args.insert("wait".to_owned(), ok.clone());
+            assert!(wait_number_out_of_range(&args).is_none(), "{ok}");
+        }
+        assert!(wait_number_out_of_range(&Map::new()).is_none());
+    }
+
+    #[test]
     fn optional_u32_strict_rejects_malformed_passes_valid_and_absent() {
         use super::optional_u32_strict;
         // Absent → Ok(None).
@@ -21533,9 +22396,9 @@ mod ripley_tool_tests {
         assert!(text.contains("DEDUPE BY event_id"), "got: {text}");
     }
 
-    /// `org_id` is required for `changes` (and only there), and must be an id.
+    /// `changes` needs a scope, and the scope id must be an id.
     #[tokio::test]
-    async fn event_changes_requires_org_id() {
+    async fn event_changes_requires_a_scope() {
         let router = authed_router().await;
         let res = router
             .call_tool("event", event_changes_args(&[]))
@@ -21543,7 +22406,7 @@ mod ripley_tool_tests {
             .expect("call_tool ok");
         let text = result_to_string(&res);
         assert!(
-            text.contains("Missing required parameter: org_id"),
+            text.contains("exactly one of org_id, workspace_id or share_id"),
             "got: {text}"
         );
         let res = router
@@ -21652,6 +22515,186 @@ mod ripley_tool_tests {
         assert!(
             text.contains(fastio_cli::api::event::HINT_CHANGES_CURSOR_INVALID),
             "got: {text}"
+        );
+    }
+
+    const WS_ID: &str = "1000000000000000001";
+
+    /// A capture server that counts connections, so a refusal can be shown to
+    /// have sent NOTHING.
+    async fn counting_router() -> (ToolRouter, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(sock);
+            }
+        });
+        let state = Arc::new(McpState::new_unauthenticated_for_test(&format!(
+            "http://{addr}"
+        )));
+        state.set_token("test-token".to_owned()).await;
+        (ToolRouter::new_for_tests(state), seen)
+    }
+
+    /// More than one scope is refused before any request.
+    #[tokio::test]
+    async fn event_changes_refuses_several_scopes() {
+        let (router, seen) = counting_router().await;
+        for pair in [
+            [("org_id", json!(WS_ID)), ("workspace_id", json!(WS_ID))],
+            [("workspace_id", json!(WS_ID)), ("share_id", json!(WS_ID))],
+            [("org_id", json!(WS_ID)), ("share_id", json!(WS_ID))],
+        ] {
+            let res = router
+                .call_tool("event", event_changes_args(&pair))
+                .await
+                .expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert!(text.contains("not several"), "got: {text}");
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// `wait` above 25, or of the wrong type, is refused — never silently
+    /// dropped (which would turn a long-poll into an instant return).
+    #[tokio::test]
+    async fn event_changes_refuses_bad_wait() {
+        let (router, seen) = counting_router().await;
+        for (bad, needle) in [
+            (json!(26), "between 0 and 25"),
+            (json!(600), "between 0 and 25"),
+            (json!("soon"), "non-negative integer"),
+            (json!(-1), "non-negative integer"),
+            (json!(2.5), "non-negative integer"),
+            (json!(true), "non-negative integer"),
+        ] {
+            let args = event_changes_args(&[("workspace_id", json!(WS_ID)), ("wait", bad.clone())]);
+            let res = router.call_tool("event", args).await.expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert!(text.contains(needle), "{bad}: got {text}");
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// `wait` and `folder_id` are scoped-feed parameters: the org route would
+    /// ignore them, so they are refused there.
+    #[tokio::test]
+    async fn event_changes_refuses_wait_and_folder_on_the_org_feed() {
+        let (router, seen) = counting_router().await;
+        for extra in [("wait", json!(5)), ("folder_id", json!("f1"))] {
+            let args = event_changes_args(&[("org_id", json!(WS_ID)), extra]);
+            let res = router.call_tool("event", args).await.expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert!(text.contains("feeds only"), "got: {text}");
+        }
+        let args = event_changes_args(&[("workspace_id", json!(WS_ID)), ("folder_id", json!(7))]);
+        let res = router.call_tool("event", args).await.expect("call_tool ok");
+        assert!(result_to_string(&res).contains("must be a string"));
+        let args =
+            event_changes_args(&[("workspace_id", json!(WS_ID)), ("folder_id", json!("  "))]);
+        let res = router.call_tool("event", args).await.expect("call_tool ok");
+        assert!(result_to_string(&res).contains("must not be empty"));
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A scoped call reaches the scoped route with every parameter encoded
+    /// (`folder_id` trimmed).
+    #[tokio::test]
+    async fn event_changes_scoped_request_encoding() {
+        let (router, captured) = capture_router().await;
+        let args = event_changes_args(&[
+            ("share_id", json!(1_000_000_000_000_000_002_u64)),
+            ("cursor", json!("ab+c/d==")),
+            ("limit", json!(10)),
+            ("wait", json!(0)),
+            ("folder_id", json!(" fold1 ")),
+        ]);
+        let _ = router.call_tool("event", args).await.expect("call_tool ok");
+        let req = captured.lock().expect("capture lock").clone();
+        assert!(
+            req.contains("GET /share/1000000000000000002/events/changes/?"),
+            "request:\n{req}"
+        );
+        for pair in [
+            "cursor=ab%2Bc%2Fd%3D%3D",
+            "limit=10",
+            "wait=0",
+            "folder_id=fold1",
+        ] {
+            assert!(req.contains(pair), "{pair} missing:\n{req}");
+        }
+        let (router, captured) = capture_router().await;
+        let args = event_changes_args(&[("workspace_id", json!(WS_ID)), ("wait", json!(25))]);
+        let _ = router.call_tool("event", args).await.expect("call_tool ok");
+        let req = captured.lock().expect("capture lock").clone();
+        assert!(
+            req.contains(&format!("GET /workspace/{WS_ID}/events/changes/?wait=25 ")),
+            "request:\n{req}"
+        );
+    }
+
+    /// The scoped expired / invalid refusals carry the scoped hints.
+    #[tokio::test]
+    async fn event_changes_scoped_refusals_carry_scoped_hints() {
+        let (router, _) = router_answering_status(
+            "HTTP/1.1 406 Not Acceptable",
+            br#"{"result":false,"error":{"code":1,"text":"Invalid cursor.","params":{"reason":"cursor_invalid"}}}"#,
+        )
+        .await;
+        let args = event_changes_args(&[("workspace_id", json!(WS_ID)), ("cursor", json!("x"))]);
+        let text = result_to_string(&router.call_tool("event", args).await.expect("ok"));
+        assert!(
+            text.contains(fastio_cli::api::event::HINT_SCOPED_CURSOR_INVALID),
+            "got: {text}"
+        );
+        let (router, _) = router_answering_status(
+            "HTTP/1.1 406 Not Acceptable",
+            br#"{"result":false,"error":{"code":2,"text":"expired","params":{"reason":"cursor_expired"}}}"#,
+        )
+        .await;
+        let args = event_changes_args(&[("share_id", json!(WS_ID)), ("cursor", json!("x"))]);
+        let text = result_to_string(&router.call_tool("event", args).await.expect("ok"));
+        assert!(
+            text.contains(fastio_cli::api::event::HINT_SCOPED_CURSOR_EXPIRED),
+            "got: {text}"
+        );
+    }
+
+    /// The edited `event` schema keeps one entry per parameter, and the
+    /// advertised descriptions no longer say `org_id` is required.
+    #[test]
+    fn event_schema_params_are_unique_and_scope_neutral() {
+        let def = super::TOOL_DEFS
+            .iter()
+            .find(|d| d.name == "event")
+            .expect("event tool registered");
+        let mut names: Vec<&str> = def.params.iter().map(|(n, _, _)| *n).collect();
+        names.sort_unstable();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(before, names.len(), "event tool has duplicate param names");
+        for key in ["workspace_id", "share_id", "org_id", "wait", "folder_id"] {
+            assert!(names.contains(&key), "{key} missing");
+        }
+        assert!(!def.description.contains("org_id REQUIRED"));
+        let tools = ToolRouter::list_tools_all().tools;
+        let event = tools
+            .iter()
+            .find(|t| t.name.as_ref() == "event")
+            .expect("event tool present");
+        let schema = serde_json::to_string(&event.input_schema).unwrap_or_default();
+        assert!(!schema.contains("REQUIRED for changes"), "{schema}");
+        assert!(
+            event.input_schema["properties"]["wait"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("0-25")
         );
     }
 
@@ -25020,5 +26063,668 @@ mod ripley_tool_tests {
             assert!(text.contains("non-empty file path"), "{path:?}: {text}");
         }
         assert!(seen_requests(&seen).is_empty());
+    }
+
+    // ─── watch tool ──────────────────────────────────────────────────────────
+
+    const WATCH_ID: &str = "wwabcdefghijklmnopqrstuvwxyz12";
+    const DEST_ID: &str = "wxabcdefghijklmnopqrstuvwxyz12";
+
+    fn watch_args(action: &str, extra: &[(&str, Value)]) -> Map<String, Value> {
+        let mut args = Map::new();
+        args.insert("action".to_owned(), Value::String(action.to_owned()));
+        for (k, v) in extra {
+            args.insert((*k).to_owned(), v.clone());
+        }
+        args
+    }
+
+    /// The request line (`METHOD /path?query HTTP/1.1`) of a captured request.
+    fn request_line(captured: &std::sync::Arc<std::sync::Mutex<String>>) -> String {
+        captured
+            .lock()
+            .expect("capture lock")
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn watch_tool_is_registered_with_unique_params() {
+        let def = TOOL_DEFS
+            .iter()
+            .find(|d| d.name == "watch")
+            .expect("watch tool registered");
+        let mut names: Vec<&str> = def.params.iter().map(|(n, _, _)| *n).collect();
+        names.sort_unstable();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(before, names.len(), "duplicate watch params");
+        // Nothing that could carry a destination secret or URL is declared.
+        for forbidden in [
+            "url",
+            "secret",
+            "anthropic_api_key",
+            "allowed_agent_ids",
+            "all",
+        ] {
+            assert!(
+                !names.contains(&forbidden),
+                "{forbidden} must not be declared"
+            );
+        }
+        let tools = ToolRouter::list_tools_all().tools;
+        assert!(tools.iter().any(|t| t.name.as_ref() == "watch"));
+        // Every action with an allowlist is advertised, and vice versa.
+        for action in def.actions.iter().filter(|a| **a != "describe") {
+            assert!(
+                super::watch_action_params(action).is_some(),
+                "{action} has no allowlist"
+            );
+            for param in super::watch_action_params(action).unwrap_or_default() {
+                assert!(names.contains(param), "{action}: {param} not declared");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_describe_works_without_auth() {
+        let router = unauthed_router();
+        let res = router
+            .call_tool("watch", watch_args("describe", &[]))
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert_ne!(res.is_error, Some(true), "{text}");
+        assert!(text.contains("destinations"), "{text}");
+    }
+
+    /// No action accepts a URL, secret, key, agent list or admin listing, and
+    /// a parameter of another action is refused too — all before any request.
+    #[tokio::test]
+    async fn watch_refuses_undeclared_args_with_zero_requests() {
+        let (router, seen) = counting_router().await;
+        let bases: [(&str, Vec<(&str, Value)>); 7] = [
+            ("create", vec![("workspace_id", json!(WS_ID))]),
+            ("list", vec![("workspace_id", json!(WS_ID))]),
+            ("details", vec![("watch_id", json!(WATCH_ID))]),
+            ("pause", vec![("watch_id", json!(WATCH_ID))]),
+            ("resume", vec![("watch_id", json!(WATCH_ID))]),
+            ("delete", vec![("watch_id", json!(WATCH_ID))]),
+            ("destinations", vec![("org_id", json!(WS_ID))]),
+        ];
+        for (action, base) in &bases {
+            for (key, value) in [
+                ("url", json!("https://example.com/hook")),
+                ("secret", json!("whsec_x")),
+                ("anthropic_api_key", json!("sk-ant-x")),
+                ("allowed_agent_ids", json!(["a1"])),
+                ("all", json!(true)),
+                ("type", json!("webhook")),
+            ] {
+                let mut extra = base.clone();
+                extra.push((key, value));
+                let res = router
+                    .call_tool("watch", watch_args(action, &extra))
+                    .await
+                    .expect("call_tool ok");
+                let text = result_to_string(&res);
+                assert_eq!(res.is_error, Some(true), "{action}+{key}: {text}");
+                assert!(text.contains("not accepted"), "{action}+{key}: {text}");
+            }
+        }
+        // A parameter declared for a different action, with a value.
+        for (action, extra) in [
+            (
+                "create",
+                vec![
+                    ("workspace_id", json!(WS_ID)),
+                    ("watch_id", json!(WATCH_ID)),
+                ],
+            ),
+            (
+                "details",
+                vec![("watch_id", json!(WATCH_ID)), ("org_id", json!(WS_ID))],
+            ),
+            (
+                "destinations",
+                vec![("org_id", json!(WS_ID)), ("state", json!("active"))],
+            ),
+        ] {
+            let res = router
+                .call_tool("watch", watch_args(action, &extra))
+                .await
+                .expect("call_tool ok");
+            assert!(result_to_string(&res).contains("not accepted"), "{action}");
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A declared-but-unset (`null`) parameter of another action is how MCP
+    /// clients spell "not given", so it does not block the call.
+    #[tokio::test]
+    async fn watch_null_params_of_other_actions_are_tolerated() {
+        let (router, captured) =
+            router_answering(br#"{"result":"yes","response":{"watch":{"id":"ww1"}}}"#).await;
+        let args = watch_args(
+            "details",
+            &[
+                ("watch_id", json!(WATCH_ID)),
+                ("org_id", Value::Null),
+                ("events", Value::Null),
+            ],
+        );
+        let res = router.call_tool("watch", args).await.expect("call_tool ok");
+        assert_ne!(res.is_error, Some(true), "{}", result_to_string(&res));
+        assert!(request_line(&captured).starts_with(&format!("GET /watch/{WATCH_ID}/ ")));
+    }
+
+    /// Ids outside the strict character set are refused before any request.
+    #[tokio::test]
+    async fn watch_traversal_ids_are_refused_with_zero_requests() {
+        let (router, seen) = counting_router().await;
+        for bad in [
+            "x%2F..%2F..%2Fping",
+            "../ping",
+            "ww/../x",
+            "..",
+            "",
+            "ww 1",
+            "ww\\x",
+            "ww.x",
+        ] {
+            for action in ["details", "pause", "resume", "delete"] {
+                let res = router
+                    .call_tool("watch", watch_args(action, &[("watch_id", json!(bad))]))
+                    .await
+                    .expect("call_tool ok");
+                assert_eq!(res.is_error, Some(true), "{action} {bad:?}");
+            }
+            for (action, key) in [
+                ("create", "workspace_id"),
+                ("create", "share_id"),
+                ("list", "org_id"),
+                ("destinations", "org_id"),
+            ] {
+                let res = router
+                    .call_tool("watch", watch_args(action, &[(key, json!(bad))]))
+                    .await
+                    .expect("call_tool ok");
+                assert_eq!(res.is_error, Some(true), "{action} {key} {bad:?}");
+            }
+            let res = router
+                .call_tool(
+                    "watch",
+                    watch_args(
+                        "list",
+                        &[("org_id", json!(WS_ID)), ("destination_id", json!(bad))],
+                    ),
+                )
+                .await
+                .expect("call_tool ok");
+            assert_eq!(res.is_error, Some(true), "destination_id {bad:?}");
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The scoped change feed refuses traversal-shaped scope ids too.
+    #[tokio::test]
+    async fn event_changes_refuses_traversal_scope_ids() {
+        let (router, seen) = counting_router().await;
+        for key in ["org_id", "workspace_id", "share_id"] {
+            for bad in ["1%2F..%2Fping", "../1", "1000000000000000001/..", ".."] {
+                let res = router
+                    .call_tool("event", event_changes_args(&[(key, json!(bad))]))
+                    .await
+                    .expect("call_tool ok");
+                assert_eq!(res.is_error, Some(true), "{key} {bad:?}");
+            }
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn watch_scope_must_be_exactly_one() {
+        let (router, seen) = counting_router().await;
+        for (action, extra) in [
+            ("create", vec![]),
+            (
+                "create",
+                vec![("workspace_id", json!(WS_ID)), ("share_id", json!(WS_ID))],
+            ),
+            ("list", vec![]),
+            (
+                "list",
+                vec![("workspace_id", json!(WS_ID)), ("org_id", json!(WS_ID))],
+            ),
+            // Org-only filters on a workspace list.
+            (
+                "list",
+                vec![("workspace_id", json!(WS_ID)), ("state", json!("active"))],
+            ),
+            (
+                "create",
+                vec![
+                    ("workspace_id", json!(WS_ID)),
+                    ("debounce_seconds", json!(5)),
+                ],
+            ),
+            (
+                "create",
+                vec![
+                    ("workspace_id", json!(WS_ID)),
+                    ("events", json!(["renamed"])),
+                ],
+            ),
+            (
+                "create",
+                vec![
+                    ("workspace_id", json!(WS_ID)),
+                    ("exclude_self", json!("maybe")),
+                ],
+            ),
+            (
+                "list",
+                vec![("org_id", json!(WS_ID)), ("limit", json!(201))],
+            ),
+            (
+                "list",
+                vec![("org_id", json!(WS_ID)), ("state", json!("sleeping"))],
+            ),
+        ] {
+            let res = router
+                .call_tool("watch", watch_args(action, &extra))
+                .await
+                .expect("call_tool ok");
+            assert_eq!(
+                res.is_error,
+                Some(true),
+                "{action} {extra:?}: {}",
+                result_to_string(&res)
+            );
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Every action reaches its own route with the documented encoding.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn watch_actions_dispatch_to_their_routes() {
+        const OK: &[u8] = br#"{"result":"yes","response":{}}"#;
+        let cases: Vec<(Map<String, Value>, String)> = vec![
+            (
+                watch_args(
+                    "create",
+                    &[
+                        ("workspace_id", json!(WS_ID)),
+                        ("events", json!(["added", "moved"])),
+                        ("folder_id", json!("fold1")),
+                        ("destination_id", json!(DEST_ID)),
+                        ("session_id", json!("sesn_1")),
+                        ("debounce_seconds", json!(15)),
+                        ("max_wait_seconds", json!(60)),
+                        ("exclude_self", json!(false)),
+                    ],
+                ),
+                format!("POST /workspace/{WS_ID}/watches/ "),
+            ),
+            (
+                watch_args("create", &[("share_id", json!(WS_ID))]),
+                format!("POST /share/{WS_ID}/watches/ "),
+            ),
+            (
+                watch_args("list", &[("workspace_id", json!(WS_ID))]),
+                format!("GET /workspace/{WS_ID}/watches/list/ "),
+            ),
+            (
+                watch_args("list", &[("share_id", json!(WS_ID)), ("limit", json!(5))]),
+                format!("GET /share/{WS_ID}/watches/list/?limit=5 "),
+            ),
+            (
+                watch_args("details", &[("watch_id", json!(WATCH_ID))]),
+                format!("GET /watch/{WATCH_ID}/ "),
+            ),
+            (
+                watch_args("pause", &[("watch_id", json!(WATCH_ID))]),
+                format!("POST /watch/{WATCH_ID}/pause/ "),
+            ),
+            (
+                watch_args("resume", &[("watch_id", json!(WATCH_ID))]),
+                format!("POST /watch/{WATCH_ID}/resume/ "),
+            ),
+            (
+                watch_args("delete", &[("watch_id", json!(WATCH_ID))]),
+                format!("DELETE /watch/{WATCH_ID}/ "),
+            ),
+        ];
+        for (args, want) in cases {
+            let (router, captured) = router_answering(OK).await;
+            let _ = router.call_tool("watch", args).await.expect("call_tool ok");
+            let line = request_line(&captured);
+            assert!(line.starts_with(&want), "want {want:?}, got {line:?}");
+        }
+
+        // The create body: events as a JSON-array string, every field once.
+        let (router, captured) = router_answering(OK).await;
+        let _ = router
+            .call_tool(
+                "watch",
+                watch_args(
+                    "create",
+                    &[
+                        ("workspace_id", json!(WS_ID)),
+                        ("events", json!("added, moved")),
+                        ("exclude_self", json!(true)),
+                    ],
+                ),
+            )
+            .await
+            .expect("call_tool ok");
+        let req = captured.lock().expect("capture lock").clone();
+        let body = req.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let mut pairs: Vec<&str> = body.split('&').collect();
+        pairs.sort_unstable();
+        assert_eq!(
+            pairs,
+            vec![
+                "events=%5B%22added%22%2C%22moved%22%5D",
+                "exclude_self=true"
+            ],
+            "{req}"
+        );
+
+        // Org list with its filters.
+        let (router, captured) = router_answering(OK).await;
+        let _ = router
+            .call_tool(
+                "watch",
+                watch_args(
+                    "list",
+                    &[
+                        ("org_id", json!(WS_ID)),
+                        ("destination_id", json!(DEST_ID)),
+                        ("state", json!("paused")),
+                    ],
+                ),
+            )
+            .await
+            .expect("call_tool ok");
+        let line = request_line(&captured);
+        assert!(
+            line.starts_with(&format!("GET /org/{WS_ID}/watches/list/?")),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!("destination_id={DEST_ID}")),
+            "{line}"
+        );
+        assert!(line.contains("state=paused"), "{line}");
+
+        // Destinations: the caller's own list, never the admin `all` listing.
+        let (router, captured) = router_answering(OK).await;
+        let _ = router
+            .call_tool(
+                "watch",
+                watch_args(
+                    "destinations",
+                    &[("org_id", json!(WS_ID)), ("offset", json!(10))],
+                ),
+            )
+            .await
+            .expect("call_tool ok");
+        let line = request_line(&captured);
+        assert!(
+            line.starts_with(&format!(
+                "GET /org/{WS_ID}/watch-destinations/list/?offset=10 "
+            )),
+            "{line}"
+        );
+        assert!(!line.contains("all="), "{line}");
+    }
+
+    /// Results carry only the allowlisted fields: no URL, owner, credential or
+    /// session ids, masked secrets or key hints.
+    #[tokio::test]
+    async fn watch_results_are_projected() {
+        let (router, _) = router_answering(
+            br#"{"result":"yes","response":{"destinations":[{"id":"wx1","type":"webhook","name":"hook","state":"active","can_manage":true,"url":"https://example.com/MARKER-URL","secret_masked":"whsec_****MARKER","key_last4":"MARKER4","created_by":{"user_id":"MARKER-USER","credential_id":"MARKER-CRED"},"allowed_agent_ids":["MARKER-AGENT"]}],"total":1,"has_more":false}}"#,
+        )
+        .await;
+        let res = router
+            .call_tool(
+                "watch",
+                watch_args("destinations", &[("org_id", json!(WS_ID))]),
+            )
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert_ne!(res.is_error, Some(true), "{text}");
+        assert!(text.contains("hook") && text.contains("wx1"), "{text}");
+        assert!(!text.contains("MARKER"), "{text}");
+
+        let (router, _) = router_answering(
+            br#"{"result":"yes","response":{"watches":[{"id":"ww1","scope":{"type":"workspace","id":"1000000000000000001","name":"Docs","secret":"MARKER-S"},"events":["added"],"state":"active","state_reason":null,"destination_id":"wx1","can_manage":true,"expires_at":null,"owner":{"user_id":"MARKER-OWNER","credential_type":"api_key","credential_id":"MARKER-CRED"},"target":{"session_id":"MARKER-SESSION"}}],"total":1,"has_more":false}}"#,
+        )
+        .await;
+        let res = router
+            .call_tool(
+                "watch",
+                watch_args("list", &[("workspace_id", json!(WS_ID))]),
+            )
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert_ne!(res.is_error, Some(true), "{text}");
+        assert!(text.contains("ww1") && text.contains("Docs"), "{text}");
+        assert!(!text.contains("MARKER"), "{text}");
+
+        // An unrecognised list shape is refused, never echoed.
+        let (router, _) = router_answering(
+            br#"{"result":"yes","response":{"a":[{"url":"https://example.com/MARKER"}],"b":[{}]}}"#,
+        )
+        .await;
+        let res = router
+            .call_tool(
+                "watch",
+                watch_args("destinations", &[("org_id", json!(WS_ID))]),
+            )
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert_eq!(res.is_error, Some(true), "{text}");
+        assert!(!text.contains("MARKER"), "{text}");
+    }
+
+    /// Errors relay reason / limit and the server message, never a URL.
+    #[tokio::test]
+    async fn watch_errors_are_sanitised() {
+        let (router, _) = router_answering_status(
+            "HTTP/1.1 403 Forbidden",
+            br#"{"result":"no","error":{"code":1,"text":"Cap reached for https://example.com/MARKER","params":{"reason":"watch_limit_reached","limit":3}}}"#,
+        )
+        .await;
+        let res = router
+            .call_tool(
+                "watch",
+                watch_args("create", &[("workspace_id", json!(WS_ID))]),
+            )
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert_eq!(res.is_error, Some(true), "{text}");
+        assert!(text.contains("watch_limit_reached"), "{text}");
+        assert!(text.contains("limit: 3"), "{text}");
+        assert!(
+            !text.contains("MARKER") && !text.contains("example.com"),
+            "{text}"
+        );
+        assert!(!text.to_ascii_lowercase().contains("plan"), "{text}");
+    }
+
+    /// Allowlisted KEYS are not enough: a hostile response that hides data in
+    /// the wrong value shape (objects in `events`, `state_reason`,
+    /// `scope.name`, …) leaks nothing, and paging metadata keeps its types.
+    #[tokio::test]
+    async fn watch_projection_enforces_value_shapes() {
+        let (router, _) = router_answering(
+            br#"{"result":"yes","response":{"watches":[{"id":{"url":"https://example.com/MARKER1"},"scope":{"type":"workspace","id":"1000000000000000001","name":{"url":"https://example.com/MARKER2"},"folder_id":["MARKER3"],"extra":"MARKER4"},"events":["added",{"url":"https://example.com/MARKER5"},["MARKER6"]],"state":"active","state_reason":{"detail":"https://example.com/MARKER7"},"destination_id":["MARKER8"],"can_manage":"MARKER9","expires_at":{"at":"MARKER10"}}],"total":{"MARKER11":1},"has_more":"MARKER12"}}"#,
+        )
+        .await;
+        let res = router
+            .call_tool(
+                "watch",
+                watch_args("list", &[("workspace_id", json!(WS_ID))]),
+            )
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert_ne!(res.is_error, Some(true), "{text}");
+        assert!(!text.contains("MARKER"), "{text}");
+        assert!(!text.contains("example.com"), "{text}");
+        assert!(text.contains("added") && text.contains("active"), "{text}");
+
+        let (router, _) = router_answering(
+            br#"{"result":"yes","response":{"destinations":[{"id":"wx1","type":{"url":"https://example.com/MARKER1"},"name":["MARKER2"],"state":"active","can_manage":{"x":"MARKER3"}}],"total":"MARKER4","has_more":true}}"#,
+        )
+        .await;
+        let res = router
+            .call_tool(
+                "watch",
+                watch_args("destinations", &[("org_id", json!(WS_ID))]),
+            )
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert_ne!(res.is_error, Some(true), "{text}");
+        assert!(!text.contains("MARKER"), "{text}");
+        assert!(text.contains("wx1"), "{text}");
+
+        // The unit underneath: each shape keeps only what it allows.
+        let Value::Object(watch) = json!({
+            "id": "ww1",
+            "events": ["added", {"x": 1}, 2, "moved"],
+            "can_manage": "true",
+            "scope": {"type": "share", "name": {"x": 1}, "folder_name": null}
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(
+            super::mcp_watch_projection(&watch),
+            json!({
+                "id": "ww1",
+                "scope": {"type": "share", "folder_name": null},
+                "events": ["added", "moved"]
+            })
+        );
+    }
+
+    /// The published schema and the handler agree: every form the `watch`
+    /// schema advertises for a typed parameter is accepted and reaches the
+    /// wire.
+    #[tokio::test]
+    async fn watch_schema_forms_are_all_accepted() {
+        const OK: &[u8] = br#"{"result":"yes","response":{}}"#;
+        const LIST_OK: &[u8] =
+            br#"{"result":"yes","response":{"watches":[],"total":0,"has_more":false}}"#;
+        let tools = ToolRouter::list_tools_all().tools;
+        let watch = tools
+            .iter()
+            .find(|t| t.name.as_ref() == "watch")
+            .expect("watch tool");
+        let props = watch.input_schema["properties"]
+            .as_object()
+            .expect("properties")
+            .clone();
+        let sample = |param: &str, ty: &str| -> Value {
+            match (param, ty) {
+                ("events", "array") => json!(["added", "moved"]),
+                ("events", "string") => json!("added,moved"),
+                ("debounce_seconds" | "max_wait_seconds", "integer") => json!(60),
+                ("debounce_seconds" | "max_wait_seconds", "string") => json!("60"),
+                ("exclude_self", "boolean") => json!(false),
+                ("exclude_self", "string") => json!("false"),
+                ("limit", "string") => json!("5"),
+                ("offset", "string") => json!("10"),
+                ("limit", "integer") => json!(5),
+                ("offset", "integer") => json!(10),
+                other => panic!("advertised form {other:?} has no sample; add one"),
+            }
+        };
+        for param in [
+            "events",
+            "debounce_seconds",
+            "max_wait_seconds",
+            "exclude_self",
+            "limit",
+            "offset",
+        ] {
+            let schema = &props[param];
+            let types: Vec<String> = match schema.get("oneOf").and_then(Value::as_array) {
+                Some(variants) => variants
+                    .iter()
+                    .filter_map(|v| v["type"].as_str().map(str::to_owned))
+                    .collect(),
+                None => vec![schema["type"].as_str().unwrap_or_default().to_owned()],
+            };
+            let mut sorted = types.clone();
+            sorted.sort_unstable();
+            let want: &[&str] = match param {
+                "events" => &["array", "string"],
+                "exclude_self" => &["boolean", "string"],
+                _ => &["integer", "string"],
+            };
+            assert_eq!(sorted, want, "{param}: {schema}");
+            for ty in types {
+                let value = sample(param, &ty);
+                let args = if matches!(param, "limit" | "offset") {
+                    watch_args(
+                        "list",
+                        &[("workspace_id", json!(WS_ID)), (param, value.clone())],
+                    )
+                } else {
+                    watch_args(
+                        "create",
+                        &[("workspace_id", json!(WS_ID)), (param, value.clone())],
+                    )
+                };
+                let (router, captured) = router_answering(if matches!(param, "limit" | "offset") {
+                    LIST_OK
+                } else {
+                    OK
+                })
+                .await;
+                let res = router.call_tool("watch", args).await.expect("call_tool ok");
+                assert_ne!(
+                    res.is_error,
+                    Some(true),
+                    "{param} as {ty} ({value}) refused: {}",
+                    result_to_string(&res)
+                );
+                assert!(
+                    !captured.lock().expect("capture lock").is_empty(),
+                    "{param} as {ty}: nothing was sent"
+                );
+            }
+        }
+        // The integer forms carry the same bounds the handler enforces.
+        for (param, min, max) in [
+            ("debounce_seconds", 10, 300),
+            ("max_wait_seconds", 10, 600),
+            ("limit", 1, 200),
+        ] {
+            let integer = &props[param]["oneOf"][0];
+            assert_eq!(integer["minimum"], min, "{param}");
+            assert_eq!(integer["maximum"], max, "{param}");
+        }
+        // Other tools keep their string-only paging parameters.
+        let dashboard = tools
+            .iter()
+            .find(|t| t.name.as_ref() == "dashboard")
+            .expect("dashboard tool");
+        assert_eq!(
+            dashboard.input_schema["properties"]["limit"]["type"],
+            "string"
+        );
     }
 }

@@ -92,7 +92,7 @@ server intro `instructions`) reflect only the enabled subset — call `list_tool
 for the authoritative live set.
 - auth, user, org, workspace
 - search, files, upload, download, share, fileshare
-- ripley, member, comment, event, invitation, dashboard
+- ripley, member, comment, event, watch, invitation, dashboard
 - preview, asset, apps, import, lock, metadata
 - system, id, howto
 
