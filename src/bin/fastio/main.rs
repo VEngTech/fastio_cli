@@ -291,8 +291,8 @@ fn sign_gate_blocks(command: &Commands) -> bool {
 }
 
 /// The command named in a `--quiet` refusal, if `--quiet` was combined with a
-/// command whose output IS its stdout stream (`event watch`, `watch listen`):
-/// silencing it would discard every record.
+/// command whose output IS its stdout stream (`event watch`, `watch listen`,
+/// `webhook listen`): silencing it would discard every record.
 fn quiet_is_refused(command: &Commands, quiet: bool) -> Option<&'static str> {
     if !quiet {
         return None;
@@ -300,6 +300,7 @@ fn quiet_is_refused(command: &Commands, quiet: bool) -> Option<&'static str> {
     match command {
         Commands::Event(cli::EventCommands::Watch { .. }) => Some("event watch"),
         Commands::Watch(cli::WatchCommands::Listen { .. }) => Some("watch listen"),
+        Commands::Webhook(cli::WebhookCommands::Listen { .. }) => Some("webhook listen"),
         _ => None,
     }
 }
@@ -314,6 +315,22 @@ fn exit_if_quiet_is_refused(command: &Commands, quiet: bool) {
                 format!("--quiet cannot be used with `{name}`: its JSONL records are the output"),
             )
             .exit();
+    }
+}
+
+/// Run `watch listen` or `webhook listen`; `None` for any other command.
+async fn run_local_receiver(command: &Commands) -> Option<Result<()>> {
+    use commands::watch_listen::{ListenMode, run};
+    match command {
+        Commands::Watch(cli::WatchCommands::Listen { port, secret_files }) => {
+            Some(run(ListenMode::Watch, *port, secret_files, None).await)
+        }
+        Commands::Webhook(cli::WebhookCommands::Listen {
+            port,
+            secret_files,
+            dedupe_ttl,
+        }) => Some(run(ListenMode::Webhook, *port, secret_files, *dedupe_ttl).await),
+        _ => None,
     }
 }
 
@@ -384,10 +401,11 @@ async fn run() -> Result<()> {
         .into());
     }
 
-    // `watch listen` is a local receiver: it needs no configuration, no login
-    // and no token refresh, so it runs before any of them.
-    if let Commands::Watch(cli::WatchCommands::Listen { port, secret_files }) = &cli.command {
-        return commands::watch_listen::run(*port, secret_files).await;
+    // `watch listen` and `webhook listen` are local receivers: they need no
+    // configuration, no login and no token refresh, so they run before any of
+    // them.
+    if let Some(result) = run_local_receiver(&cli.command).await {
+        return result;
     }
 
     // Load configuration
@@ -509,6 +527,7 @@ async fn dispatch(
         Commands::Event(c) => commands::event::execute(&map_event_command(c), ctx).await,
         Commands::Watch(c) => commands::watch::execute(c, ctx).await,
         Commands::Destination(c) => commands::destination::execute(c, ctx).await,
+        Commands::Webhook(c) => commands::webhook::execute(c, ctx).await,
         Commands::Dashboard(c) => commands::dashboard::execute(c, ctx).await,
         Commands::Knowledge(c) => commands::knowledge::execute(c, ctx).await,
         Commands::Preview(c) => commands::preview::execute(&map_preview_command(c), ctx).await,
