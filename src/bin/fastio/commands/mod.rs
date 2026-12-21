@@ -476,6 +476,8 @@ pub mod watch;
 pub mod watch_listen;
 /// Signature verification for `fastio watch listen` (private to the binary).
 mod watch_verify;
+/// Customer webhook commands (endpoints at org, workspace or share scope).
+pub mod webhook;
 /// Workspace management commands.
 pub mod workspace;
 

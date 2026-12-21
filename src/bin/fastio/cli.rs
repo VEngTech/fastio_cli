@@ -204,6 +204,19 @@ pub enum Commands {
     /// and `rotate`; it can never be retrieved again.
     #[command(subcommand)]
     Destination(DestinationCommands),
+    /// Webhooks: signed event deliveries to your own HTTPS endpoint.
+    ///
+    /// An endpoint lives at org, workspace or share scope (pass exactly one
+    /// of `--org`, `--workspace` or `--share` on every command but `listen`)
+    /// and receives the events it subscribes to from that scope and
+    /// everything inside it. Each delivery is signed with the Standard
+    /// Webhooks scheme. Its signing secret is printed ONCE, by `create` and
+    /// `rotate-secret`. A new endpoint must prove it owns its URL before it
+    /// receives events (see `verify`, or let `listen` answer the check). Read
+    /// what a scope allows with `fastio webhook limits --org <id>|--workspace
+    /// <id>|--share <id>`.
+    #[command(subcommand)]
+    Webhook(WebhookCommands),
     /// Per-workspace dashboard: the calling member's ranked, actionable card
     /// feed (@mentions, file activity, file versions, and synthesis cards).
     /// Dismiss / snooze / undismiss are per-member and out-of-band — they only
@@ -6256,6 +6269,531 @@ pub enum DestinationCommands {
     },
 }
 
+// ─── Webhook ────────────────────────────────────────────────────────────────
+
+/// The scope a `webhook` command acts on: exactly one of org, workspace or
+/// share.
+#[derive(clap::Args, Debug, Clone)]
+#[group(required = true, multiple = false)]
+pub struct WebhookScopeArgs {
+    /// Org ID (19 digits).
+    #[arg(long, value_name = "ORG_ID")]
+    pub org: Option<String>,
+    /// Workspace ID (19 digits).
+    #[arg(long, value_name = "WORKSPACE_ID")]
+    pub workspace: Option<String>,
+    /// Share ID (19 digits); portals are shares.
+    #[arg(long, value_name = "SHARE_ID")]
+    pub share: Option<String>,
+}
+
+/// Webhook subcommands. `Debug` is manual: it redacts `--url` and `--code`.
+#[derive(Subcommand)]
+#[non_exhaustive]
+pub enum WebhookCommands {
+    /// Create an endpoint, and print its signing secret ONCE.
+    ///
+    /// The secret goes to stdout (last), or into `--secret-file`, which must
+    /// not exist yet. Without `--secret-file`, `--quiet` and `--fields` are
+    /// refused, because they would discard it; with it, the secret goes only
+    /// to the file and `--quiet` / `--fields` apply to the endpoint printed on
+    /// stdout. The request is sent once and never retried: if the outcome is
+    /// unknown, list the endpoints before creating another.
+    ///
+    /// The endpoint starts as `pending_verification`: it receives no events
+    /// until it proves it owns the URL. Fastio sends it a signed
+    /// `endpoint.verification` request. Either your receiver answers 200 with
+    /// `{"challenge": "<data.challenge>"}`, or you paste the challenge back
+    /// with `fastio webhook verify <endpoint-id> --org <id>|--workspace
+    /// <id>|--share <id> --code=<challenge>`, where `<endpoint-id>` is the
+    /// endpoint's ID from `webhook create` / `webhook list`, NOT the
+    /// delivery's `webhook-id` header (`msg_verification_…`).
+    Create {
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+        /// Receiver URL: public HTTPS on port 443, no credentials or
+        /// fragment.
+        #[arg(long)]
+        url: String,
+        /// Events to deliver, comma-separated: event types (for example
+        /// `file.uploaded`) and/or prefix wildcards (`file.*`). A wildcard
+        /// also matches event types added later. See what this scope offers
+        /// with `fastio webhook events --org <id>|--workspace <id>|--share
+        /// <id>`.
+        #[arg(long)]
+        events: String,
+        /// Description (only your team sees it).
+        #[arg(long)]
+        description: Option<String>,
+        /// Write the signing secret to this NEW file (0600 on Unix; on
+        /// Windows use a directory only you can read) instead of stdout.
+        /// Refused, before anything is sent, if the path exists.
+        #[arg(long)]
+        secret_file: Option<std::path::PathBuf>,
+    },
+    /// List the endpoints visible from a scope.
+    ///
+    /// Each row says how it relates to the scope (`relation`: `own`,
+    /// `inside` or `above`) and whether you can manage it. Endpoints above
+    /// the scope that you cannot view are only counted (`hidden_above`). The
+    /// output carries `total` and `has_more`, plus `counts` on the org list;
+    /// page with `--limit` / `--offset`. Table and CSV show a curated set of
+    /// columns, with `total` / `has_more` on stderr; use `--fields` or
+    /// `--format json` for everything, including `counts` and
+    /// `hidden_above`.
+    List {
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+        /// Only these relations to the scope (comma-separated: own, inside,
+        /// above).
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::webhook::RELATIONS)
+        )]
+        relation: Vec<String>,
+        /// Only endpoints at this kind of scope (`--org` only).
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::webhook::SCOPE_TYPES)
+        )]
+        scope_type: Option<String>,
+        /// Only share endpoints of this kind.
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::webhook::SHARE_KINDS)
+        )]
+        share_kind: Option<String>,
+        /// Only endpoints in this state.
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::webhook::WEBHOOK_STATES)
+        )]
+        state: Option<String>,
+        /// Only active endpoints that are currently failing.
+        #[arg(long)]
+        failing: bool,
+        /// Case-insensitive search over the description, URL host and event
+        /// types.
+        #[arg(long)]
+        query: Option<String>,
+        /// Rows per page (1-200; server default 50).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+        /// Rows to skip.
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    /// Show the events an endpoint at this scope can subscribe to.
+    ///
+    /// Lists each event type with a description, the wildcards and what
+    /// they expand to here, and the types not available at this scope (with
+    /// why). Payloads carry IDs, names, actor info, for comment events the
+    /// comment text (possibly truncated; `comment.resolved` carries the IDs
+    /// and who resolved it), and for membership events the member's email:
+    /// never file contents, download URLs, share links or extracted metadata
+    /// values.
+    ///
+    /// An endpoint receives only events that happen after it most recently
+    /// became active: after verification succeeds, or a resume that returns
+    /// it to `active`; on its own when an endpoint
+    /// paused for plan reasons is entitled and within limits again, or after
+    /// a delivered `test` on an endpoint paused for failing.
+    Events {
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+    },
+    /// Show endpoint and delivery limits and usage at a scope, and whether
+    /// you can view and create endpoints there.
+    Limits {
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+    },
+    /// Show an endpoint (the secret is never shown; only `secret_masked`).
+    ///
+    /// The scope may be the endpoint's own or any scope above it.
+    Details {
+        /// Webhook ID.
+        webhook_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+    },
+    /// Change an endpoint's URL, description or events.
+    ///
+    /// A new URL must be verified again before it receives events (the
+    /// secret is unchanged). Sent once and never retried.
+    #[command(group(
+        clap::ArgGroup::new("changes")
+            .required(true)
+            .multiple(true)
+            .args(["url", "description", "events"])
+    ))]
+    Update {
+        /// Webhook ID.
+        webhook_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+        /// New receiver URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// New description (an empty value clears it).
+        #[arg(long)]
+        description: Option<String>,
+        /// New events, comma-separated (replaces the list).
+        #[arg(long)]
+        events: Option<String>,
+    },
+    /// Delete an endpoint. Its delivery log is purged too.
+    Delete {
+        /// Webhook ID.
+        webhook_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+        /// Skip the confirmation prompt (required when not interactive).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Verify an endpoint's ownership of its URL.
+    ///
+    /// Without `--code`: send a new verification request now (a new
+    /// challenge if the old one expired). This is asynchronous: the endpoint
+    /// can still show `pending_verification` afterwards, until your receiver
+    /// answers; while it does, a notice on stderr says so. Check with
+    /// `fastio webhook details <webhook-id> --org <id>|--workspace
+    /// <id>|--share <id>`. With `--code`: paste back the `data.challenge`
+    /// value your receiver captured, for receivers that cannot answer the
+    /// request themselves. Sent once.
+    ///
+    /// An endpoint receives only events that happen after it most recently
+    /// became active: nothing from before verification is delivered.
+    Verify {
+        /// Webhook ID.
+        webhook_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+        /// The challenge value from the verification request. Pass it in the
+        /// `--code=<challenge>` form: a challenge may start with `-`.
+        #[arg(long)]
+        code: Option<String>,
+    },
+    /// Issue a new signing secret, printed ONCE.
+    ///
+    /// The previous secret keeps signing alongside the new one for 24 hours
+    /// (until the endpoint's `secret_rotating_until`), so your receiver can
+    /// switch over. Rotating again during that overlap revokes the secret
+    /// the earlier rotation issued immediately, while the secret from before
+    /// it keeps its original expiry (no new 24 hours): switch your receiver
+    /// to the newest secret straight away. Without `--secret-file`, `--quiet`
+    /// and `--fields` are refused; with it, the secret goes only to the file.
+    /// Sent once and never retried.
+    RotateSecret {
+        /// Webhook ID.
+        webhook_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+        /// Write the new secret to this NEW file (0600 on Unix; on Windows use
+        /// a directory only you can read) instead of stdout. Refused, before
+        /// anything is sent, if the path exists.
+        #[arg(long)]
+        secret_file: Option<std::path::PathBuf>,
+    },
+    /// Send an `endpoint.test` delivery. Exits non-zero when it was not
+    /// delivered.
+    ///
+    /// Only a verified endpoint can be tested. A delivered test also resumes
+    /// an endpoint that was paused for failing.
+    Test {
+        /// Webhook ID.
+        webhook_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+    },
+    /// Pause an endpoint: events that happen while it is paused are not
+    /// delivered later.
+    Pause {
+        /// Webhook ID.
+        webhook_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+    },
+    /// Resume a paused endpoint.
+    ///
+    /// An endpoint paused by a manager of a higher scope can be resumed only
+    /// at that level or above (`can_resume` says whether you can). An endpoint receives
+    /// only events that happen after it most recently became active: events
+    /// from while it was paused are never delivered.
+    Resume {
+        /// Webhook ID.
+        webhook_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+    },
+    /// An endpoint's delivery log (kept for 30 days).
+    #[command(subcommand)]
+    Deliveries(WebhookDeliveryCommands),
+    /// Receive signed webhook deliveries locally, answer the verification
+    /// handshake, and print each event as a JSON line.
+    ///
+    /// Listens on 127.0.0.1 only and needs no login. Fastio delivers only to
+    /// public HTTPS URLs on port 443, so put your own HTTPS tunnel or reverse
+    /// proxy in front of this port and register that URL as the endpoint.
+    ///
+    /// Each delivery's Standard Webhooks signature is checked over the exact
+    /// body (timestamp within 5 minutes; either `--secret-file` may match).
+    ///
+    /// Verification: a signed `endpoint.verification` request is answered at
+    /// once with 200 and `{"challenge": "<data.challenge>"}`, which verifies
+    /// the endpoint. It is never deduped and does not wait for stdout. Its
+    /// JSON line is also printed when stdout can take it, so the challenge
+    /// can be pasted back with `fastio webhook verify <endpoint-id> --org
+    /// <id>|--workspace <id>|--share <id> --code=<challenge>` instead, where
+    /// `<endpoint-id>` is the endpoint's ID from `webhook create` / `webhook
+    /// list`, NOT the delivery's `webhook-id` header
+    /// (`msg_verification_…`).
+    ///
+    /// Every other verified event is written to stdout as one compact JSON
+    /// line, and the sender gets 204 only after the line is written and
+    /// flushed. The JSON lines are the output: `--format` and `--fields` do
+    /// not apply, and `--quiet` is refused. Refusals: 400 malformed headers,
+    /// trailers or a non-JSON body, 401 bad signature or stale timestamp, 405
+    /// not POST, 408 body too slow, 413 over 256 KiB, 431 request head too
+    /// large (or the connection is reset if the client is still sending the
+    /// head), 503 the same id is already being written or stdout failed (the
+    /// sender retries; after a stdout failure the receiver stops).
+    ///
+    /// Duplicates: an event's `webhook-id` (its `id`) is the same on every
+    /// retry and resend. An id already printed within `--dedupe-ttl` (default
+    /// 4 days, which covers the retry schedule) is acknowledged without
+    /// printing it again. At most 200,000 ids are remembered (about 40 MB for
+    /// typical ids, at most about 130 MB); past that the oldest is forgotten
+    /// first, so very high-volume endpoints may see a rare duplicate. The ids
+    /// are kept in memory only and are lost on restart. Dedupe on
+    /// `webhook-id` in your own store as well.
+    ///
+    /// On Unix a stdout that cannot be written is refused at startup. On
+    /// Windows it refuses to start when stdout has no handle (a detached
+    /// process); run it with stdout attached to a console, file or pipe.
+    ///
+    /// Ctrl-C stops accepting, lets in-flight deliveries finish and exits 0; a
+    /// second Ctrl-C exits at once (130) and may cut off a response in
+    /// progress.
+    Listen {
+        /// Port on 127.0.0.1. `0` picks a free port; the address is printed
+        /// to stderr.
+        #[arg(long)]
+        port: u16,
+        /// File holding the endpoint's `whsec_` signing secret (one line; on
+        /// Unix it must not be readable by group or others; on Windows keep
+        /// it in a directory only you can read). Pass it twice while a
+        /// rotated secret overlaps the previous one.
+        #[arg(long = "secret-file", value_name = "FILE", required = true)]
+        secret_files: Vec<std::path::PathBuf>,
+        /// How long a printed event id is remembered, as a whole number with
+        /// a unit: `s`, `m`, `h` or `d` (for example `4d`, the default); a
+        /// bare number means seconds. More than zero, at most `30d`.
+        #[arg(long, value_name = "DURATION", value_parser = crate::commands::watch_listen::parse_dedupe_ttl)]
+        dedupe_ttl: Option<std::time::Duration>,
+    },
+}
+
+/// Manual `Debug` for [`WebhookCommands`] that REDACTS the receiver URL
+/// (`--url`, which can embed a capability token) and the paste-back
+/// `--code`, so neither can leak into a debug rendering (logs, panics). Each
+/// is replaced by a fixed `Some(<redacted>)` / `None` marker; every other
+/// field is shown as-is.
+impl fmt::Debug for WebhookCommands {
+    #[allow(clippy::too_many_lines)] // a flat field-by-field render over every variant
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn redacted(value: Option<&String>) -> &'static str {
+            match value {
+                Some(_) => "Some(<redacted>)",
+                None => "None",
+            }
+        }
+        match self {
+            Self::Create {
+                scope,
+                url: _,
+                events,
+                description,
+                secret_file,
+            } => f
+                .debug_struct("Create")
+                .field("scope", scope)
+                .field("url", &format_args!("<redacted>"))
+                .field("events", events)
+                .field("description", description)
+                .field("secret_file", secret_file)
+                .finish(),
+            Self::List {
+                scope,
+                relation,
+                scope_type,
+                share_kind,
+                state,
+                failing,
+                query,
+                limit,
+                offset,
+            } => f
+                .debug_struct("List")
+                .field("scope", scope)
+                .field("relation", relation)
+                .field("scope_type", scope_type)
+                .field("share_kind", share_kind)
+                .field("state", state)
+                .field("failing", failing)
+                .field("query", query)
+                .field("limit", limit)
+                .field("offset", offset)
+                .finish(),
+            Self::Events { scope } => f.debug_struct("Events").field("scope", scope).finish(),
+            Self::Limits { scope } => f.debug_struct("Limits").field("scope", scope).finish(),
+            Self::Details { webhook_id, scope } => f
+                .debug_struct("Details")
+                .field("webhook_id", webhook_id)
+                .field("scope", scope)
+                .finish(),
+            Self::Update {
+                webhook_id,
+                scope,
+                url,
+                description,
+                events,
+            } => f
+                .debug_struct("Update")
+                .field("webhook_id", webhook_id)
+                .field("scope", scope)
+                .field("url", &format_args!("{}", redacted(url.as_ref())))
+                .field("description", description)
+                .field("events", events)
+                .finish(),
+            Self::Delete {
+                webhook_id,
+                scope,
+                yes,
+            } => f
+                .debug_struct("Delete")
+                .field("webhook_id", webhook_id)
+                .field("scope", scope)
+                .field("yes", yes)
+                .finish(),
+            Self::Verify {
+                webhook_id,
+                scope,
+                code,
+            } => f
+                .debug_struct("Verify")
+                .field("webhook_id", webhook_id)
+                .field("scope", scope)
+                .field("code", &format_args!("{}", redacted(code.as_ref())))
+                .finish(),
+            Self::RotateSecret {
+                webhook_id,
+                scope,
+                secret_file,
+            } => f
+                .debug_struct("RotateSecret")
+                .field("webhook_id", webhook_id)
+                .field("scope", scope)
+                .field("secret_file", secret_file)
+                .finish(),
+            Self::Test { webhook_id, scope } => f
+                .debug_struct("Test")
+                .field("webhook_id", webhook_id)
+                .field("scope", scope)
+                .finish(),
+            Self::Pause { webhook_id, scope } => f
+                .debug_struct("Pause")
+                .field("webhook_id", webhook_id)
+                .field("scope", scope)
+                .finish(),
+            Self::Resume { webhook_id, scope } => f
+                .debug_struct("Resume")
+                .field("webhook_id", webhook_id)
+                .field("scope", scope)
+                .finish(),
+            Self::Deliveries(c) => f.debug_tuple("Deliveries").field(c).finish(),
+            Self::Listen {
+                port,
+                secret_files,
+                dedupe_ttl,
+            } => f
+                .debug_struct("Listen")
+                .field("port", port)
+                .field("secret_files", secret_files)
+                .field("dedupe_ttl", dedupe_ttl)
+                .finish(),
+        }
+    }
+}
+
+/// `webhook deliveries` subcommands.
+#[derive(Subcommand, Debug)]
+#[non_exhaustive]
+pub enum WebhookDeliveryCommands {
+    /// List an endpoint's deliveries, newest first.
+    List {
+        /// Webhook ID.
+        webhook_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+        /// Only deliveries in this status.
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::webhook::DELIVERY_STATUSES)
+        )]
+        status: Option<String>,
+        /// Only deliveries of this event type.
+        #[arg(long)]
+        event: Option<String>,
+        /// Only deliveries of this kind.
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::webhook::DELIVERY_KINDS)
+        )]
+        kind: Option<String>,
+        /// Rows per page (1-200; server default 50).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+        /// Rows to skip.
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    /// Delivery statistics for the last 24 hours.
+    Stats {
+        /// Webhook ID.
+        webhook_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+    },
+    /// Show one delivery: its attempts, the request as sent (signature
+    /// masked) and an excerpt of your receiver's latest answer.
+    Details {
+        /// Webhook ID.
+        webhook_id: String,
+        /// Delivery ID.
+        delivery_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+    },
+    /// Send an event delivery again, once.
+    ///
+    /// The resend reuses the original `webhook-id`, so it is for receivers
+    /// that never stored the event: a receiver that already stored it drops
+    /// the repeat as a duplicate. Test and verification deliveries cannot be
+    /// resent, nor can a delivery that is still being retried. Sent once and
+    /// never retried.
+    Resend {
+        /// Webhook ID.
+        webhook_id: String,
+        /// Delivery ID.
+        delivery_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+    },
+}
+
 // ─── Dashboard ──────────────────────────────────────────────────────────────
 
 /// Dashboard subcommands (per-workspace actionable card feed).
@@ -12188,5 +12726,69 @@ mod service_account_parse_tests {
             "forever",
         ];
         assert!(Cli::try_parse_from(bad_expiry).is_err());
+    }
+}
+
+#[cfg(test)]
+mod webhook_debug_tests {
+    use super::{Cli, Commands, WebhookCommands};
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> WebhookCommands {
+        let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("parse failed: {e}"));
+        match cli.command {
+            Commands::Webhook(c) => c,
+            other => panic!("expected Webhook, got {other:?}"),
+        }
+    }
+
+    /// `--url` and `--code` never appear in a Debug rendering, of the
+    /// command or of the whole parsed CLI.
+    #[test]
+    fn debug_redacts_the_url_and_code() {
+        const URL: &str = "https://hooks.example.com/in/MARKERURL";
+        const CODE: &str = "MARKERCODE_abc";
+        let cases = [
+            vec![
+                "fastio",
+                "webhook",
+                "create",
+                "--workspace",
+                "1000000000000000002",
+                "--url",
+                URL,
+                "--events",
+                "file.uploaded",
+            ],
+            vec![
+                "fastio",
+                "webhook",
+                "update",
+                "wh1",
+                "--workspace",
+                "1000000000000000002",
+                "--url",
+                URL,
+            ],
+            vec![
+                "fastio",
+                "webhook",
+                "verify",
+                "wh1",
+                "--workspace",
+                "1000000000000000002",
+                "--code",
+                CODE,
+            ],
+        ];
+        for argv in cases {
+            let command = parse(&argv);
+            let cli = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("parse failed: {e}"));
+            for dbg in [format!("{command:?}"), format!("{cli:?}")] {
+                assert!(!dbg.contains("MARKER"), "{dbg}");
+                assert!(dbg.contains("<redacted>"), "{dbg}");
+                assert!(dbg.contains("1000000000000000002"), "{dbg}");
+            }
+        }
     }
 }

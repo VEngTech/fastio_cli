@@ -245,6 +245,7 @@ Pipelines that need machine-parseable output can opt back in with
 | `event` | Activity events, search, polling; storage change feeds (`event changes --org-id\|--workspace\|--share`, with `--folder` / `--wait` on workspace and share feeds) and `event watch` (follows a workspace or share feed as JSONL; exits `6` on a gap) |
 | `watch` | Workspace Watch: change notifications for a workspace or share (`create`, `list`, `info`, `pause`, `resume`, `delete`), and `listen` — a local receiver on 127.0.0.1 that verifies signed webhook deliveries and prints each as a JSON line (no login needed; front it with your own HTTPS tunnel or reverse proxy). For pull instead of push: `event changes --workspace\|--share [--folder] [--wait]` and `event watch` (JSONL change / checkpoint / gap records; resume from the last checkpoint, dedupe on `event_id`) |
 | `destination` | Where watches deliver (per org): webhook or Anthropic session destinations — `create`, `list`, `info`, `update`, `pause`, `resume`, `rotate`, `replace-key`, `test`, `delete`. Webhook signing secrets are shown once (or written to a new `--secret-file`); Anthropic keys are read only from `--anthropic-key-file` |
+| `webhook` | Webhooks: signed event deliveries from an org, workspace or share to your own HTTPS endpoint — `create`, `list`, `events`, `limits`, `details`, `update`, `delete`, `verify` (or `--code=<challenge>` paste-back), `rotate-secret`, `test`, `pause`, `resume`, `deliveries list\|stats\|details\|resend`, and `listen` — a local receiver on 127.0.0.1 that answers the verification check and prints each verified event as a JSON line. Signing secrets are shown once (or written to a new `--secret-file`); check what a scope allows with `webhook limits --org\|--workspace\|--share <id>` |
 | `preview` | File preview URLs and transforms |
 | `asset` | Org/workspace/user asset management |
 
@@ -282,7 +283,7 @@ The CLI includes a built-in [Model Context Protocol](https://modelcontextprotoco
 fastio mcp
 ```
 
-This exposes the CLI's action-routed tool surface as MCP tools over stdio, compatible with Claude Desktop, VS Code, and other MCP-compatible clients. A few high-risk or local-byte operations (fileshare upload write-back and ws-token, and service account management, which mints secrets) remain CLI-only. Likewise watch destinations: the MCP `watch` tool manages watches and lists destinations, but creating or changing a destination is CLI-only.
+This exposes the CLI's action-routed tool surface as MCP tools over stdio, compatible with Claude Desktop, VS Code, and other MCP-compatible clients. A few high-risk or local-byte operations (fileshare upload write-back and ws-token, and service account management, which mints secrets) remain CLI-only. Likewise watch destinations: the MCP `watch` tool manages watches and lists destinations, but creating or changing a destination is CLI-only. Webhooks have two MCP tools: `webhook` (read-only) and `webhook_manage`. `create` and `rotate-secret` return the signing secret once, in that result only; `webhook listen` stays CLI-only.
 
 Tool responses are rendered as GitHub-flavored Markdown by default,
 byte-equivalent to the Fastio API's `?output=markdown` output.

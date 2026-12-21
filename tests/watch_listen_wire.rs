@@ -11,6 +11,15 @@
 //!   before anything is bound;
 //! - a stdout whose reader went away answers 503 and stops the receiver.
 //!
+//! `fastio webhook listen` runs the same receiver; its locks are at the end:
+//!
+//! - a signed `endpoint.verification` is answered 200 with a top-level
+//!   `challenge` equal to `data.challenge`, every time (never deduped), and
+//!   its line is printed so the challenge can be pasted back;
+//! - other events are printed once and answered 204, a retry is not printed
+//!   again, and a forged one is refused and never printed;
+//! - `--quiet` and a zero `--dedupe-ttl` are usage errors.
+//!
 //! The binary makes no outbound request; `--api-base` still points at a dead
 //! loopback port so nothing could ever reach a real API.
 
@@ -144,14 +153,29 @@ fn sign(id: &str, ts: i64, body: &[u8]) -> String {
     format!("v1,{}", STANDARD.encode(mac.finalize().into_bytes()))
 }
 
-/// POST `body` with timestamp `ts` and the given signature header; return
-/// the status (0 when the connection closed without an answer).
-async fn post(addr: &str, id: &str, ts: i64, signature: &str, body: &str) -> u16 {
+/// An answer: its status (0 when the connection closed without one) and its
+/// body (read only by the Unix-only `webhook listen` tests). Compares equal
+/// to its status.
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    #[cfg(unix)]
+    body: String,
+}
+
+impl PartialEq<u16> for Reply {
+    fn eq(&self, status: &u16) -> bool {
+        self.status == *status
+    }
+}
+
+/// POST `body` with timestamp `ts` and the given signature header.
+async fn post(addr: &str, id: &str, ts: i64, signature: &str, body: &str) -> Reply {
     post_headers(addr, id, ts, Some(signature), body).await
 }
 
 /// POST `body`; `signature: None` leaves the signature header out.
-async fn post_headers(addr: &str, id: &str, ts: i64, signature: Option<&str>, body: &str) -> u16 {
+async fn post_headers(addr: &str, id: &str, ts: i64, signature: Option<&str>, body: &str) -> Reply {
     let signature = signature
         .map(|s| format!("webhook-signature: {s}\r\n"))
         .unwrap_or_default();
@@ -165,11 +189,22 @@ async fn post_headers(addr: &str, id: &str, ts: i64, signature: Option<&str>, bo
     stream.write_all(raw.as_bytes()).await.expect("send");
     let mut answer = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut answer)).await;
-    String::from_utf8_lossy(&answer)
+    let text = String::from_utf8_lossy(&answer);
+    let status = text
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let body = text
+        .split_once("\r\n\r\n")
+        .map_or("", |(_, body)| body)
+        .to_owned();
+    Reply {
+        status,
+        #[cfg(unix)]
+        body,
+    }
 }
 
 async fn exit_code(child: &mut Child) -> Option<i32> {
@@ -376,5 +411,195 @@ async fn a_closed_stdout_answers_503_and_stops_the_receiver() {
         text.push('\n');
     }
     assert!(text.contains("failed to write to stdout"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ─── webhook listen ──────────────────────────────────────────────────────────
+
+#[cfg(unix)]
+const CHALLENGE: &str = "Q2hhbGxlbmdlLXZhbHVlLWZvci10ZXN0cy0zMi1ieXRlcyEh";
+
+/// A verification request body with id `id`.
+#[cfg(unix)]
+fn verification_body(id: &str) -> String {
+    format!(
+        r#"{{"id": "{id}", "type": "endpoint.verification", "timestamp": "2027-01-15 10:00:00 UTC", "data": {{"endpoint_id": "wh_1", "challenge": "{CHALLENGE}", "instructions": "reply"}}}}"#
+    )
+}
+
+/// The next stdout line, parsed.
+#[cfg(unix)]
+async fn next_json(
+    stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+) -> serde_json::Value {
+    let line = tokio::time::timeout(Duration::from_secs(20), stdout.next_line())
+        .await
+        .expect("a line arrives")
+        .expect("read")
+        .expect("a line");
+    serde_json::from_str(&line).expect("a JSON line")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn webhook_listen_echoes_verification_and_prints_events() {
+    let dir = scratch("webhook");
+    let secret = secret_file(&dir, "secret", &format!("{SECRET}\n"));
+    let mut child = command(
+        &dir,
+        &[
+            "webhook",
+            "listen",
+            "--port",
+            "0",
+            "--secret-file",
+            &secret,
+            "--dedupe-ttl",
+            "1h",
+        ],
+    )
+    .spawn()
+    .expect("spawn fastio");
+    let (addr, _stderr) = listening_addr(child.stderr.take().expect("stderr")).await;
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let ts = now();
+
+    // Two sends with fresh ids, then a repeat of the second id: each is
+    // answered 200 with the challenge at the top level, within 10 seconds.
+    for id in [
+        "msg_verification_one",
+        "msg_verification_two",
+        "msg_verification_two",
+    ] {
+        let body = verification_body(id);
+        let started = std::time::Instant::now();
+        let reply = post(&addr, id, ts, &sign(id, ts, body.as_bytes()), &body).await;
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(reply, 200, "{reply:?}");
+        let echoed: serde_json::Value = serde_json::from_str(&reply.body).expect("a JSON body");
+        assert_eq!(echoed, serde_json::json!({ "challenge": CHALLENGE }));
+        // Printed too, for a paste-back.
+        let line = next_json(&mut stdout).await;
+        assert_eq!(line["id"], id);
+        assert_eq!(line["data"]["challenge"], CHALLENGE);
+    }
+
+    // An event: printed once and answered 204; a retry is not printed again.
+    let id = "whe_event_1";
+    let event = r#"{"id": "whe_event_1", "type": "file.uploaded", "data": {"name": "a.txt"}}"#;
+    let reply = post(&addr, id, ts, &sign(id, ts, event.as_bytes()), event).await;
+    assert_eq!(reply, 204);
+    assert!(reply.body.is_empty());
+    assert_eq!(next_json(&mut stdout).await["id"], id);
+    let retry = ts + 30;
+    let reply = post(&addr, id, retry, &sign(id, retry, event.as_bytes()), event).await;
+    assert_eq!(reply, 204);
+
+    // A forged verification is refused, never echoed, never printed.
+    let forged = verification_body("msg_verification_forged");
+    let reply = post(&addr, "msg_verification_forged", ts, "v1,AAAA", &forged).await;
+    assert_eq!(reply, 401);
+    assert!(!reply.body.contains(CHALLENGE));
+
+    let pid = child.id().expect("pid").to_string();
+    let killed = std::process::Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .expect("send SIGINT");
+    assert!(killed.success());
+    assert_eq!(exit_code(&mut child).await, Some(0));
+    let mut rest = Vec::new();
+    while let Ok(Some(line)) = stdout.next_line().await {
+        rest.push(line);
+    }
+    assert!(rest.is_empty(), "nothing else was written: {rest:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A short `--dedupe-ttl` (a bare number is seconds) is honoured: once it
+/// has passed, a repeated id is printed again.
+#[cfg(unix)]
+#[tokio::test]
+async fn webhook_listen_reprints_an_id_after_the_dedupe_ttl() {
+    let dir = scratch("webhook-ttl");
+    let secret = secret_file(&dir, "secret", &format!("{SECRET}\n"));
+    let mut child = command(
+        &dir,
+        &[
+            "webhook",
+            "listen",
+            "--port",
+            "0",
+            "--secret-file",
+            &secret,
+            "--dedupe-ttl",
+            "1",
+        ],
+    )
+    .spawn()
+    .expect("spawn fastio");
+    let (addr, _stderr) = listening_addr(child.stderr.take().expect("stderr")).await;
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout")).lines();
+
+    let id = "whe_ttl_1";
+    let event = r#"{"id": "whe_ttl_1", "type": "file.uploaded", "data": {}}"#;
+    let ts = now();
+    let reply = post(&addr, id, ts, &sign(id, ts, event.as_bytes()), event).await;
+    assert_eq!(reply, 204);
+    assert_eq!(next_json(&mut stdout).await["id"], id);
+    // Well past the one-second window: the same id is printed again.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let ts = now();
+    let reply = post(&addr, id, ts, &sign(id, ts, event.as_bytes()), event).await;
+    assert_eq!(reply, 204);
+    assert_eq!(next_json(&mut stdout).await["id"], id);
+
+    let pid = child.id().expect("pid").to_string();
+    let killed = std::process::Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .expect("send SIGINT");
+    assert!(killed.success());
+    assert_eq!(exit_code(&mut child).await, Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn webhook_listen_usage_errors_are_refused_before_binding() {
+    let dir = scratch("webhook-usage");
+    let good = secret_file(&dir, "good", SECRET);
+    let short = secret_file(&dir, "short", "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw\n");
+    let base = ["webhook", "listen", "--port", "0", "--secret-file"];
+    // Usage errors: exit 2.
+    for extra in [
+        vec!["--quiet"],
+        vec!["--dedupe-ttl", "0"],
+        vec!["--dedupe-ttl", "31d"],
+        vec!["--dedupe-ttl", "4w"],
+    ] {
+        let mut args: Vec<&str> = Vec::new();
+        if extra[0] == "--quiet" {
+            args.push("--quiet");
+            args.extend(base);
+            args.push(&good);
+        } else {
+            args.extend(base);
+            args.push(&good);
+            args.extend(&extra);
+        }
+        let out = bounded_output(command(&dir, &args)).await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(!stderr.contains("receiving on"), "{stderr}");
+    }
+    // A bad secret file is refused, without echoing it.
+    let mut args = base.to_vec();
+    args.push(&short);
+    let out = bounded_output(command(&dir, &args)).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("receiving on"), "{stderr}");
+    assert!(!stderr.contains("MfKQ9r8"), "{stderr}");
+    assert!(out.stdout.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

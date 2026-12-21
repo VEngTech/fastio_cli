@@ -68,6 +68,9 @@ pub mod user;
 /// Workspace Watch endpoints: change-notification watches and their
 /// delivery destinations.
 pub mod watch;
+/// Customer webhook endpoints at org, workspace or share scope, and their
+/// delivery logs.
+pub mod webhook;
 /// Workspace management endpoints.
 pub mod workspace;
 

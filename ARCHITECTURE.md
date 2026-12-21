@@ -20,8 +20,8 @@ Both modes share a common API layer, ensuring zero code duplication.
         v                    v                         v
 +----------------+   +------------------+     +------------------+
 |  cli.rs        |   |  commands/       |     |  mcp/            |
-|  Clap derive   |   |  40 command      |     |  MCP server      |
-|  definitions   |   |  modules         |     |  27 action-      |
+|  Clap derive   |   |  41 command      |     |  MCP server      |
+|  definitions   |   |  modules         |     |  29 action-      |
 +----------------+   +------------------+     |  routed tools    |
                                               +------------------+
                           |         |               |
@@ -29,7 +29,7 @@ Both modes share a common API layer, ensuring zero code duplication.
                     v                        v      |
             +-------------+          +------+------+
             |  api/       |          |  output/    |
-            |  32 endpoint|          |  JSON,Table,|
+            |  33 endpoint|          |  JSON,Table,|
             |  modules    |          |  CSV render |
             +-------------+          +-------------+
                     |
@@ -62,13 +62,13 @@ Both modes share a common API layer, ensuring zero code duplication.
 - Tokio async entry point
 - MCP mode detection — routes to MCP server before tracing init (to avoid corrupting stdio)
 - CLI mode: parses args via clap, initializes tracing (stderr), loads config, dispatches to commands
-- `watch listen` (`commands/watch_listen.rs`, verifier in `commands/watch_verify.rs`) is dispatched right after tracing init, before config load and token refresh: it needs no login and makes no outbound request
+- `watch listen` and `webhook listen` (both `commands/watch_listen.rs`, verifier in `commands/watch_verify.rs`) are dispatched right after tracing init, before config load and token refresh: they need no login and make no outbound request
 - Error interception with colored output and suggestions via `cli_error_render()`, which renders the anyhow chain through `render_chain_dedup()` (collapsing the `#[from]` forward-to-source duplicate `thiserror` generates for `CliError::Api`) and appends the `CliError`'s own `suggestion()` as a `hint:` line
 
 ### `cli.rs`
 - Defines `Cli` struct with `#[derive(Parser)]`
 - Global flags: `--format`, `--fields`, `--no-color`, `--quiet`, `--verbose`, `--profile`, `--token`, `--api-base`
-- `Commands` enum with 39 top-level variants (38 visible; `sign` is hidden)
+- `Commands` enum with 40 top-level variants (39 visible; `sign` is hidden)
 - Nested subcommand enums for complex groups (org billing, org members, share files, etc.)
 
 ### `error.rs`
@@ -128,9 +128,9 @@ Both modes share a common API layer, ensuring zero code duplication.
   `state`, treated as a deny; a different `state` is refused), refusing invalid requests while it
   waits, then shuts down — bounded by a 10-minute timeout
 
-### `api/` — 34 Modules
+### `api/` — 35 Modules
 
-Count convention: **32 endpoint modules** = `src/api/*.rs` excluding `mod.rs` (declarations) and `types.rs` (shared structs; the `—` table row). The table below lists representative modules, not all 32.
+Count convention: **33 endpoint modules** = `src/api/*.rs` excluding `mod.rs` (declarations) and `types.rs` (shared structs; the `—` table row). The table below lists representative modules, not all 33.
 
 Each module contains typed functions mapping to Fast.io REST endpoints:
 
@@ -149,6 +149,7 @@ Each module contains typed functions mapping to Fast.io REST endpoints:
 | `comment.rs` | 12 functions | CRUD, reactions |
 | `event.rs` | 7 functions | Search, summarize, details, polling, and the change feeds (`changes` for org / workspace / share scopes, `org_changes`) |
 | `watch.rs` | 14 functions | Workspace Watch: watch and destination routes, request validation (strict id charsets before any request), secret-bearing response parsing with redacting `Debug` wrappers, refusal mapping |
+| `webhook.rs` | 15 functions | Webhook endpoints at org, workspace or share scope: create/list/events/limits/details/update/delete, verify (re-send or `--code` paste-back), rotate-secret, test, pause/resume, and the delivery log (list/stats/details/resend). Reuses `watch.rs`'s secret-bearing parsing; secret-minting and other one-shot calls are never retried |
 | `member.rs` | 9 functions | Add, remove, transfer, leave, join |
 | `apps.rs` | 4 functions | List, details, launch, tool-apps |
 | `import.rs` | 22 functions | Providers, identities, sources, jobs, writebacks |
@@ -157,9 +158,9 @@ Each module contains typed functions mapping to Fast.io REST endpoints:
 | `fileshare.rs` | 10 functions | File Shares — durable single-file link shares (replacing the retired QuickShare): management create/list/update/delete + grants, password-capable anonymous consumption (details/versions), write-back path builders, websocket-auth token, named-key extractors |
 | `types.rs` | — | Shared response structs |
 
-### `commands/` — 41 Modules
+### `commands/` — 42 Modules
 
-Count convention: **40 command modules** = `src/bin/fastio/commands/*.rs` excluding `mod.rs` (declarations); there is no `types.rs` here. (Note: `secret_output.rs` is a shared HELPER module, not a command group — it is counted here because the convention counts every `*.rs` under `commands/` except `mod.rs`.) The table below lists representative modules, not all 40.
+Count convention: the heading counts all 42 `src/bin/fastio/commands/*.rs` files, as the `api/` heading does; **41 command modules** = those excluding `mod.rs` (declarations); there is no `types.rs` here. (Note: `secret_output.rs` is a shared HELPER module, not a command group — it is counted here because the convention counts every `*.rs` under `commands/` except `mod.rs`.) The table below lists representative modules, not all 41.
 
 Each module handles one command group, orchestrating API calls and output rendering:
 
@@ -179,7 +180,8 @@ Each module handles one command group, orchestrating API calls and output render
 | `event.rs` | 7 | Activity events and polling, `changes` (one feed page) and `watch` (JSONL feed follower) |
 | `watch.rs` | 6 | Watch management (create/list/info/pause/resume/delete); explicit row rendering shared with `destination.rs` |
 | `destination.rs` | 10 | Watch destinations; webhook secrets shown once or written to a new file (0600 on Unix; no access restriction is applied on Windows); Anthropic key read only from a file (owner-only enforced on Unix) or piped stdin |
-| `watch_listen.rs` | 1 | `watch listen`: a hyper HTTP/1 receiver bound to 127.0.0.1, dispatched before config load (no login). Per request: capped body read → signature check → `webhook-id` dedupe → compact JSON line through a single stdout writer → 204 only after the write is flushed (503 if it fails) |
+| `webhook.rs` | 16 | Webhook endpoint management (`webhook create` … `deliveries resend`); scope is exactly one of `--org` / `--workspace` / `--share`; secrets shown once or written to a new file through `secret_output.rs` |
+| `watch_listen.rs` | 2 | `watch listen` and `webhook listen`: one hyper HTTP/1 receiver bound to 127.0.0.1, dispatched before config load (no login), with a `ListenMode` selecting the differences. Per request: capped body read → signature check → `webhook-id` dedupe → compact JSON line through a single stdout writer → 204 only after the write is flushed (503 if it fails). Webhook mode parses the body right after the signature check and answers a signed `endpoint.verification` at once with 200 `{"challenge": …}` (never deduped, not waiting for stdout; its line is printed best-effort); its dedupe window is 4 days (`--dedupe-ttl`) instead of 20 minutes |
 | `watch_verify.rs` | — | Private Standard Webhooks verifier: exact body bytes, each header exactly once, ±300 s timestamp, any `v1` signature against any configured secret, constant-time compare |
 | `member.rs` | 9 | Member management |
 | `invitation.rs` | 4 | Invitation management |
@@ -206,7 +208,7 @@ Each module handles one command group, orchestrating API calls and output render
 - Tracing disabled to keep stdout clean for JSON-RPC
 
 #### `tools.rs`
-- 27 action-routed tools in `TOOL_DEFS`; 25 are advertised on a default server, because `import` (cloud-import kill-switch off) and `sign` (e-signatures disabled) are filtered from `list_tools`. Each multiplexes many actions via its `action` parameter
+- 29 action-routed tools in `TOOL_DEFS`; 27 are advertised on a default server, because `import` (cloud-import kill-switch off) and `sign` (e-signatures disabled) are filtered from `list_tools`. Each multiplexes many actions via its `action` parameter
 - Each tool has an `action` parameter for routing (mirrors the remote MCP server pattern)
 - All handlers call existing `src/api/` functions — zero duplicated API logic
 - Returns MCP text content blocks with markdown-formatted data,
@@ -345,7 +347,7 @@ variant.
 
 1. **Direct REST API** — calls `api.fast.io` directly, not through the MCP server, for single-hop latency
 2. **Shared API layer** — both CLI and MCP modes use `src/api/`, ensuring feature parity
-3. **Action-based MCP tools** — mirrors the remote MCP server's consolidated tool pattern (27 registered action-routed tools, 25 advertised by default since `import` and `sign` are filtered, rather than one tool per individual action)
+3. **Action-based MCP tools** — mirrors the remote MCP server's consolidated tool pattern (29 registered action-routed tools, 27 advertised by default since `import` and `sign` are filtered, rather than one tool per individual action)
 4. **Form-encoded POST bodies** — matches the Fast.io API convention (not JSON, unless specifically required)
 5. **Cursor-based pagination** — for storage endpoints; offset-based for other list endpoints
 6. **CSPRNG for PKCE** — `getrandom` crate, not `HashMap::RandomState`

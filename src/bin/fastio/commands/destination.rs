@@ -47,14 +47,14 @@ use super::secret_output::{
 use super::watch::{ListSpec, project_row, render_list, render_object, render_single};
 
 /// How the secret is named in the `--quiet` / `--fields` refusal.
-const SECRET_WHAT: &str = "the new signing secret";
+pub(super) const SECRET_WHAT: &str = "the new signing secret";
 /// Capture advice appended to the `--quiet` refusal.
 #[cfg(unix)]
-const SECRET_CAPTURE: &str = "to keep stdout clean, pass --secret-file <new-path> (written 0600), or redirect stdout to a \
+pub(super) const SECRET_CAPTURE: &str = "to keep stdout clean, pass --secret-file <new-path> (written 0600), or redirect stdout to a \
      file only you can read";
 /// Capture advice appended to the `--quiet` refusal.
 #[cfg(not(unix))]
-const SECRET_CAPTURE: &str = "to keep stdout clean, pass --secret-file <new-path> (created as a new file in a directory only \
+pub(super) const SECRET_CAPTURE: &str = "to keep stdout clean, pass --secret-file <new-path> (created as a new file in a directory only \
      you can read), or redirect stdout to such a file";
 /// Printed to stderr after the secret has been written to stdout.
 const SECRET_NOTICE: &str = "The signing secret was written to stdout. Store it now: it is shown \
@@ -68,6 +68,7 @@ const DESTINATIONS: ListSpec = ListSpec {
     keys: watch_api::DESTINATION_LIST_KEYS,
     plural: "destinations",
     fields: Some(watch_api::DESTINATION_FIELDS),
+    extras: &[],
 };
 
 /// Execute a `destination` subcommand.
@@ -416,7 +417,7 @@ fn create_outcome_unknown_message(org_id: &str, name: &str, webhook: bool) -> St
 
 /// Give up an unused `--secret-file` reservation after `err`; a removal that
 /// fails is reported with it rather than swallowed.
-fn release(reserved: Option<ReservedSecretFile>, err: anyhow::Error) -> anyhow::Error {
+pub(super) fn release(reserved: Option<ReservedSecretFile>, err: anyhow::Error) -> anyhow::Error {
     let Some(reserved) = reserved else {
         return err;
     };
@@ -440,7 +441,7 @@ fn lost_secret_message(org_id: &str, destination_id: &str) -> String {
 
 /// Hand a one-time secret to the user: into `--secret-file` (and the
 /// destination to stdout), or onto stdout, last.
-fn emit_secret(
+pub(super) fn emit_secret(
     output: &OutputConfig,
     mut value: Map<String, Value>,
     secret: &str,
@@ -604,11 +605,11 @@ async fn test(ctx: &CommandContext<'_>, org_id: &str, destination_id: &str) -> R
 }
 
 /// The error for a `test` response that does not say whether it delivered.
-const TEST_OUTCOME_UNKNOWN: &str = "the test result did not say whether the delivery arrived, so \
+pub(crate) const TEST_OUTCOME_UNKNOWN: &str = "the test result did not say whether the delivery arrived, so \
      its outcome is unknown. Check your receiver before testing again";
 
 /// The error for a test that was not delivered.
-fn not_delivered_message(outcome: &Map<String, Value>) -> String {
+pub(crate) fn not_delivered_message(outcome: &Map<String, Value>) -> String {
     let mut msg = String::from("the test delivery failed");
     if let Some(code) = outcome.get("status_code").filter(|v| !v.is_null()) {
         let _ = write!(msg, " (receiver answered HTTP {code})");

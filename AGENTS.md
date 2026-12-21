@@ -541,6 +541,109 @@ Over MCP, the `watch` tool covers `create`, `list`, `details`, `pause`,
 created or changed over MCP, and no URL, secret or key is accepted or
 returned; use the CLI for those.
 
+### Webhooks (events from an org, workspace or share)
+
+A webhook endpoint receives signed event deliveries (file, folder, comment,
+member, share, portal and other events) at your own public HTTPS URL. It lives
+at one scope: pass exactly one of `--org ORG_ID`, `--workspace WS_ID` or
+`--share SHARE_ID` to every `webhook` command except `listen`. It receives the
+events it subscribes to from that scope and everything inside it.
+
+```bash
+fastio webhook limits --workspace WS_ID   # may you create one here, and usage
+fastio webhook events --workspace WS_ID   # event types and wildcards offered here
+fastio webhook create --workspace WS_ID --url https://hooks.example.com/fastio \
+  --events 'file.uploaded,comment.*' --secret-file ./whsec.txt
+fastio webhook listen --port 8787 --secret-file ./whsec.txt  # behind your HTTPS tunnel
+fastio webhook details WEBHOOK_ID --workspace WS_ID  # pending_verification → active
+```
+
+- Whether webhooks are available, and how many endpoints a scope may have,
+  depend on the org's plan. Read them with `fastio webhook limits --org
+  <id>|--workspace <id>|--share <id>` rather than assuming; a refusal names
+  its reason (for example `plan_required` or `webhook_limit_reached`).
+- `--events` takes exact types and/or prefix wildcards such as `file.*`. A
+  wildcard matches at delivery time, so it also picks up event types added to
+  that family later; list exact types if you need a fixed set. There is no
+  bare `*`. `fastio webhook events` shows what the scope offers.
+- Payloads carry IDs, names and actor details (a guest actor's email), plus
+  the comment text (possibly truncated) for comment events (`comment.resolved`
+  carries the comment and target IDs and who resolved it), and the member's
+  email for membership events: never file contents, download URLs, share or
+  portal links, or extracted metadata values. Use the IDs in the event to
+  fetch anything else.
+- The `whsec_` signing secret is printed ONCE, by `create` and
+  `rotate-secret`: last on stdout, or into `--secret-file` (a new file; 0600 on
+  Unix). Without `--secret-file`, `--quiet` / `--fields` are refused there;
+  with it, the secret goes only to the file. `list` / `details` show only
+  `secret_masked`. After `rotate-secret` the previous secret keeps signing
+  alongside the new one for 24 hours: run `listen` with both `--secret-file`s
+  meanwhile. Rotating again during that overlap revokes the pending secret
+  (the one the earlier rotation issued) immediately, and the secret from
+  before the first rotation of the overlap keeps its original expiry rather
+  than a new 24 hours: check `secret_rotating_until` in `details`.
+- **Verification.** A new endpoint, and any URL change, receives no events
+  until it proves it owns the URL. Fastio sends it a signed
+  `endpoint.verification` request whose `data.challenge` is valid for 24
+  hours. Either the receiver answers 200 with `{"challenge": "<value>"}`
+  (`fastio webhook listen` does this automatically), or you paste the value
+  back: `fastio webhook verify <endpoint-id> --org <id>|--workspace
+  <id>|--share <id> --code=<challenge>` (for receivers that cannot answer,
+  such as no-code catch hooks; `listen` also prints the request so you can
+  copy it). `<endpoint-id>` is the endpoint's ID from `webhook create` /
+  `webhook list`, NOT the delivery's `webhook-id` header
+  (`msg_verification_…`). `verify` without `--code` asks for a new
+  verification request and returns before the receiver answers; check
+  `details` for the state.
+- Delivery is at-least-once, unordered, one event per request, signed with
+  Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`).
+  Retryable failures (network errors, timeouts, 408, 429, 5xx, …) are
+  retried for about 3 days. An endpoint becomes active after verification
+  succeeds, or a resume that returns it to `active`, and also on its own
+  when an endpoint paused for plan reasons has its org entitled and within
+  its limits again, or when a delivered `test` resumes an endpoint paused
+  for failing. It receives only events that happen
+  after it most recently became active: events from while it was unverified
+  or paused are never delivered later, so there is no backlog. The `webhook-id`
+  equals the event's `id` and is the same on every retry: dedupe on it.
+- Also: `update`, `delete` (purges the delivery log), `test` (only a verified
+  endpoint; exits non-zero when not delivered), `pause` / `resume`, and
+  `deliveries list|stats|details|resend` (the log is kept 30 days).
+  `deliveries resend` reuses the original `webhook-id`, so a receiver that
+  already stored the event drops it as a duplicate (`listen` too, within its
+  dedupe window): resend is for receivers that never stored it. A resend is
+  ONE delivery attempt and does not start a new automatic retry schedule.
+  Test and verification deliveries cannot be resent.
+- `create`, `update`, `verify`, `rotate-secret`, `test` and `resend` are sent
+  once and never retried. If the outcome is unknown, check `list` /
+  `details` (or `deliveries list`) before repeating.
+
+**Receive locally:** `fastio webhook listen --port PORT --secret-file FILE
+[--secret-file PREVIOUS] [--dedupe-ttl 4d]` is the same receiver as
+`watch listen` above (127.0.0.1 only, no login, the same signature checks,
+output and refusals), with these differences:
+
+- A signed `endpoint.verification` is answered at once with 200 and the
+  challenge. It is never deduped and does not wait for stdout; its line is
+  printed when stdout can take it.
+- Every other event is printed as one JSON line and answered 204 once the line
+  is flushed. An event id printed within `--dedupe-ttl` (default 4 days, which
+  covers the retry schedule) is acknowledged without printing it again. The
+  ids are kept in memory only, so they are lost on restart, and when the
+  receiver's memory budget is full the oldest are forgotten first: very
+  high-volume endpoints may see a rare duplicate. Dedupe on `webhook-id` in
+  your own store as well.
+
+The built-in MCP server (`fastio mcp`) has two webhook tools. `webhook` is
+read-only: list, details, events, limits, deliveries, delivery-stats and
+delivery-details. `webhook_manage` changes endpoints: create, update, delete,
+verify (with an optional `code`), rotate-secret, test, pause, resume and
+resend. Every action except `describe` needs exactly one of `org_id`,
+`workspace_id` or `share_id`. `create` and `rotate-secret` return the
+`whsec_` secret once, in that result only, so store it straight away. No
+other tool or error ever shows it. There is no `listen` over MCP: run
+`fastio webhook listen` in a terminal.
+
 ### Reading a document's text (locate and quote)
 
 `fastio files read` returns a file's raw bytes. `fastio files content` returns

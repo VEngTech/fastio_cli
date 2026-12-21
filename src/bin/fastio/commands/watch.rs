@@ -200,6 +200,9 @@ pub(super) struct ListSpec {
     pub plural: &'static str,
     /// When set, only these fields of each row are rendered.
     pub fields: Option<&'static [&'static str]>,
+    /// Further top-level keys of the response kept beside `total` /
+    /// `has_more` (for example `counts`, `limit`, `offset`).
+    pub extras: &'static [&'static str],
 }
 
 /// Watch lists.
@@ -207,36 +210,56 @@ const WATCHES: ListSpec = ListSpec {
     keys: watch_api::WATCH_LIST_KEYS,
     plural: "watches",
     fields: None,
+    extras: &[],
 };
 
 /// Field names never rendered from a response the CLI could not identify.
 const SECRET_FIELDS: &[&str] = &["secret", "anthropic_api_key"];
 
-/// Render a list response: its rows plus `total` / `has_more`.
+/// Render a list response: its rows plus `total` / `has_more` (and the
+/// non-null `spec.extras`).
 ///
-/// JSON and markdown get `{<plural>: [rows], total, has_more}` with each row
-/// as received (projected to `spec.fields` when set). Table and CSV get one
-/// flat row per item ([`display_row`]) with `total` / `has_more` stamped on
-/// each — or, for an empty page, one summary row — because their generic
-/// flattener would otherwise pick a nested array (such as `events`) as the
-/// rows. A response whose rows cannot be identified goes through
-/// [`render_unrecognised`].
+/// JSON and markdown get `{<plural>: [rows], total, has_more, …extras}` with
+/// each row as received (projected to `spec.fields` when set). Table and CSV
+/// get one flat row per item ([`display_row`]) with `total` / `has_more` and
+/// the extras (flattened the same way) stamped on each — or, for an empty
+/// page, one summary row — because their generic flattener would otherwise
+/// pick a nested array (such as `events`) as the rows. A response whose rows
+/// cannot be identified goes through [`render_unrecognised`].
 pub(super) fn render_list(output: &OutputConfig, response: &Value, spec: &ListSpec) -> Result<()> {
     let Some(rows) = watch_api::list_rows(response, spec.keys) else {
         return render_unrecognised(output, response, spec.fields);
     };
     let (total, has_more) = watch_api::page_info(response);
+    let extras: Map<String, Value> = spec
+        .extras
+        .iter()
+        .filter_map(|key| {
+            response
+                .get(*key)
+                .filter(|v| !v.is_null())
+                .map(|v| ((*key).to_owned(), v.clone()))
+        })
+        .collect();
+    let extras = match without_secret_fields(&Value::Object(extras)) {
+        Value::Object(clean) => clean,
+        _ => Map::new(),
+    };
     let rows: Vec<Map<String, Value>> = rows
         .iter()
         .filter_map(Value::as_object)
         .map(|row| project_row(row, spec.fields))
         .collect();
     let value = if matches!(output.format, OutputFormat::Table | OutputFormat::Csv) {
+        let extra_cells = display_row(&extras);
         let stamp = |row: &mut Map<String, Value>| {
             for (name, value) in [("total", &total), ("has_more", &has_more)] {
                 if let Some(v) = value {
                     row.insert(name.to_owned(), v.clone());
                 }
+            }
+            for (name, value) in &extra_cells {
+                row.insert(name.clone(), value.clone());
             }
         };
         if rows.is_empty() {
@@ -266,6 +289,7 @@ pub(super) fn render_list(output: &OutputConfig, response: &Value, spec: &ListSp
                 out.insert(name.to_owned(), v);
             }
         }
+        out.extend(extras);
         Value::Object(out)
     };
     output.render(&value)?;
@@ -341,7 +365,7 @@ pub(super) fn render_object(output: &OutputConfig, obj: &Map<String, Value>) -> 
 /// Either way, every secret-named field is then stripped at any depth
 /// (ASCII-case-insensitive): an allowlisted field such as `created_by` must
 /// not carry a nested secret through.
-pub(super) fn project_row(row: &Map<String, Value>, fields: Option<&[&str]>) -> Map<String, Value> {
+pub(crate) fn project_row(row: &Map<String, Value>, fields: Option<&[&str]>) -> Map<String, Value> {
     let projected = fields.map_or_else(|| row.clone(), |f| watch_api::project(row, f));
     match without_secret_fields(&Value::Object(projected)) {
         Value::Object(clean) => clean,

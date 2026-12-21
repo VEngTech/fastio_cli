@@ -289,7 +289,7 @@ pub struct Page {
 
 impl Page {
     /// Validate and turn into query pairs.
-    fn query(self) -> Result<Vec<(&'static str, String)>, CliError> {
+    pub fn query(self) -> Result<Vec<(&'static str, String)>, CliError> {
         let mut query = Vec::new();
         if let Some(limit) = self.limit {
             if !(1..=LIST_MAX_LIMIT).contains(&limit) {
@@ -714,13 +714,22 @@ impl fmt::Debug for DestinationWithSecret {
 /// destination object is removed too, so the destination can be rendered
 /// freely. Error messages are static: they never embed the body.
 fn parse_secret_bearing(body: Value) -> Result<DestinationWithSecret, CliError> {
+    parse_secret_bearing_under(body, DESTINATION_KEY)
+}
+
+/// [`parse_secret_bearing`] for a response whose object is wrapped under
+/// `key` (`destination`, or `webhook` for the customer webhook endpoints).
+/// The object lands in [`DestinationWithSecret::destination`] whatever the
+/// key.
+pub(crate) fn parse_secret_bearing_under(
+    body: Value,
+    key: &str,
+) -> Result<DestinationWithSecret, CliError> {
     let Value::Object(mut body) = body else {
-        return Err(CliError::Parse(
-            "unexpected destination response".to_owned(),
-        ));
+        return Err(CliError::Parse(format!("unexpected {key} response")));
     };
     let mut secret = take_secret(&mut body);
-    let destination = match body.shift_remove(DESTINATION_KEY) {
+    let destination = match body.shift_remove(key) {
         Some(Value::Object(mut destination)) => {
             let nested = take_secret(&mut destination);
             secret = secret.or(nested);
