@@ -3,10 +3,11 @@
 /// Handles member listing, adding, removing, updating, and details
 /// for workspaces (and shares in the future).
 use anyhow::{Context, Result, bail};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::CommandContext;
 use fastio_cli::api;
+use fastio_cli::output::OutputFormat;
 
 /// Known valid member roles.
 const VALID_ROLES: &[&str] = &["admin", "member", "guest", "view"];
@@ -146,15 +147,56 @@ async fn add(
 /// Remove a member from a workspace.
 async fn remove(ctx: &CommandContext<'_>, workspace: &str, member_id: &str) -> Result<()> {
     let client = ctx.build_client()?;
-    api::member::remove_member(&client, "workspace", workspace, member_id)
+    let response = api::member::remove_member(&client, "workspace", workspace, member_id)
         .await
         .context("failed to remove member")?;
     let value = json!({
         "status": "removed",
         "member_id": member_id,
     });
-    ctx.output.render(&value)?;
+    render_removal(ctx, &response, value, member_id)
+}
+
+/// Render a removal as `value` plus the access fields the server reported, and
+/// say on stderr when the person still has access.
+pub(super) fn render_removal(
+    ctx: &CommandContext<'_>,
+    response: &Value,
+    mut value: Value,
+    member_id: &str,
+) -> Result<()> {
+    if let Some(object) = value.as_object_mut() {
+        api::member::copy_access_fields(response, object);
+    }
+    render_access_change(ctx, &value)?;
+    warn_remaining_access(ctx, response, &format!("member {member_id} still has"));
     Ok(())
+}
+
+/// Render a response that may carry `via_roles`.
+///
+/// Table and CSV pick a response's array as its rows, which would show the
+/// roles and drop everything else, so those formats get the whole response as
+/// one row.
+pub(super) fn render_access_change(ctx: &CommandContext<'_>, value: &Value) -> Result<()> {
+    if value.get("via_roles").is_some()
+        && matches!(ctx.output.format, OutputFormat::Table | OutputFormat::Csv)
+    {
+        ctx.output.render(&Value::Array(vec![value.clone()]))?;
+    } else {
+        ctx.output.render(value)?;
+    }
+    Ok(())
+}
+
+/// Say on stderr which access is left after a removal or a leave, if any.
+pub(super) fn warn_remaining_access(ctx: &CommandContext<'_>, response: &Value, subject: &str) {
+    if let Some(note) = api::member::remaining_access_note(response, subject) {
+        super::note(
+            ctx,
+            &format!("warning: only direct access was removed: {note}."),
+        );
+    }
 }
 
 /// Update a member's role.
@@ -170,8 +212,23 @@ async fn update_role(
     let value = api::member::update_member_role(&client, "workspace", workspace, member_id, role)
         .await
         .context("failed to update member role")?;
-    ctx.output.render(&value)?;
+    render_access_change(ctx, &value)?;
+    note_higher_access(ctx, &value, role, member_id);
     Ok(())
+}
+
+/// Say on stderr when a role keeps someone's access above the direct level
+/// that was just set.
+pub(super) fn note_higher_access(
+    ctx: &CommandContext<'_>,
+    response: &Value,
+    requested: &str,
+    member_id: &str,
+) {
+    let subject = format!("member {member_id} still has");
+    if let Some(note) = api::member::higher_access_note(response, requested, &subject) {
+        super::note(ctx, &format!("note: {note}."));
+    }
 }
 
 /// Get member details.

@@ -5,10 +5,12 @@
 /// Handles member operations for both workspaces and shares.
 use std::collections::HashMap;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::api::role::role_label;
 use crate::client::ApiClient;
 use crate::error::CliError;
+use crate::output::one_line;
 
 /// List members of a workspace or share.
 ///
@@ -63,9 +65,118 @@ pub async fn add_member(
     client.post(&path, &form).await
 }
 
-/// Remove a member from a workspace or share.
+/// The access fields an update, a removal or a leave reports: the person's
+/// access as it is afterwards.
+const ACCESS_FIELDS: [&str; 3] = ["permissions", "direct_permission", "via_roles"];
+
+/// Copy the access fields the server sent into `target`.
+///
+/// `null` means no access and is copied. A field the server left out was not
+/// reported and stays absent, so it never reads as "no access".
+pub fn copy_access_fields(response: &Value, target: &mut Map<String, Value>) {
+    for key in ACCESS_FIELDS {
+        if let Some(value) = response.get(key) {
+            target.insert(key.to_owned(), value.clone());
+        }
+    }
+}
+
+/// A sentence naming the access that is left after a removal or a leave.
+///
+/// `subject` starts the sentence, for example `you still have`. `None` when no
+/// access is left, and also when the server did not report the access: the two
+/// differ only in the fields themselves.
+#[must_use]
+pub fn remaining_access_note(response: &Value, subject: &str) -> Option<String> {
+    let level = response.get("permissions").and_then(Value::as_str);
+    let roles: Vec<String> = response
+        .get("via_roles")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|role| role_label(role, Some("permissions")))
+        .collect();
+    if level.is_none() && roles.is_empty() {
+        return None;
+    }
+    let access = level.map_or_else(
+        || "access".to_owned(),
+        |l| format!("`{}` access", one_line(l)),
+    );
+    Some(if roles.is_empty() {
+        format!("{subject} {access} here; the response does not say where it comes from")
+    } else {
+        format!(
+            "{subject} {access} here through {} {}. To end it, take the person out of the role, \
+             or remove the role from here",
+            if roles.len() == 1 {
+                "the role"
+            } else {
+                "the roles"
+            },
+            roles.join(", ")
+        )
+    })
+}
+
+/// How high a level is, lowest first; `None` for one this version does not know.
+fn level_rank(level: &str) -> Option<usize> {
+    ["view", "guest", "member", "admin", "owner"]
+        .iter()
+        .position(|known| *known == level)
+}
+
+/// A sentence for an update that set the direct level to `requested` while the
+/// person's effective level stays above it, because access adds up.
+///
+/// `subject` starts the sentence, for example `member 123 still has`. `None`
+/// when the effective level is not higher, or was not reported.
+#[must_use]
+pub fn higher_access_note(response: &Value, requested: &str, subject: &str) -> Option<String> {
+    let requested_rank = level_rank(requested)?;
+    let above = |level: &str| level_rank(level).is_some_and(|rank| rank > requested_rank);
+    let effective = response
+        .get("permissions")
+        .and_then(Value::as_str)
+        .filter(|level| above(level))?;
+    let roles: Vec<String> = response
+        .get("via_roles")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|role| {
+            role.get("permissions")
+                .and_then(Value::as_str)
+                .is_some_and(above)
+        })
+        .map(|role| role_label(role, Some("permissions")))
+        .collect();
+    let source = if roles.is_empty() {
+        "; the response does not say where it comes from".to_owned()
+    } else {
+        format!(
+            " through {} {}. To lower it, change the level the role has here, or take the person \
+             out of the role",
+            if roles.len() == 1 {
+                "the role"
+            } else {
+                "the roles"
+            },
+            roles.join(", ")
+        )
+    };
+    Some(format!(
+        "the direct level was set to `{requested}`, but {subject} `{effective}` access here{source}"
+    ))
+}
+
+/// Remove a member's direct access to a workspace or share.
 ///
 /// `DELETE /{entity_type}/{entity_id}/members/{member_id}/`
+///
+/// Someone who also has access through an organization role keeps it. The
+/// response then carries the access that is left: see
+/// [`remaining_access_note`].
 pub async fn remove_member(
     client: &ApiClient,
     entity_type: &str,
@@ -225,6 +336,8 @@ pub async fn transfer_ownership(
 /// Leave a workspace or share.
 ///
 /// `DELETE /{entity_type}/{entity_id}/member/`
+///
+/// Drops direct access only, like [`remove_member`].
 pub async fn leave(
     client: &ApiClient,
     entity_type: &str,
@@ -296,8 +409,82 @@ pub async fn join_invitation(
 #[cfg(test)]
 mod tests {
     use super::{
-        UpdateMemberParams, build_member_update_form, join_invitation_path, member_update_path,
+        UpdateMemberParams, build_member_update_form, copy_access_fields, higher_access_note,
+        join_invitation_path, member_update_path, remaining_access_note,
     };
+    use serde_json::{Map, json};
+
+    #[test]
+    fn remaining_access_names_the_level_and_every_role() {
+        let left = json!({
+            "result": true,
+            "permissions": "admin",
+            "direct_permission": null,
+            "via_roles": [
+                {"id": "r1", "name": "Edi\u{1b}tors\n", "permissions": "member"},
+                {"id": "r2", "name": "Leads", "permissions": "admin"}
+            ]
+        });
+        let note = remaining_access_note(&left, "you still have").expect("access is left");
+        assert!(
+            note.starts_with(
+                "you still have `admin` access here through the roles \
+                 \"Editors \" (r1, member), \"Leads\" (r2, admin)."
+            ),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_level_a_role_keeps_higher_is_explained() {
+        let after = |level: &str| {
+            json!({
+                "permissions": level, "direct_permission": "view",
+                "via_roles": [
+                    {"id": "r1", "name": "Editors", "permissions": "member"},
+                    {"id": "r2", "name": "Readers", "permissions": "view"}
+                ]
+            })
+        };
+        let note = |response, requested| higher_access_note(&response, requested, "x still has");
+        let text = note(after("member"), "view").expect("stays higher");
+        assert!(
+            text.contains("set to `view`, but x still has `member` access here through the role"),
+            "{text}"
+        );
+        assert!(text.contains("\"Editors\" (r1, member)"), "{text}");
+        assert!(!text.contains("Readers"), "not above the request: {text}");
+        assert_eq!(note(after("member"), "member"), None);
+        assert_eq!(note(after("member"), "admin"), None);
+        assert_eq!(note(json!({"result": true}), "view"), None);
+        let text = note(json!({"permissions": "admin"}), "view").expect("stays higher");
+        assert!(text.contains("does not say where"), "{text}");
+    }
+
+    /// Only members of the organization are shown the role fields.
+    #[test]
+    fn remaining_access_without_role_fields_is_still_reported() {
+        let note = remaining_access_note(&json!({"permissions": "view"}), "x still has")
+            .expect("access is left");
+        assert!(note.contains("`view` access"), "{note}");
+        assert!(note.contains("does not say where"), "{note}");
+    }
+
+    /// Neither case has a sentence, but the copied fields tell them apart.
+    #[test]
+    fn no_access_and_not_reported_stay_distinct() {
+        let none = json!({"permissions": null, "direct_permission": null, "via_roles": []});
+        assert_eq!(remaining_access_note(&none, "x"), None);
+        let mut out = Map::new();
+        copy_access_fields(&none, &mut out);
+        assert_eq!(json!(out), none);
+
+        let silent = json!({"result": true});
+        assert_eq!(remaining_access_note(&silent, "x"), None);
+        let mut out = Map::new();
+        copy_access_fields(&silent, &mut out);
+        assert!(out.is_empty(), "nothing may be invented: {out:?}");
+    }
 
     /// Asserts the FULL literal, per entity type. A `contains("members/join")`
     /// check also passes on a `/workspace/`-hardcoded path — the route looks

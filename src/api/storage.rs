@@ -4,9 +4,11 @@
 ///
 /// Maps to endpoints documented at `/current/workspace/{workspace_id}/storage/`.
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::api::export::{PollOutcome, PollPolicy, poll_job_paced};
 use crate::api::types::SearchModeParams;
 use crate::client::ApiClient;
 use crate::error::CliError;
@@ -580,6 +582,228 @@ pub async fn purge_node(
         urlencoding::encode(node_id),
     );
     client.delete(&path).await
+}
+
+/// How long a count waits between reads when the server does not say.
+pub const COUNT_POLL_POLICY: PollPolicy = PollPolicy {
+    initial_delay: Duration::from_secs(2),
+    max_delay: Duration::from_secs(10),
+    request_timeout: Duration::from_secs(60),
+    min_read_window: Duration::from_secs(2),
+};
+
+/// Shortest wait, in seconds, between two reads of a count. A longer
+/// `retry_after_seconds` is honored in full.
+const COUNT_MIN_RETRY_SECS: u64 = 1;
+
+/// Hint for a count refused because another one is running.
+const HINT_COUNT_IN_PROGRESS: &str = "Only one of your folder counts runs at a time. `running` \
+     names it when it is in the same workspace or share. Wait for it to finish, then ask again.";
+
+/// Hint for a count the server cannot take right now.
+const HINT_COUNT_UNAVAILABLE: &str =
+    "Folder counting is busy or unavailable right now. Wait `retry_after_seconds`, then ask again.";
+
+/// Hint for a share where only some of the files are visible to the caller.
+const HINT_COUNT_PARTIAL_VISIBILITY: &str = "You can see only some of the files in this share, \
+     so a count is not available to you. Signing in again does not change that.";
+
+/// Where a folder count stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FolderCountState {
+    /// Finished: the record carries `counts`.
+    Ready,
+    /// Still running: any `progress` is not an answer.
+    Counting,
+    /// The count failed. The next request starts a new one.
+    Failed,
+    /// A state this version does not know; treated as still running.
+    Unknown,
+}
+
+/// The state of a folder count record.
+#[must_use]
+pub fn count_state(record: &Value) -> FolderCountState {
+    match record.get("state").and_then(Value::as_str) {
+        Some("ready") => FolderCountState::Ready,
+        Some("counting") => FolderCountState::Counting,
+        Some("failed") => FolderCountState::Failed,
+        _ => FolderCountState::Unknown,
+    }
+}
+
+/// Build the path of the folder count endpoint.
+fn count_path(context_type: &str, context_id: &str, folder_id: &str) -> String {
+    format!(
+        "/{}/{}/storage/{}/count/",
+        urlencoding::encode(context_type),
+        urlencoding::encode(context_id),
+        urlencoding::encode(folder_id),
+    )
+}
+
+/// Start or read the count of everything below a folder, and return its
+/// `count` record.
+///
+/// `GET /{workspace|share}/{id}/storage/{folder_id}/count/`
+///
+/// The same request starts a count and reads it. `folder_id` may be `root`;
+/// the trash cannot be counted.
+///
+/// A refusal comes back from the first response, so the caller can wait as
+/// long as it asks (see [`count_error_retry_delay`]).
+pub async fn count_folder(
+    client: &ApiClient,
+    context_type: &str,
+    context_id: &str,
+    folder_id: &str,
+) -> Result<Value, CliError> {
+    let mut payload: Value = client
+        .get_keeping_refusals(&count_path(context_type, context_id, folder_id))
+        .await
+        .map_err(map_count_error)?;
+    let record = payload
+        .get_mut("count")
+        .map(Value::take)
+        .filter(Value::is_object)
+        .ok_or_else(|| CliError::Parse("the response carries no folder count".to_owned()))?;
+    if count_state(&record) == FolderCountState::Ready
+        && !record.get("counts").is_some_and(Value::is_object)
+    {
+        return Err(CliError::Parse(
+            "the folder count is ready but carries no numbers".to_owned(),
+        ));
+    }
+    Ok(record)
+}
+
+/// Ask for a folder count until it is ready or failed, or `deadline` passes,
+/// waiting as long between reads as each response asks. A wait that does not
+/// fit in `deadline` ends the poll at once.
+///
+/// `on_record` sees every record, so progress survives a later error.
+pub async fn poll_folder_count(
+    client: &ApiClient,
+    context_type: &str,
+    context_id: &str,
+    folder_id: &str,
+    deadline: Duration,
+    on_record: impl Fn(&Value),
+) -> Result<PollOutcome, CliError> {
+    let on_record = &on_record;
+    poll_job_paced(
+        None,
+        || async move {
+            let record = count_folder(client, context_type, context_id, folder_id).await?;
+            on_record(&record);
+            Ok(record)
+        },
+        deadline,
+        COUNT_POLL_POLICY,
+        |record| Some(record),
+        |record| {
+            matches!(
+                count_state(record),
+                FolderCountState::Ready | FolderCountState::Failed
+            )
+        },
+        count_retry_delay,
+    )
+    .await
+}
+
+/// The wait a count record asks for, at least one second. `None` when it is
+/// missing or not a whole number.
+#[must_use]
+pub fn count_retry_delay(record: &Value) -> Option<Duration> {
+    record
+        .get("retry_after_seconds")
+        .and_then(Value::as_u64)
+        .map(count_wait)
+}
+
+/// A server wait, raised to [`COUNT_MIN_RETRY_SECS`].
+fn count_wait(secs: u64) -> Duration {
+    Duration::from_secs(secs.max(COUNT_MIN_RETRY_SECS))
+}
+
+/// The wait before retrying, when `err` says counting is only temporarily
+/// unavailable. `None` for every other error.
+#[must_use]
+pub fn count_error_retry_delay(err: &CliError) -> Option<Duration> {
+    let (CliError::Api(api) | CliError::MappedApi { api, .. }) = err else {
+        return None;
+    };
+    matches!(
+        api.field_reason(),
+        Some("count_capacity" | "count_unavailable")
+    )
+    .then(|| {
+        api.param_u64("retry_after_seconds")
+            .map_or(COUNT_POLL_POLICY.max_delay, count_wait)
+    })
+}
+
+/// Give the count's own refusals a hint that fits them. Any other error
+/// passes through unchanged.
+fn map_count_error(err: CliError) -> CliError {
+    let CliError::Api(api) = err else {
+        return err;
+    };
+    let hint = match api.field_reason() {
+        Some("count_in_progress") => HINT_COUNT_IN_PROGRESS,
+        Some("count_capacity" | "count_unavailable") => HINT_COUNT_UNAVAILABLE,
+        Some("count_partial_visibility") => HINT_COUNT_PARTIAL_VISIBILITY,
+        _ => return CliError::Api(api),
+    };
+    CliError::MappedApi {
+        api,
+        hint: Some(hint),
+    }
+}
+
+/// `counts` or `progress` as one line, such as
+/// `3 files, 1 folders, 0 notes, 0 links (4 in total)`. `None` when there are
+/// no numbers yet.
+#[must_use]
+pub fn count_numbers(numbers: &Value) -> Option<String> {
+    let parts: Vec<String> = ["files", "folders", "notes", "links"]
+        .iter()
+        .filter_map(|key| Some(format!("{} {key}", numbers.get(key)?.as_u64()?)))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let total = numbers
+        .get("total")
+        .and_then(Value::as_u64)
+        .map_or_else(String::new, |t| format!(" ({t} in total)"));
+    Some(format!("{}{total}", parts.join(", ")))
+}
+
+/// Why the numbers of a ready count are only a minimum, or `None` when the
+/// server says everything was counted.
+#[must_use]
+pub fn count_incomplete_note(record: &Value) -> Option<String> {
+    if count_state(record) != FolderCountState::Ready
+        || record.get("complete").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let why = match record.get("incomplete_reason").and_then(Value::as_str) {
+        Some("time_limit") => "the count reached its time limit",
+        Some("folder_limit") => "there are too many subfolders",
+        Some("depth_limit") => "the folders are nested too deep",
+        _ => "the server did not count everything",
+    };
+    let numbers = record
+        .get("counts")
+        .and_then(count_numbers)
+        .map_or_else(String::new, |n| format!(": at least {n}"));
+    Some(format!(
+        "this count is incomplete because {why}. The numbers are a minimum{numbers}"
+    ))
 }
 
 /// List items in the trash folder.
@@ -1835,6 +2059,110 @@ mod tests {
     use crate::error::CliError;
     use crate::output::flatten_response;
     use serde_json::{Value, json};
+
+    use super::{
+        COUNT_POLL_POLICY, FolderCountState, HINT_COUNT_IN_PROGRESS, HINT_COUNT_PARTIAL_VISIBILITY,
+        count_error_retry_delay, count_incomplete_note, count_numbers, count_path,
+        count_retry_delay, count_state, map_count_error,
+    };
+    use crate::error::ApiError;
+    use std::time::Duration;
+
+    fn count_refusal(status: u16, params: &Value) -> CliError {
+        CliError::Api(
+            ApiError::new(1, None, "refused".to_owned(), status)
+                .with_details(json!({ "params": params })),
+        )
+    }
+
+    #[test]
+    fn count_path_covers_both_contexts_and_encodes() {
+        assert_eq!(
+            count_path("workspace", "123", "root"),
+            "/workspace/123/storage/root/count/"
+        );
+        assert_eq!(
+            count_path("share", "4/5", "a b"),
+            "/share/4%2F5/storage/a%20b/count/"
+        );
+    }
+
+    #[test]
+    fn count_wait_has_a_minimum_no_cap_and_is_optional() {
+        let wait = |v: Value| count_retry_delay(&json!({ "retry_after_seconds": v }));
+        assert_eq!(wait(json!(3)), Some(Duration::from_secs(3)));
+        assert_eq!(wait(json!(0)), Some(Duration::from_secs(1)));
+        assert_eq!(wait(json!(90)), Some(Duration::from_secs(90)));
+        assert_eq!(wait(json!(u64::MAX)), Some(Duration::from_secs(u64::MAX)));
+        assert_eq!(wait(json!(-5)), None);
+        assert_eq!(wait(Value::Null), None);
+        assert_eq!(count_retry_delay(&json!({})), None);
+    }
+
+    #[test]
+    fn an_unknown_count_state_is_not_a_result() {
+        assert_eq!(
+            count_state(&json!({"state": "queued"})),
+            FolderCountState::Unknown
+        );
+        assert_eq!(count_state(&json!({})), FolderCountState::Unknown);
+    }
+
+    #[test]
+    fn only_temporary_count_refusals_are_retried() {
+        for reason in ["count_capacity", "count_unavailable"] {
+            let err = map_count_error(count_refusal(
+                503,
+                &json!({"reason": reason, "retry_after_seconds": 7}),
+            ));
+            assert_eq!(
+                count_error_retry_delay(&err),
+                Some(Duration::from_secs(7)),
+                "{reason}"
+            );
+        }
+        let no_wait = map_count_error(count_refusal(503, &json!({"reason": "count_capacity"})));
+        assert_eq!(
+            count_error_retry_delay(&no_wait),
+            Some(COUNT_POLL_POLICY.max_delay)
+        );
+        for (status, reason, hint) in [
+            (409, "count_in_progress", HINT_COUNT_IN_PROGRESS),
+            (
+                401,
+                "count_partial_visibility",
+                HINT_COUNT_PARTIAL_VISIBILITY,
+            ),
+        ] {
+            let err = map_count_error(count_refusal(
+                status,
+                &json!({"reason": reason, "retry_after_seconds": 7}),
+            ));
+            assert_eq!(count_error_retry_delay(&err), None, "{reason}");
+            assert_eq!(err.suggestion(), Some(hint));
+        }
+    }
+
+    #[test]
+    fn a_count_is_complete_only_when_the_server_says_so() {
+        let ready = |complete: Value| {
+            json!({
+                "state": "ready",
+                "counts": {"files": 5, "folders": 2, "notes": 0, "links": 1, "total": 8},
+                "complete": complete,
+                "incomplete_reason": "folder_limit"
+            })
+        };
+        assert_eq!(count_incomplete_note(&ready(json!(true))), None);
+        let note = count_incomplete_note(&ready(json!(false))).expect("incomplete");
+        assert!(note.contains("too many subfolders"), "{note}");
+        assert!(
+            note.contains("at least 5 files, 2 folders, 0 notes, 1 links (8 in total)"),
+            "{note}"
+        );
+        assert!(count_incomplete_note(&ready(Value::Null)).is_some());
+        assert_eq!(count_numbers(&Value::Null), None);
+    }
 
     #[test]
     fn create_folder_form_omits_force_by_default() {

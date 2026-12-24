@@ -2,12 +2,19 @@
 ///
 /// Handles listing, details, folder creation, move, copy, rename,
 /// delete, restore, purge, trash listing, versions, and search.
-use anyhow::{Context, Result};
-use serde_json::json;
+use std::time::Duration;
 
-use super::CommandContext;
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+
 use super::secret_output::capture_or_redact_lock_token;
+use super::{CommandContext, PollAction, classify_poll_error};
 use fastio_cli::api;
+use fastio_cli::api::export::PollOutcome;
+use fastio_cli::api::storage::FolderCountState;
+use fastio_cli::client::ApiClient;
+use fastio_cli::error::CliError;
+use fastio_cli::output::{OutputConfig, OutputFormat};
 
 /// Which profile a flat file search (`/storage/search/`) runs against.
 ///
@@ -194,6 +201,19 @@ pub enum FilesCommand {
         share: Option<String>,
         /// Node ID.
         node_id: String,
+    },
+    /// Count everything below a folder.
+    Count {
+        /// Workspace ID (`None` when `share` is set).
+        workspace: Option<String>,
+        /// Share ID — the alternative storage context.
+        share: Option<String>,
+        /// Folder node ID (defaults to root).
+        folder: Option<String>,
+        /// Read once instead of waiting for the result.
+        no_wait: bool,
+        /// Longest wait, in seconds.
+        timeout: u64,
     },
     /// Search for files in a workspace or share (keyword + semantic).
     Search {
@@ -561,6 +581,23 @@ pub async fn execute(command: &FilesCommand, ctx: &CommandContext<'_>) -> Result
             share,
             node_id,
         } => list_versions(ctx, workspace.as_deref(), share.as_deref(), node_id).await,
+        FilesCommand::Count {
+            workspace,
+            share,
+            folder,
+            no_wait,
+            timeout,
+        } => {
+            count(
+                ctx,
+                workspace.as_deref(),
+                share.as_deref(),
+                folder.as_deref().unwrap_or("root"),
+                *no_wait,
+                Duration::from_secs(*timeout),
+            )
+            .await
+        }
         FilesCommand::Search {
             target,
             query,
@@ -1346,6 +1383,203 @@ async fn list_versions(
     Ok(())
 }
 
+/// Pause before asking again after a transient failure that names no wait.
+const COUNT_TRANSIENT_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Count everything below a folder.
+async fn count(
+    ctx: &CommandContext<'_>,
+    workspace: Option<&str>,
+    share: Option<&str>,
+    folder: &str,
+    no_wait: bool,
+    timeout: Duration,
+) -> Result<()> {
+    let (context_type, context_id) = resolve_storage_ctx(workspace, share)?;
+    validate_node_id(folder, "folder ID")?;
+    anyhow::ensure!(folder != "trash", "the trash cannot be counted");
+    let client = ctx.build_client()?;
+    let record = if no_wait {
+        api::storage::count_folder(&client, context_type, context_id, folder)
+            .await
+            .with_context(|| format!("failed to count folder {folder}"))?
+    } else {
+        wait_for_count(ctx, client, context_type, context_id, folder, timeout).await?
+    };
+    finish_count(ctx, record, folder)
+}
+
+/// Ask until the count is ready or failed, riding out transient failures and
+/// one expired session. `timeout` is one deadline for all of it, session
+/// renewal and the last request included.
+async fn wait_for_count(
+    ctx: &CommandContext<'_>,
+    mut client: ApiClient,
+    context_type: &str,
+    context_id: &str,
+    folder: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    let end = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .with_context(|| format!("timeout too large: {}s", timeout.as_secs()))?;
+    let time_left = || end.saturating_duration_since(tokio::time::Instant::now());
+    let last = std::cell::RefCell::new(None);
+    let mut renewed = false;
+    loop {
+        let left = time_left();
+        if left.is_zero() {
+            // A zero deadline would make the poll read once more.
+            let last = last.borrow();
+            let wait = last.as_ref().and_then(api::storage::count_retry_delay);
+            anyhow::bail!(unfinished_count(folder, timeout, last.as_ref(), wait));
+        }
+        let polled = api::storage::poll_folder_count(
+            &client,
+            context_type,
+            context_id,
+            folder,
+            left,
+            |record| {
+                last.replace(Some(record.clone()));
+            },
+        )
+        .await;
+        let err = match polled {
+            Ok(PollOutcome::Finished(record)) => return Ok(record),
+            Ok(_) => {
+                let last = last.borrow();
+                let wait = last.as_ref().and_then(api::storage::count_retry_delay);
+                anyhow::bail!(unfinished_count(folder, timeout, last.as_ref(), wait));
+            }
+            Err(err) => err,
+        };
+        let cause = err.to_string();
+        // The count's own 401 refusal is a `MappedApi`, which no new session
+        // changes; only a plain one can be an expired credential.
+        let pause =
+            if !renewed && matches!(err, CliError::Api(_)) && super::convert::is_auth_expired(&err)
+            {
+                match tokio::time::timeout_at(end, super::convert::renewed_client(ctx)).await {
+                    Ok(Some(fresh)) => {
+                        client = fresh;
+                        renewed = true;
+                    }
+                    Ok(None) => {
+                        return Err(anyhow::Error::from(err))
+                            .with_context(|| format!("failed to count folder {folder}"));
+                    }
+                    // Nothing is left of the timeout, which is reported below.
+                    Err(_) => {}
+                }
+                Duration::ZERO
+            } else if let Some(wait) = api::storage::count_error_retry_delay(&err) {
+                wait
+            } else {
+                match classify_poll_error(err) {
+                    PollAction::RateLimited { retry_after_secs } => {
+                        Duration::from_secs(retry_after_secs.max(1))
+                    }
+                    PollAction::RetryTransient => COUNT_TRANSIENT_BACKOFF,
+                    PollAction::Fatal(err) => {
+                        return Err(anyhow::Error::from(err))
+                            .with_context(|| format!("failed to count folder {folder}"));
+                    }
+                }
+            };
+        if !fits_before_read(pause, time_left()) {
+            anyhow::bail!(
+                "{}. The last request failed: {cause}",
+                unfinished_count(
+                    folder,
+                    timeout,
+                    last.borrow().as_ref(),
+                    (!pause.is_zero()).then_some(pause)
+                )
+            );
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// Whether a wait of `pause` leaves the last read its window of the time
+/// `left`. A wait that fits exactly does; with no more than the window left,
+/// nothing does.
+fn fits_before_read(pause: Duration, left: Duration) -> bool {
+    let room = left.saturating_sub(api::storage::COUNT_POLL_POLICY.min_read_window);
+    !room.is_zero() && pause <= room
+}
+
+/// The message for a count that did not finish in time. Any progress is
+/// labelled as unfinished, never offered as the answer. `wait` is how long to
+/// leave the server alone first.
+fn unfinished_count(
+    folder: &str,
+    timeout: Duration,
+    last: Option<&Value>,
+    wait: Option<Duration>,
+) -> String {
+    let progress = last
+        .and_then(|r| r.get("progress"))
+        .and_then(api::storage::count_numbers)
+        .map_or_else(
+            || "no progress was reported".to_owned(),
+            |n| format!("progress so far, not a result: {n}"),
+        );
+    let wait = wait.map_or_else(String::new, |d| format!(" after {}s", d.as_secs()));
+    format!(
+        "the count of folder {folder} is unfinished, and the {}s timeout leaves no time to ask \
+         again; {progress}. Run the same command again{wait} to pick it up, with a longer \
+         --timeout if needed",
+        timeout.as_secs()
+    )
+}
+
+/// Render a count that is ready, or still running under `--no-wait`; a failed
+/// one is an error.
+fn finish_count(ctx: &CommandContext<'_>, record: Value, folder: &str) -> Result<()> {
+    let state = api::storage::count_state(&record);
+    if state == FolderCountState::Failed {
+        let wait = api::storage::count_retry_delay(&record)
+            .map_or_else(String::new, |d| format!(" after {}s", d.as_secs()));
+        anyhow::bail!(
+            "the count of folder {folder} failed. Run the same command again{wait} to start a new \
+             one"
+        );
+    }
+    if !ctx.output.quiet {
+        if state != FolderCountState::Ready {
+            eprintln!(
+                "the count of folder {folder} is still running: any numbers are progress, not a \
+                 result. Run the same command again to read it, or drop --no-wait to wait."
+            );
+        } else if let Some(note) = api::storage::count_incomplete_note(&record) {
+            eprintln!("warning: {note}.");
+        }
+    }
+    ctx.output.render(&count_row(record, ctx.output))?;
+    Ok(())
+}
+
+/// For table and CSV, one row, with a ready count's numbers in columns of
+/// their own. As an array it is never mistaken for a wrapper around its nested
+/// `progress`, whose numbers get columns only when `--fields` names them, so
+/// they are not taken for a result. Other formats keep the server's shape.
+fn count_row(record: Value, output: &OutputConfig) -> Value {
+    if !matches!(output.format, OutputFormat::Table | OutputFormat::Csv) {
+        return record;
+    }
+    let Value::Object(mut row) = record else {
+        return record;
+    };
+    let fields = output.fields.as_deref().filter(|fields| !fields.is_empty());
+    row = super::lift_nested(row, "counts", fields);
+    if fields.is_some() {
+        row = super::lift_nested(row, "progress", fields);
+    }
+    Value::Array(vec![Value::Object(row)])
+}
+
 /// Search for files by filename, contents, or both.
 #[allow(clippy::too_many_arguments)]
 async fn search(
@@ -1699,11 +1933,31 @@ fn render_content_many(ctx: &CommandContext<'_>, value: &serde_json::Value) -> R
 #[cfg(test)]
 mod tests {
     use super::{
-        aggregate_chunks, build_addfile_from, map_share_file_search_error, resolve_storage_ctx,
-        validate_addfile_hash_context, validate_node_id, validate_opaque_id,
+        aggregate_chunks, build_addfile_from, fits_before_read, map_share_file_search_error,
+        resolve_storage_ctx, validate_addfile_hash_context, validate_node_id, validate_opaque_id,
     };
     use fastio_cli::api::storage::{BulkDetailsResponse, parse_bulk_details_response};
     use serde_json::{Value, json};
+
+    /// A wait that fits exactly is taken; one second more, or no time beyond
+    /// the last read's window, is not.
+    #[test]
+    fn a_count_wait_must_leave_the_last_read_its_window() {
+        use std::time::Duration;
+        let window = fastio_cli::api::storage::COUNT_POLL_POLICY.min_read_window;
+        let fits = |pause: u64, beyond_window: u64| {
+            fits_before_read(
+                Duration::from_secs(pause),
+                window + Duration::from_secs(beyond_window),
+            )
+        };
+        assert!(fits(5, 5));
+        assert!(!fits(6, 5));
+        assert!(fits(0, 5));
+        assert!(!fits(0, 0));
+        assert!(!fits(u64::MAX, 5));
+        assert!(!fits_before_read(Duration::ZERO, Duration::ZERO));
+    }
 
     fn make_chunk(body: &serde_json::Value) -> BulkDetailsResponse {
         parse_bulk_details_response(body).expect("test body should parse")

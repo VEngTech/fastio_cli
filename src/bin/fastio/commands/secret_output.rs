@@ -78,10 +78,12 @@ pub(crate) fn refuse_secret_suppressing_output(
 /// success and may well have committed. A 2xx that carries a server error
 /// code (`code` / `error_code`, so an explicit error envelope) is a definite
 /// refusal, like a 4xx. A request that could not even be built (a bad base
-/// URL) was never sent, so that is definite too.
+/// URL), or whose connection was never established, was never sent, so that is
+/// definite too. The connection case holds only for a call that is sent once
+/// and follows no redirect; every caller of this uses one.
 pub(crate) fn mint_outcome_unknown(err: &CliError) -> bool {
     match err {
-        CliError::Http(e) if e.is_builder() => false,
+        CliError::Http(e) if e.is_builder() || e.is_connect() => false,
         CliError::Http(_) | CliError::Parse(_) => true,
         CliError::Api(api) => {
             api.http_status >= 500
@@ -652,6 +654,31 @@ mod tests {
             .expect_err("an unparseable URL cannot build");
         assert!(built.is_builder());
         assert!(!mint_outcome_unknown(&CliError::Http(built)));
+    }
+
+    #[tokio::test]
+    async fn only_a_failure_after_connecting_is_an_unknown_outcome() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let url = format!("http://{}/", listener.local_addr().expect("local addr"));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client builds");
+
+        // Accepted, then closed without an answer: it may have been processed.
+        let (sent, ()) = tokio::join!(client.post(&url).send(), async {
+            drop(listener.accept().await);
+        });
+        let sent = sent.expect_err("no response");
+        assert!(!sent.is_connect());
+        assert!(mint_outcome_unknown(&CliError::Http(sent)));
+
+        drop(listener);
+        let unsent = client.post(&url).send().await.expect_err("closed port");
+        assert!(unsent.is_connect());
+        assert!(!mint_outcome_unknown(&CliError::Http(unsent)));
     }
 
     #[test]

@@ -48,6 +48,28 @@ pub(crate) fn strip_terminal_hostile(s: &str) -> String {
         .collect()
 }
 
+/// `s` made safe for a one-line message: line breaks of every kind and tabs
+/// become spaces, and DEL and what [`strip_terminal_hostile`] strips is dropped.
+pub(crate) fn one_line(s: &str) -> String {
+    let spaced = s.replace(['\n', '\t', '\u{85}', '\u{2028}', '\u{2029}'], " ");
+    strip_terminal_hostile(&spaced).replace('\u{7f}', "")
+}
+
+/// Whether `c` cannot be seen for what it is in a printed command: a control
+/// character, a line separator, a bidi / zero-width mark, or a blank filler.
+#[must_use]
+pub fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || markdown::is_stripped_char(c)
+        || matches!(
+            c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{206f}'
+                | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
 /// The column key whose value carries an ordered `parts` array.
 ///
 /// Coordination Rooms were removed (2026-08-25) and were the only producer of
@@ -898,6 +920,14 @@ pub(crate) fn flatten_response(value: &Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn one_line_keeps_text_on_one_line() {
+        assert_eq!(
+            one_line("a\nb\tc\u{85}d\u{2028}e\u{2029}f\u{7f}g\u{1b}h\u{202e}"),
+            "a b c d e fgh"
+        );
+    }
 
     #[test]
     fn flatten_extracts_top_level_array() {

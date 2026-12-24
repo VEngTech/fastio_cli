@@ -132,6 +132,8 @@ const OUTPUT_INJECT_DENY_SUBSTRINGS: &[&str] = &[
     "/read/",
     "/download/",
     "/oauth/",
+    // Folder count: the endpoint refuses any query parameter.
+    "/count/",
 ];
 
 /// JSON object / form keys whose VALUE is a credential and must be redacted
@@ -178,6 +180,9 @@ const SECRET_LOG_KEYS: &[&str] = &[
     "email_token",
     // Storage/file lock ownership token (form field).
     "lock_token",
+    // Confirmation token of a previewed role change (form field, DELETE query
+    // parameter and preview response).
+    "plan_token",
     // File-lock device fingerprint (`client_info` on the acquire-lock form): a
     // JSON blob of client metadata. Already redacted in the CLI Debug impls, so
     // redact it in form logs too for consistency (api/storage.rs `lock_acquire_form`).
@@ -479,6 +484,11 @@ enum ReplayPolicy {
     /// and of the transport failures only a CONNECT error — where the
     /// connection was provably never established — is still retried.
     Never,
+    /// A pure read whose refusals carry their own wait: like
+    /// [`Self::IfMethodIsSafe`], except that a 502-504 is handed back so the
+    /// caller can tell the API's own answer from a gateway page (see
+    /// [`ApiClient::get_keeping_refusals`]).
+    UnlessAnswered,
 }
 
 /// Whether a parsed response body may be written to the trace log.
@@ -945,6 +955,65 @@ impl ApiClient {
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
         tracing::trace!(method = "GET", path = %redact_path_for_log(path), "api request");
         self.send_with_retry(|| self.build_get(path)).await
+    }
+
+    /// [`Self::get`] for a pure read whose refusals say how long to wait.
+    ///
+    /// [`Self::get`] re-sends after every 502-504 on its own short backoff and
+    /// drops the body, so a `503` naming `error.params.retry_after_seconds`
+    /// would be asked again too early. Here a 502-504 that carries an API
+    /// envelope is returned from the first response. A gateway page without
+    /// one, a response body that did not arrive, and a transport failure are
+    /// still retried as in [`Self::get`]. A body that never arrives is a
+    /// [`CliError::Http`], which tells it apart from a body that is not JSON.
+    pub async fn get_keeping_refusals<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, CliError> {
+        tracing::trace!(
+            method = "GET",
+            path = %redact_path_for_log(path),
+            "api request (refusals kept)"
+        );
+        let replay = ReplayPolicy::UnlessAnswered;
+        let mut next_attempt = 0;
+        loop {
+            let sent = self
+                .send_request_with_retry_inner(
+                    &|| self.build_get(path),
+                    false,
+                    next_attempt,
+                    replay,
+                    false,
+                )
+                .await?;
+            let status = sent.resp.status();
+            let body = sent
+                .resp
+                .bytes()
+                .await
+                .map_err(crate::error::without_request_url);
+            let answered = body.as_ref().is_ok_and(|raw| {
+                !matches!(status.as_u16(), 502..=504) || Self::is_api_envelope(raw)
+            });
+            if answered || !Self::should_retry_body_read(replay, &sent.method, sent.attempt) {
+                let raw = body.map_err(CliError::Http)?;
+                return Self::handle_envelope_body(status, Ok(raw));
+            }
+            tracing::warn!(
+                status = status.as_u16(),
+                attempt = sent.attempt,
+                "no answer from the API in the response, will retry"
+            );
+            next_attempt = sent.attempt + 1;
+        }
+    }
+
+    /// Whether a body is the API's own JSON envelope, not a gateway page.
+    fn is_api_envelope(raw: &[u8]) -> bool {
+        serde_json::from_slice::<Value>(raw).is_ok_and(|v| {
+            v.get("result").is_some() || v.get("error").is_some_and(Value::is_object)
+        })
     }
 
     /// Perform a GET whose handling has a SERVER-SIDE EFFECT, and unwrap the
@@ -1774,6 +1843,48 @@ impl ApiClient {
             req
         })
         .await
+    }
+
+    /// Perform a query-parameter DELETE EXACTLY ONCE, never following a
+    /// redirect — the DELETE counterpart of [`Self::post_once_no_redirect`].
+    ///
+    /// Every other DELETE helper here re-sends after a gateway error, a timeout
+    /// or a body that could not be read. That is wrong for a DELETE carrying a
+    /// single-use confirmation: once the first request has been applied, the
+    /// replay is refused, and the caller is told that a change which was saved
+    /// failed. The request URL is stripped from transport errors, because the
+    /// confirmation travels in the query string.
+    pub async fn delete_once_no_redirect<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &HashMap<String, String>,
+    ) -> Result<T, CliError> {
+        tracing::trace!(
+            method = "DELETE",
+            path = %redact_path_for_log(path),
+            params = ?redact_form_for_log(params),
+            "api request (single-attempt, no redirect)"
+        );
+        let url = self.url(path);
+        let resp = self
+            .send_request_once(|| {
+                let mut req = self.no_redirect_envelope_client.delete(&url).query(params);
+                if let Some(auth) = self.auth_header() {
+                    req = req.header(AUTHORIZATION, auth);
+                }
+                req
+            })
+            .await
+            .map_err(|e| match e {
+                CliError::Http(e) => CliError::Http(crate::error::without_request_url(e)),
+                other => other,
+            })?;
+        if resp.status().is_redirection() {
+            return Err(CliError::Parse(
+                "the server answered with an unexpected redirect; it was not followed".to_owned(),
+            ));
+        }
+        self.handle_response(resp).await
     }
 
     /// Perform a form-encoded DELETE and unwrap the API envelope.
@@ -3205,7 +3316,7 @@ impl ApiClient {
             return false;
         }
         match replay {
-            ReplayPolicy::IfMethodIsSafe => true,
+            ReplayPolicy::IfMethodIsSafe | ReplayPolicy::UnlessAnswered => true,
             ReplayPolicy::Never => err.is_connect(),
         }
     }
@@ -3266,7 +3377,7 @@ impl ApiClient {
     ) -> bool {
         match replay {
             ReplayPolicy::Never => false,
-            ReplayPolicy::IfMethodIsSafe => {
+            ReplayPolicy::IfMethodIsSafe | ReplayPolicy::UnlessAnswered => {
                 attempt < MAX_RETRIES
                     && (*method == reqwest::Method::GET || *method == reqwest::Method::HEAD)
             }
@@ -4383,6 +4494,24 @@ mod tests {
         assert_eq!(redacted.get("grant_type"), Some(&"refresh_token"));
     }
 
+    /// A role change's plan token applies the change, wherever it is sent (form
+    /// or query) or returned.
+    #[test]
+    fn redaction_masks_a_plan_token() {
+        let form = HashMap::from([
+            ("plan_token".to_owned(), "pt_LIVE_secret".to_owned()),
+            ("level".to_owned(), "member".to_owned()),
+        ]);
+        let redacted = redact_form_for_log(&form);
+        assert_eq!(redacted.get("plan_token"), Some(&REDACTED_PLACEHOLDER));
+        assert_eq!(redacted.get("level"), Some(&"member"));
+
+        let body = serde_json::json!({"plan_token": "pt_LIVE_secret", "seat_delta": 1});
+        let redacted = redact_secret_values_for_log(&body);
+        assert_eq!(redacted["plan_token"], REDACTED_PLACEHOLDER);
+        assert_eq!(redacted["seat_delta"], 1);
+    }
+
     #[test]
     fn redact_form_masks_email_token_and_client_info() {
         // `email_token` (email-verification one-time code) and `client_info`
@@ -4766,6 +4895,9 @@ mod tests {
         assert!(!ApiClient::output_injectable("/storage/abc/read/"));
         assert!(!ApiClient::output_injectable("/storage/abc/download/"));
         assert!(!ApiClient::output_injectable("/oauth/token/"));
+        assert!(!ApiClient::output_injectable(
+            "/workspace/1/storage/root/count/"
+        ));
         assert!(!ApiClient::output_injectable("/user/u/assets/a/read/"));
         // Signing audit/source/signed binary streams go through /download/.
         assert!(!ApiClient::output_injectable(
