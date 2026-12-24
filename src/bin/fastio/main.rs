@@ -27,7 +27,7 @@ use commands::member::MemberCommand;
 use commands::metadata::MetadataCommand;
 use commands::org::{
     BillingCommand, DiscoverCommand, OrgAssetCommand, OrgCommand, OrgInvitationsCommand,
-    OrgMembersCommand, OrgTransferTokenCommand,
+    OrgMembersCommand,
 };
 use commands::preview::PreviewCommand;
 use commands::search::SearchCommand;
@@ -528,6 +528,7 @@ async fn dispatch(
         Commands::Watch(c) => commands::watch::execute(c, ctx).await,
         Commands::Destination(c) => commands::destination::execute(c, ctx).await,
         Commands::Webhook(c) => commands::webhook::execute(c, ctx).await,
+        Commands::Role(c) => commands::role::execute(c, ctx).await,
         Commands::Dashboard(c) => commands::dashboard::execute(c, ctx).await,
         Commands::Knowledge(c) => commands::knowledge::execute(c, ctx).await,
         Commands::Preview(c) => commands::preview::execute(&map_preview_command(c), ctx).await,
@@ -882,10 +883,6 @@ fn map_org_command(cmd: cli::OrgCommands) -> OrgCommand {
         cli::OrgCommands::Invitations(inv) => {
             OrgCommand::Invitations(map_org_invitations_command(inv))
         }
-        cli::OrgCommands::TransferToken(tt) => {
-            OrgCommand::TransferToken(map_org_transfer_token_command(tt))
-        }
-        cli::OrgCommands::TransferClaim { token } => OrgCommand::TransferClaim { token },
         cli::OrgCommands::DiscoverAll { limit, offset } => {
             OrgCommand::Discover(DiscoverCommand::All { limit, offset })
         }
@@ -992,6 +989,9 @@ fn map_org_members_command(m: cli::OrgMembersCommands) -> OrgMembersCommand {
 fn map_org_billing_command(b: cli::OrgBillingCommands) -> BillingCommand {
     match b {
         cli::OrgBillingCommands::Details { org_id } => BillingCommand::Details { org_id },
+        cli::OrgBillingCommands::PaymentMethod { org_id } => {
+            BillingCommand::PaymentMethod { org_id }
+        }
         cli::OrgBillingCommands::Plans => BillingCommand::Plans,
         cli::OrgBillingCommands::Usage { org_id } => BillingCommand::Usage { org_id },
         cli::OrgBillingCommands::Meters {
@@ -1072,27 +1072,6 @@ fn map_org_invitations_command(inv: cli::OrgInvitationsCommands) -> OrgInvitatio
             org_id,
             invitation_id,
         },
-    }
-}
-
-/// Convert clap-parsed org transfer token subcommands to the internal enum.
-fn map_org_transfer_token_command(tt: cli::OrgTransferTokenCommands) -> OrgTransferTokenCommand {
-    match tt {
-        cli::OrgTransferTokenCommands::Create { org_id } => {
-            OrgTransferTokenCommand::Create { org_id }
-        }
-        cli::OrgTransferTokenCommands::List {
-            org_id,
-            limit,
-            offset,
-        } => OrgTransferTokenCommand::List {
-            org_id,
-            limit,
-            offset,
-        },
-        cli::OrgTransferTokenCommands::Delete { org_id, token_id } => {
-            OrgTransferTokenCommand::Delete { org_id, token_id }
-        }
     }
 }
 
@@ -1438,6 +1417,19 @@ fn map_files_command(cmd: cli::FilesCommands) -> FilesCommand {
             workspace,
             share,
             node_id,
+        },
+        cli::FilesCommands::Count {
+            workspace,
+            share,
+            folder,
+            no_wait,
+            timeout,
+        } => FilesCommand::Count {
+            workspace,
+            share,
+            folder,
+            no_wait,
+            timeout,
         },
         cli::FilesCommands::Search {
             workspace,

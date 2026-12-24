@@ -619,6 +619,8 @@ fn property_schema(name: &str, desc: &str) -> Value {
 /// whose readers are not all the same. The `webhook` tool also publishes
 /// `relation` as array-or-string and `failing` as boolean-or-string, the forms
 /// its handler accepts.
+/// The role tools publish their larger page size and `user_ids` as
+/// array-or-string.
 fn tool_schema(def: &ToolDef) -> Arc<Map<String, Value>> {
     let schema = action_schema(def.actions, def.params);
     let paging = || {
@@ -644,6 +646,24 @@ fn tool_schema(def: &ToolDef) -> Arc<Map<String, Value>> {
             overrides.push(("failing", json!({"type": "boolean"})));
             overrides
         }
+        "role" => vec![
+            (
+                "limit",
+                json!({"type": "integer", "minimum": 1, "maximum": api::role::PAGE_MAX_LIMIT}),
+            ),
+            (
+                "offset",
+                json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+            ),
+            (
+                "user_ids",
+                json!({"type": "array", "items": {"type": "string"}}),
+            ),
+        ],
+        "role_manage" => vec![(
+            "user_ids",
+            json!({"type": "array", "items": {"type": "string"}}),
+        )],
         _ => return schema,
     };
     let mut schema = Arc::unwrap_or_clone(schema);
@@ -661,19 +681,27 @@ fn tool_schema(def: &ToolDef) -> Arc<Map<String, Value>> {
     Arc::new(schema)
 }
 
-/// One tool's MCP descriptor. Only the webhook tools carry annotations
-/// (`webhook` is read-only; `webhook_manage` can delete endpoints and sends
-/// requests to receiver URLs); every other tool's descriptor is unchanged.
+/// One tool's MCP descriptor. Only the webhook and role tools carry
+/// annotations (`webhook` and `role` are read-only; `webhook_manage` can
+/// delete endpoints and sends requests to receiver URLs; `role_manage` can end
+/// people's access); every other tool's descriptor is unchanged.
 fn tool_descriptor(def: &ToolDef) -> Tool {
     let tool = Tool::new(def.name, def.description, tool_schema(def));
     match def.name {
-        "webhook" => tool.annotate(ToolAnnotations::new().read_only(true)),
+        "webhook" | "role" => tool.annotate(ToolAnnotations::new().read_only(true)),
         "webhook_manage" => tool.annotate(
             ToolAnnotations::new()
                 .read_only(false)
                 .destructive(true)
                 .idempotent(false)
                 .open_world(true),
+        ),
+        "role_manage" => tool.annotate(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(true)
+                .idempotent(false)
+                .open_world(false),
         ),
         _ => tool,
     }
@@ -929,7 +957,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "org",
-        description: "Organizations: list, create, view, update, delete orgs; billing, members, invitations, transfer tokens, discovery, assets, workspaces, shares. DESTRUCTIVE/FLOW billing actions: 'billing-subscribe' (starts a paid subscription — returns a setup_intent + onboarding URL the user completes; the one-time client_secret and public_key are stripped from the result), 'billing-cancel' (schedules cancel at period end — REQUIRES confirm_cancel=true), 'billing-reactivate' (owner-only; reverses a scheduled cancel).",
+        description: "Organizations: list, create, view, update, delete orgs; billing, members, invitations, ownership transfer, discovery, assets, workspaces, shares. DESTRUCTIVE/FLOW billing actions: 'billing-subscribe' (starts a paid subscription — returns a setup_intent + onboarding URL the user completes; the one-time client_secret and public_key are stripped from the result), 'billing-cancel' (schedules cancel at period end — REQUIRES confirm_cancel=true), 'billing-reactivate' (owner-only; reverses a scheduled cancel). 'billing-payment-method' only reads the card or Link account the next charge uses, and whether it can be replaced (can_replace, reason). Replacing it needs a payment form in a browser, so send the person to the web app; when reason is payment_due, use payment_recovery from 'billing-details' instead.",
         actions: &[
             "list",
             "create",
@@ -937,6 +965,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             "update",
             "delete",
             "billing-details",
+            "billing-payment-method",
             "billing-plans",
             "billing-usage",
             "billing-meters",
@@ -959,10 +988,6 @@ const TOOL_DEFS: &[ToolDef] = &[
             "invitations-list",
             "invitations-update",
             "invitations-delete",
-            "transfer-token-create",
-            "transfer-token-list",
-            "transfer-token-delete",
-            "transfer-claim",
             "discover-all",
             "discover-available",
             "discover-check-domain",
@@ -1045,12 +1070,6 @@ const TOOL_DEFS: &[ToolDef] = &[
                 "Invitation state (invitations-list, invitations-update)",
                 false,
             ),
-            (
-                "token_id",
-                "Transfer token ID (transfer-token-delete)",
-                false,
-            ),
-            ("token", "Transfer token (transfer-claim)", false),
             (
                 "domain_name",
                 "Domain to check (discover-check-domain)",
@@ -1326,6 +1345,10 @@ const TOOL_DEFS: &[ToolDef] = &[
                       output=standard, take the hit's best_chunk.position P, then call content with \
                       chunk_from=P-1 and chunk_to=P+1. \
                       search splits by target via search_in (filename | content | both): filename gives literal find-style matching with glob/prefix/contains/exact patterns over the whole name, while content matches the AI summary, the semantic index and, with Deep Indexing on, the exact text of indexed documents, so an exact phrase in a document (an invoice number, a quoted clause) is findable, ignoring case and whitespace. Each hit may carry best_chunk (position + indexed_version_id) naming the passage that matched — feed those to the 'content' action; when best_chunk.same_as_snippet is true its text is null at output=terse/standard, so read content_snippet instead. \
+                      'count' (read-only) answers \"how many files are in here?\": files, folders, notes and links \
+                      at every depth below `folder` (default root). Never list folders to count. It waits up to \
+                      25 seconds; while state is counting the numbers are progress, not an answer, so call it \
+                      again. complete=false means the numbers are a minimum: say \"at least\". \
                       'transfer': do NOT re-issue it after a 5xx. A lost acknowledgement is \
                       indistinguishable from a failure here, so a repeat is a SECOND transfer, not \
                       a retry — and (reported by the platform 2026-08-26, not measured here) the \
@@ -1358,6 +1381,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             "read",
             "content",
             "content-many",
+            "count",
             // Universal: every tool self-describes. Declared so a STRICT
             // client will actually send it — the router has always accepted
             // it, but a schema that omits it makes the call look invalid.
@@ -1376,7 +1400,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "folder",
-                "Parent folder ID (list, create-folder, add-file); defaults to root",
+                "Parent folder ID (list, create-folder, add-file), or the folder to count (count); defaults to root",
                 false,
             ),
             ("name", "Folder/file name (create-folder, add-file)", false),
@@ -2011,7 +2035,8 @@ const TOOL_DEFS: &[ToolDef] = &[
                 "Reply effort for this message (ask, chat-create, message-send): normal \
                  (default) or high. high reasons more deeply with no per-reply step limit; \
                  replies are slower and use more credits. Applies to ONE message — send it \
-                 again on each follow-up that should use it.",
+                 again on each follow-up that should use it. During a trial, high is accepted \
+                 but the message runs as normal.",
                 false,
             ),
             (
@@ -2078,7 +2103,13 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "member",
-        description: "Members: list, add, remove, update, details, transfer-ownership, leave, join, join-invitation.",
+        description: "Members: list, add, remove, update, details, transfer-ownership, leave, join, join-invitation. \
+                      permissions is the effective level, from direct access and organization roles together. \
+                      'remove' and 'leave' drop DIRECT access only: permissions, direct_permission and via_roles in \
+                      the result are the access that is left. 'update' sets the DIRECT level only: when a role gives \
+                      a higher level, permissions stays at it and a warning says so. permissions null means none; missing fields mean the \
+                      server did not report it, NOT that there is none. expires is absent while a role gives \
+                      access (see direct_expires). email_address is null for service accounts and agents.",
         actions: &[
             "list",
             "add",
@@ -2695,6 +2726,165 @@ const TOOL_DEFS: &[ToolDef] = &[
                 "code",
                 "verify: the challenge value your receiver captured (paste-back); omit it to \
                  send a new verification request",
+                false,
+            ),
+        ],
+    },
+    ToolDef {
+        name: "role",
+        description: "Organization roles (read-only): named groups of organization members that give everyone in them a level on each workspace and share they are assigned to. Not the per-person permission levels of the member tool. Actions: list (exactly one of org_id: all roles, with optional search and user_id: only the roles that person is in; or workspace_id / share_id: the roles assigned there), available (workspace_id or share_id: roles not assigned there yet; optional search), details (org_id, role_id), members (role_id and exactly one of org_id / workspace_id / share_id: the people in a role), groups (org_id: groups synced from the organization's directory, with the roles they fill; optional search), assignments (org_id, role_id: every place the role is assigned), locations (org_id: every workspace with its roles; in_workspace_id lists that workspace's shares instead; optional search), preview (role_id, change, and the inputs of that change: who would gain or lose access, seats, member limits, and the plan_token that role_manage needs). A preview changes nothing. Lists and preview take limit (1-500) and offset. A preview's totals cover everyone, but one page of people may not: read every page before asking the person, and if a page returns a different plan_token, something changed: start again from offset 0. For a share, the levels shown are the access given on the share itself; someone who is an Admin of it through its workspace stays an Admin only while they keep that workspace access, and shares_as_admin / shares_no_longer_admin count the shares where someone becomes an Admin or stops being one. ALWAYS show the preview's outcome to the person and get their agreement before applying it with role_manage, which needs a credential that can make changes: a read-only one can only preview. Every action accepts ONLY the parameters listed for it; any other parameter is refused before anything is sent. Recovery hints in errors name the equivalent `fastio role` command; the matching action of role / role_manage does the same.",
+        actions: &[
+            "list",
+            "available",
+            "details",
+            "members",
+            "groups",
+            "assignments",
+            "locations",
+            "preview",
+            "describe",
+        ],
+        params: &[
+            (
+                "org_id",
+                "Org ID (19-digit): details, groups, assignments, locations; list / members for the \
+                 whole organization; preview of every change except assign / unassign",
+                false,
+            ),
+            (
+                "workspace_id",
+                "Workspace ID (19-digit): available, and list / members in one workspace; preview \
+                 of assign / unassign",
+                false,
+            ),
+            (
+                "share_id",
+                "Share ID (19-digit): available, and list / members in one share; preview of \
+                 assign / unassign",
+                false,
+            ),
+            (
+                "role_id",
+                "Role ID (from list): details, members, assignments, preview",
+                false,
+            ),
+            (
+                "change",
+                "preview (required): the change to preview, named like the role_manage action \
+                 that applies it — add-members (user_ids), remove-member (user_id), link-group \
+                 (group_id), unlink-group (group_id), delete, assign (level), unassign",
+                false,
+            ),
+            (
+                "user_ids",
+                "preview of add-members: 1 to 1000 user IDs — an array (or comma-separated \
+                 string)",
+                false,
+            ),
+            (
+                "user_id",
+                "list (with org_id): only the roles this person is in; preview of \
+                 remove-member: the one person to take out",
+                false,
+            ),
+            (
+                "group_id",
+                "preview of link-group / unlink-group: the synced group (from groups)",
+                false,
+            ),
+            (
+                "level",
+                "preview of assign: admin, member, guest or view",
+                false,
+            ),
+            (
+                "search",
+                "list (with org_id) / available / groups / locations: part of the name",
+                false,
+            ),
+            (
+                "in_workspace_id",
+                "locations: list this workspace's shares instead of the workspaces",
+                false,
+            ),
+            ("limit", "lists / preview: rows per page (1-500)", false),
+            (
+                "offset",
+                "lists / preview: rows to skip. If a preview page returns a different plan_token, \
+                 start again from offset 0",
+                false,
+            ),
+        ],
+    },
+    ToolDef {
+        name: "role_manage",
+        description: "Organization roles (manage): create and edit roles, and change who is in them and where they are assigned. Actions that change who has access REQUIRE a plan_token, and there is no way around it: first call the role tool's preview with the same inputs, show the person who gains or loses access (and any member limit it would exceed), get their agreement, then call the action here with that plan_token. They are: add-members (org_id, role_id, user_ids), remove-member (org_id, role_id, user_id), link-group / unlink-group (org_id, role_id, group_id), delete (org_id, role_id), assign (workspace_id or share_id, role_id, level; also changes the level), unassign (workspace_id or share_id, role_id). If one is refused as stale_plan, the outcome is no longer the one that was previewed: preview again and show the person the new outcome; never apply a new token without that. Without a plan_token: create (org_id, name, optional description) and update (org_id, role_id, and name and/or description), which change nobody's access. Every action is sent once and never retried; when the outcome is unknown, check with the role tool (list / details / members) before trying again. Every action accepts ONLY the parameters listed for it; any other parameter is refused before anything is sent. Recovery hints in errors name the equivalent `fastio role` command; the matching action of role / role_manage does the same.",
+        actions: &[
+            "create",
+            "update",
+            "delete",
+            "add-members",
+            "remove-member",
+            "link-group",
+            "unlink-group",
+            "assign",
+            "unassign",
+            "describe",
+        ],
+        params: &[
+            (
+                "org_id",
+                "Org ID (19-digit): every action except assign / unassign",
+                false,
+            ),
+            (
+                "workspace_id",
+                "Workspace ID (19-digit): assign / unassign (exactly one of workspace_id / \
+                 share_id)",
+                false,
+            ),
+            (
+                "share_id",
+                "Share ID (19-digit): assign / unassign (exactly one of workspace_id / share_id)",
+                false,
+            ),
+            (
+                "role_id",
+                "Role ID (from the role tool's list): every action except create",
+                false,
+            ),
+            (
+                "plan_token",
+                "Required by delete, add-members, remove-member, link-group, unlink-group, \
+                 assign and unassign: the token the role tool's preview returned for exactly \
+                 this change, after the person has seen its outcome",
+                false,
+            ),
+            (
+                "user_ids",
+                "add-members: the same user IDs as the preview — an array (or comma-separated \
+                 string)",
+                false,
+            ),
+            (
+                "user_id",
+                "remove-member: the one person to take out",
+                false,
+            ),
+            (
+                "group_id",
+                "link-group / unlink-group: the synced group",
+                false,
+            ),
+            ("level", "assign: admin, member, guest or view", false),
+            (
+                "name",
+                "create (required) / update: role name, up to 100 characters",
+                false,
+            ),
+            (
+                "description",
+                "create / update: up to 500 characters; an empty string on update clears it",
                 false,
             ),
         ],
@@ -3810,6 +4000,7 @@ impl ToolRouter {
             "event" => handle_event(&self.state, action, &args).await,
             "watch" => handle_watch(&self.state, action, &args).await,
             "webhook" | "webhook_manage" => handle_webhook(&self.state, name, action, &args).await,
+            "role" | "role_manage" => handle_role(&self.state, name, action, &args).await,
             "dashboard" => handle_dashboard(&self.state, action, &args).await,
             // `how-to` is accepted as an alias for the `howto` tool name so a
             // caller that mirrors the CLI's `how-to` spelling still routes.
@@ -5493,6 +5684,7 @@ async fn handle_org(
         "delete" => handle_org_delete(state, args).await,
         // `billing-info` is the hidden back-compat alias for `billing-details`.
         "billing-details" | "billing-info" => handle_org_billing_details(state, args).await,
+        "billing-payment-method" => handle_org_billing_payment_method(state, args).await,
         "billing-plans" => handle_org_billing_plans(state, args).await,
         "billing-usage" => handle_org_billing_usage(state, args).await,
         "billing-meters" => handle_org_billing_meters(state, args).await,
@@ -5516,10 +5708,6 @@ async fn handle_org(
         "invitations-list" => handle_org_invitations_list(state, args).await,
         "invitations-update" => handle_org_invitations_update(state, args).await,
         "invitations-delete" => handle_org_invitations_delete(state, args).await,
-        "transfer-token-create" => handle_org_transfer_token_create(state, args).await,
-        "transfer-token-list" => handle_org_transfer_token_list(state, args).await,
-        "transfer-token-delete" => handle_org_transfer_token_delete(state, args).await,
-        "transfer-claim" => handle_org_transfer_claim(state, args).await,
         "discover-all" => handle_org_discover_all(state, args).await,
         "discover-check-domain" => handle_org_discover_check_domain(state, args).await,
         "discover-external" => handle_org_discover_external(state, args).await,
@@ -5671,6 +5859,21 @@ async fn handle_org_billing_details(
         Err(e) => return Ok(e),
     };
     match api::org::get_billing_details(&client, org_id).await {
+        Ok(v) => Ok(success_json(&v)),
+        Err(e) => Ok(billing_err_to_result(&e)),
+    }
+}
+
+async fn handle_org_billing_payment_method(
+    state: &McpState,
+    args: &Map<String, Value>,
+) -> Result<CallToolResult, McpError> {
+    let client = state.client().read().await;
+    let org_id = match required_str(args, "org_id") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    match api::org::get_payment_method(&client, org_id).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(billing_err_to_result(&e)),
     }
@@ -6139,70 +6342,6 @@ async fn handle_org_invitations_delete(
     };
     match api::org::delete_invitation(&client, org_id, inv_id).await {
         Ok(_) => Ok(success_json(&json!({ "status": "deleted" }))),
-        Err(e) => Ok(cli_err_to_result(&e)),
-    }
-}
-
-async fn handle_org_transfer_token_create(
-    state: &McpState,
-    args: &Map<String, Value>,
-) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
-    let org_id = match required_str(args, "org_id") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    match api::org::transfer_token_create(&client, org_id).await {
-        Ok(v) => Ok(success_json(&v)),
-        Err(e) => Ok(cli_err_to_result(&e)),
-    }
-}
-
-async fn handle_org_transfer_token_list(
-    state: &McpState,
-    args: &Map<String, Value>,
-) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
-    let org_id = match required_str(args, "org_id") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    match api::org::transfer_token_list(&client, org_id, None, None).await {
-        Ok(v) => Ok(success_json(&v)),
-        Err(e) => Ok(cli_err_to_result(&e)),
-    }
-}
-
-async fn handle_org_transfer_token_delete(
-    state: &McpState,
-    args: &Map<String, Value>,
-) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
-    let org_id = match required_str(args, "org_id") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    let tok_id = match required_str(args, "token_id") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    match api::org::transfer_token_delete(&client, org_id, tok_id).await {
-        Ok(_) => Ok(success_json(&json!({ "status": "deleted" }))),
-        Err(e) => Ok(cli_err_to_result(&e)),
-    }
-}
-
-async fn handle_org_transfer_claim(
-    state: &McpState,
-    args: &Map<String, Value>,
-) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
-    let token = match required_str(args, "token") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    match api::org::transfer_claim(&client, token).await {
-        Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -7329,6 +7468,7 @@ async fn handle_files(
         "read" => handle_files_read(state, args).await,
         "content" => handle_files_content(state, args).await,
         "content-many" => handle_files_content_many(state, args).await,
+        "count" => handle_files_count(state, args).await,
         _ => Ok(error_text(&format!("Unknown files action: {action}"))),
     }
 }
@@ -8410,6 +8550,82 @@ async fn handle_files_content(
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
+}
+
+/// Longest wait inside one `files action=count` call, well under the time MCP
+/// clients commonly allow a tool call.
+const MCP_COUNT_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// `files action=count` — count everything below a folder.
+async fn handle_files_count(
+    state: &McpState,
+    args: &Map<String, Value>,
+) -> Result<CallToolResult, McpError> {
+    use api::export::PollOutcome;
+
+    // A detached copy: the wait below must not hold the shared client lock.
+    let client = state.client().read().await.detached();
+    let (context_type, context_id) = match resolve_storage_context(args, "files") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let folder = match optional_str_strict(args, "folder") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    // Other actions name their target `node_id`. Counting the root instead
+    // would be a wrong answer that looks right.
+    let node_id = match optional_str_strict(args, "node_id") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    if folder.is_some() && node_id.is_some() && folder != node_id {
+        return Ok(error_text(
+            "count takes one folder: send folder or node_id, not both",
+        ));
+    }
+    let outcome = api::storage::poll_folder_count(
+        &client,
+        context_type,
+        context_id,
+        folder.or(node_id).unwrap_or("root"),
+        MCP_COUNT_MAX_WAIT,
+        |_| {},
+    )
+    .await;
+    Ok(match outcome {
+        Ok(PollOutcome::Finished(record) | PollOutcome::DeadlineReached(Some(record))) => {
+            folder_count_result(&record)
+        }
+        Ok(_) => error_text(
+            "the folder count has not answered yet. Call action=count again with the same \
+             arguments.",
+        ),
+        Err(e) => cli_err_to_result(&e),
+    })
+}
+
+/// A folder count record as a tool result. Only a ready count is an answer.
+fn folder_count_result(record: &Value) -> CallToolResult {
+    use api::storage::FolderCountState;
+    let again = api::storage::count_retry_delay(record).map_or_else(String::new, |wait| {
+        format!(" after {} seconds", wait.as_secs())
+    });
+    let note = match api::storage::count_state(record) {
+        FolderCountState::Ready => {
+            api::storage::count_incomplete_note(record).map(|note| format!("{note}."))
+        }
+        FolderCountState::Failed => {
+            return error_text(&format!(
+                "the folder count failed. Call action=count again{again} to start a new one."
+            ));
+        }
+        _ => Some(format!(
+            "still counting: any numbers above are progress, NOT an answer. Call action=count \
+             again with the same arguments{again}."
+        )),
+    };
+    success_json_with_warning(&json!({ "count": record }), note.as_deref())
 }
 
 /// `files action=content-many` — up to ten files scored against one query.
@@ -10645,6 +10861,13 @@ async fn handle_member_add(
     }
 }
 
+/// A removal or leave result, with a warning when access is left.
+fn access_change_result(response: &Value, subject: &str) -> CallToolResult {
+    let note = api::member::remaining_access_note(response, subject)
+        .map(|note| format!("only direct access was removed: {note}."));
+    success_json_with_warning(response, note.as_deref())
+}
+
 async fn handle_member_remove(
     state: &McpState,
     args: &Map<String, Value>,
@@ -10660,7 +10883,10 @@ async fn handle_member_remove(
         Err(e) => return Ok(e),
     };
     match api::member::remove_member(&client, entity_type, entity_id, member_id).await {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => Ok(access_change_result(
+            &v,
+            &format!("member {member_id} still has"),
+        )),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -10684,7 +10910,12 @@ async fn handle_member_update(
         Err(e) => return Ok(e),
     };
     match api::member::update_member_role(&client, entity_type, entity_id, member_id, role).await {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => {
+            let subject = format!("member {member_id} still has");
+            let note =
+                api::member::higher_access_note(&v, role, &subject).map(|note| format!("{note}."));
+            Ok(success_json_with_warning(&v, note.as_deref()))
+        }
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -10740,7 +10971,7 @@ async fn handle_member_leave(
         Err(e) => return Ok(e),
     };
     match api::member::leave(&client, entity_type, entity_id).await {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => Ok(access_change_result(&v, "you still have")),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -12076,7 +12307,7 @@ fn reject_undeclared_watch_args(
 
 /// Refuse any argument `tool`'s `action` does not accept (`allowed`, `None`
 /// for an unknown action), before anything else happens. The rule of
-/// [`reject_undeclared_watch_args`], shared by the webhook tools.
+/// [`reject_undeclared_watch_args`], shared by the webhook and role tools.
 fn reject_undeclared_action_args(
     tool: &str,
     action: &str,
@@ -12545,6 +12776,425 @@ async fn run_watch_request(
             }
         }
     }
+}
+
+// ─── role / role_manage ──────────────────────────────────────────────────────
+
+/// The `role` tool's actions, for the unknown-action refusal.
+const ROLE_READ_ACTIONS: &str =
+    "list, available, details, members, groups, assignments, locations, preview, describe";
+/// The `role_manage` tool's actions, for the unknown-action refusal.
+const ROLE_MANAGE_ACTIONS: &str = "create, update, delete, add-members, remove-member, link-group, \
+     unlink-group, assign, unassign, describe";
+/// What a preview tells the agent to do with it.
+const ROLE_PREVIEW_NEXT: &str = "PREVIEW ONLY: nothing has been changed. Show this outcome to the \
+     person and get their agreement, then call role_manage with the same inputs and this \
+     plan_token.";
+
+/// The inputs of one access change besides its scope and role, by action name.
+/// `None` when `change` is not one.
+fn role_change_params(change: &str) -> Option<&'static [&'static str]> {
+    Some(match change {
+        "add-members" => &["org_id", "role_id", "user_ids"],
+        "remove-member" => &["org_id", "role_id", "user_id"],
+        "link-group" | "unlink-group" => &["org_id", "role_id", "group_id"],
+        "delete" => &["org_id", "role_id"],
+        "assign" => &["workspace_id", "share_id", "role_id", "level"],
+        "unassign" => &["workspace_id", "share_id", "role_id"],
+        _ => return None,
+    })
+}
+
+/// The per-action argument allowlist of the role tools (besides `action`).
+/// For a preview, `change` decides which inputs belong to it.
+fn role_action_params(tool: &str, action: &str, change: Option<&str>) -> Option<Vec<&'static str>> {
+    let params: &[&str] = match (tool, action) {
+        ("role", "list") => &[
+            "org_id",
+            "workspace_id",
+            "share_id",
+            "search",
+            "user_id",
+            "limit",
+            "offset",
+        ],
+        ("role", "available") => &["workspace_id", "share_id", "search", "limit", "offset"],
+        ("role", "details") => &["org_id", "role_id"],
+        ("role", "members") => &[
+            "org_id",
+            "workspace_id",
+            "share_id",
+            "role_id",
+            "limit",
+            "offset",
+        ],
+        ("role", "groups") => &["org_id", "search", "limit", "offset"],
+        ("role", "assignments") => &["org_id", "role_id", "limit", "offset"],
+        ("role", "locations") => &["org_id", "in_workspace_id", "search", "limit", "offset"],
+        ("role", "preview") => {
+            let mut params = vec!["change", "limit", "offset"];
+            params.extend(role_change_params(change?)?);
+            return Some(params);
+        }
+        ("role_manage", "create") => &["org_id", "name", "description"],
+        ("role_manage", "update") => &["org_id", "role_id", "name", "description"],
+        ("role_manage", change) => {
+            let mut params = vec!["plan_token"];
+            params.extend(role_change_params(change)?);
+            return Some(params);
+        }
+        _ => return None,
+    };
+    Some(params.to_vec())
+}
+
+/// The string arguments of a role tool call, read and trimmed once so the
+/// borrowed api types can point into them.
+struct RoleArgs {
+    org_id: Option<String>,
+    workspace_id: Option<String>,
+    share_id: Option<String>,
+    in_workspace_id: Option<String>,
+    role_id: Option<String>,
+    user_id: Option<String>,
+    user_ids: Vec<String>,
+    group_id: Option<String>,
+    level: Option<String>,
+    search: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    plan_token: Option<String>,
+    page: api::watch::Page,
+}
+
+impl RoleArgs {
+    fn read(args: &Map<String, Value>) -> Result<Self, CallToolResult> {
+        let text = |key: &str| watch_str_arg(args, key);
+        Ok(Self {
+            org_id: watch_profile_arg(args, "org_id")?,
+            workspace_id: watch_profile_arg(args, "workspace_id")?,
+            share_id: watch_profile_arg(args, "share_id")?,
+            in_workspace_id: watch_profile_arg(args, "in_workspace_id")?,
+            role_id: text("role_id")?,
+            user_id: watch_profile_arg(args, "user_id")?,
+            user_ids: webhook_list_arg(args, "user_ids")?.unwrap_or_default(),
+            group_id: text("group_id")?,
+            level: text("level")?,
+            search: text("search")?,
+            name: text("name")?,
+            description: text("description")?,
+            plan_token: text("plan_token")?,
+            page: api::watch::Page {
+                limit: optional_u32_strict(args, "limit")?,
+                offset: optional_u32_strict(args, "offset")?,
+            },
+        })
+    }
+
+    /// The scope: exactly one of the scope ids the action accepts.
+    fn scope(&self) -> Result<api::event::ChangeScope<'_>, CallToolResult> {
+        use api::event::ChangeScope;
+        match (&self.org_id, &self.workspace_id, &self.share_id) {
+            (Some(id), None, None) => Ok(ChangeScope::Org(id)),
+            (None, Some(id), None) => Ok(ChangeScope::Workspace(id)),
+            (None, None, Some(id)) => Ok(ChangeScope::Share(id)),
+            _ => Err(error_text(
+                "pass exactly one scope: org_id, workspace_id or share_id, whichever this action \
+                 accepts",
+            )),
+        }
+    }
+
+    /// The access change `change` names, validated.
+    fn change(&self, change: &str) -> Result<api::role::RoleChange<'_>, CallToolResult> {
+        use api::role::{RoleAction, RoleChange};
+        let action = match change {
+            "add-members" => RoleAction::AddMembers(&self.user_ids),
+            "remove-member" => {
+                RoleAction::RemoveMember(role_required(self.user_id.as_ref(), "user_id")?)
+            }
+            "link-group" => {
+                RoleAction::LinkGroup(role_required(self.group_id.as_ref(), "group_id")?)
+            }
+            "unlink-group" => {
+                RoleAction::UnlinkGroup(role_required(self.group_id.as_ref(), "group_id")?)
+            }
+            "delete" => RoleAction::Delete,
+            "assign" => RoleAction::Assign(role_required(self.level.as_ref(), "level")?),
+            "unassign" => RoleAction::Unassign,
+            other => return Err(error_text(&format!("Unknown role change: {other}"))),
+        };
+        let role_id = role_required(self.role_id.as_ref(), "role_id")?;
+        RoleChange::new(self.scope()?, role_id, action).map_err(|e| watch_invalid(&e))
+    }
+
+    /// The list `action` names, validated with its page.
+    fn list(&self, action: &str) -> Result<api::role::RoleList<'_>, CallToolResult> {
+        use api::role::RoleList;
+        let search = self.search.as_deref();
+        let list = match action {
+            "list" => RoleList::Roles {
+                scope: self.scope()?,
+                search,
+                user_id: self.user_id.as_deref(),
+            },
+            "available" => RoleList::Available {
+                scope: self.scope()?,
+                search,
+            },
+            "members" => RoleList::Members {
+                scope: self.scope()?,
+                role_id: role_required(self.role_id.as_ref(), "role_id")?,
+            },
+            "groups" => RoleList::Groups {
+                org_id: role_required(self.org_id.as_ref(), "org_id")?,
+                search,
+            },
+            "assignments" => RoleList::Assignments {
+                org_id: role_required(self.org_id.as_ref(), "org_id")?,
+                role_id: role_required(self.role_id.as_ref(), "role_id")?,
+            },
+            "locations" => RoleList::Locations {
+                org_id: role_required(self.org_id.as_ref(), "org_id")?,
+                workspace_id: self.in_workspace_id.as_deref(),
+                search,
+            },
+            other => return Err(error_text(&format!("Unknown role action: {other}"))),
+        };
+        list.request(self.page).map_err(|e| watch_invalid(&e))?;
+        Ok(list)
+    }
+}
+
+fn role_required<'a>(value: Option<&'a String>, key: &str) -> Result<&'a str, CallToolResult> {
+    value
+        .map(String::as_str)
+        .ok_or_else(|| error_text(&format!("Missing required parameter: {key}")))
+}
+
+/// A refused role call as text, with its hint.
+fn role_refused(failed: &str, err: fastio_cli::error::CliError) -> CallToolResult {
+    let err = api::role::map_role_error(err);
+    match err.suggestion() {
+        Some(hint) => error_text(&format!("{failed}: {err} ({hint})")),
+        None => error_text(&format!("{failed}: {err}")),
+    }
+}
+
+/// A failed role write: when its outcome is unknown, how to find out (and no
+/// hint, which could say to simply retry); else the refusal.
+fn role_write_failed(
+    err: fastio_cli::error::CliError,
+    failed: &str,
+    what: &str,
+    check: &crate::commands::role::Shown,
+) -> CallToolResult {
+    use crate::commands::role::{outcome_unknown, outcome_unknown_message};
+    if outcome_unknown(&err) {
+        return error_text(&format!(
+            "{}. Cause: {err}",
+            outcome_unknown_message(what, check)
+        ));
+    }
+    role_refused(failed, err)
+}
+
+/// `command` with the profile and API base this server uses, so it checks the
+/// same place.
+fn role_check(
+    state: &McpState,
+    command: &crate::commands::role::ShownCommand,
+) -> crate::commands::role::Shown {
+    let origin = crate::commands::role::Origin {
+        profile_name: state.profile_name(),
+        api_base: state.api_base(),
+        config_dir: state.config_dir(),
+        credential_given: state.credential_given(),
+    };
+    crate::commands::role::in_context(&origin, command)
+}
+
+/// The role of a response, or the error that `what` could not be confirmed.
+fn role_result(
+    response: &Value,
+    what: &str,
+    check: &crate::commands::role::Shown,
+) -> CallToolResult {
+    if !crate::commands::webhook::has_wrapper(response, api::role::ROLE_KEY) {
+        return error_text(&crate::commands::role::unconfirmed_message(what, check));
+    }
+    webhook_wrapped_result(response, api::role::ROLE_KEY, None, what, &check.command)
+}
+
+/// The role tools (`role`, read-only; `role_manage`).
+///
+/// As for `webhook`: every argument is checked against the action's allowlist
+/// and validated BEFORE authentication or any request, and the client lock is
+/// released before any request. Every write that changes who has access needs
+/// the `plan_token` of a preview; nothing here previews and applies in one
+/// call.
+async fn handle_role(
+    state: &McpState,
+    tool: &str,
+    action: &str,
+    args: &Map<String, Value>,
+) -> Result<CallToolResult, McpError> {
+    Ok(run_role_call(state, tool, action, args)
+        .await
+        .unwrap_or_else(|refused| refused))
+}
+
+async fn run_role_call(
+    state: &McpState,
+    tool: &str,
+    action: &str,
+    args: &Map<String, Value>,
+) -> Result<CallToolResult, CallToolResult> {
+    use crate::commands::role as cmd;
+    let change = watch_str_arg(args, "change")?;
+    if (tool, action) == ("role", "preview")
+        && change.as_deref().and_then(role_change_params).is_none()
+    {
+        return Err(error_text(
+            "preview needs change, one of: add-members, remove-member, link-group, unlink-group, \
+             delete, assign, unassign",
+        ));
+    }
+    let actions = if tool == "role" {
+        ROLE_READ_ACTIONS
+    } else {
+        ROLE_MANAGE_ACTIONS
+    };
+    let allowed = role_action_params(tool, action, change.as_deref());
+    reject_undeclared_action_args(tool, action, allowed.as_deref(), actions, args)?;
+    let input = RoleArgs::read(args)?;
+    match (tool, action) {
+        ("role", "details") => {
+            let org_id = role_required(input.org_id.as_ref(), "org_id")?;
+            let role_id = role_required(input.role_id.as_ref(), "role_id")?;
+            api::role::require_role_id(role_id).map_err(|e| watch_invalid(&e))?;
+            let client = role_client(state).await?;
+            let value = api::role::role_details(&client, org_id, role_id)
+                .await
+                .map_err(|e| role_refused("failed to get the role", e))?;
+            let check = role_check(
+                state,
+                &cmd::list_command(api::event::ChangeScope::Org(org_id)),
+            );
+            Ok(role_result(&value, "the role", &check))
+        }
+        ("role", "preview") => {
+            let change = input.change(change.as_deref().unwrap_or_default())?;
+            run_role_preview(state, &change, input.page).await
+        }
+        ("role", _) => {
+            let list = input.list(action)?;
+            let client = role_client(state).await?;
+            let value = api::role::role_list(&client, &list, input.page)
+                .await
+                .map_err(|e| role_refused(&format!("failed to read role {action}"), e))?;
+            Ok(webhook_payload(&value).map_or_else(|e| e, |v| success_json(&Value::Object(v))))
+        }
+        (_, "create" | "update") => run_role_edit(state, action, &input).await,
+        (_, name) => {
+            let change = input.change(name)?;
+            let Some(token) = input.plan_token.as_deref().filter(|t| !t.is_empty()) else {
+                return Err(error_text(&format!(
+                    "Missing required parameter: plan_token. {name} changes who has access: call \
+                     the role tool's preview with change {name} and the same inputs, show the \
+                     outcome to the person, then call {name} with the plan_token it returned. \
+                     Nothing was sent."
+                )));
+            };
+            let client = role_client(state).await?;
+            api::role::role_apply(&client, &change, token)
+                .await
+                .map_err(|e| {
+                    let check = role_check(state, &cmd::check_command(&change));
+                    role_write_failed(e, &format!("failed to apply {name}"), "the change", &check)
+                })?;
+            Ok(success_json(&Value::Object(cmd::applied_record(&change))))
+        }
+    }
+}
+
+/// An authenticated client that does not hold the state lock.
+async fn role_client(state: &McpState) -> Result<fastio_cli::client::ApiClient, CallToolResult> {
+    require_auth(state).await?;
+    Ok(state.client().read().await.detached())
+}
+
+/// `preview`: the outcome in words first, then the response.
+async fn run_role_preview(
+    state: &McpState,
+    change: &api::role::RoleChange<'_>,
+    page: api::watch::Page,
+) -> Result<CallToolResult, CallToolResult> {
+    use crate::commands::role::{checked_preview, exceeds_limit_text, outcome_text};
+    if page
+        .limit
+        .is_some_and(|l| !(1..=api::role::PAGE_MAX_LIMIT).contains(&l))
+    {
+        return Err(error_text(&format!(
+            "limit must be between 1 and {}",
+            api::role::PAGE_MAX_LIMIT
+        )));
+    }
+    let client = role_client(state).await?;
+    let value = api::role::role_preview(&client, change, page)
+        .await
+        .map_err(|e| role_refused("failed to preview the change", e))?;
+    let preview = checked_preview(value).map_err(|e| error_text(&e.to_string()))?;
+    let next = if preview.exceeds_limit {
+        format!(
+            "PREVIEW ONLY: nothing has been changed. This cannot be applied: {} Tell the person.",
+            exceeds_limit_text(&preview.response)
+        )
+    } else {
+        ROLE_PREVIEW_NEXT.to_owned()
+    };
+    let mut out = Map::new();
+    out.insert("next_step".to_owned(), json!(next));
+    out.insert(
+        "summary".to_owned(),
+        json!(outcome_text(change, &preview.response).replace('\n', " ")),
+    );
+    out.extend(webhook_payload(&preview.response)?);
+    Ok(success_json(&Value::Object(out)))
+}
+
+/// `create` / `update`: they change nobody's access, so no preview.
+async fn run_role_edit(
+    state: &McpState,
+    action: &str,
+    input: &RoleArgs,
+) -> Result<CallToolResult, CallToolResult> {
+    use crate::commands::role as cmd;
+    let org_id = role_required(input.org_id.as_ref(), "org_id")?;
+    let description = input.description.as_deref();
+    if action == "create" {
+        let name = role_required(input.name.as_ref(), "name")?;
+        api::role::role_form(Some(name), description).map_err(|e| watch_invalid(&e))?;
+        let check = role_check(
+            state,
+            &cmd::list_command(api::event::ChangeScope::Org(org_id)),
+        );
+        let client = role_client(state).await?;
+        let value = api::role::role_create(&client, org_id, name, description)
+            .await
+            .map_err(|e| role_write_failed(e, "failed to create the role", "the role", &check))?;
+        return Ok(role_result(&value, "the new role", &check));
+    }
+    let role_id = role_required(input.role_id.as_ref(), "role_id")?;
+    api::role::require_role_id(role_id).map_err(|e| watch_invalid(&e))?;
+    let name = input.name.as_deref();
+    api::role::role_form(name, description).map_err(|e| watch_invalid(&e))?;
+    let check = role_check(state, &cmd::details_command(org_id, role_id));
+    let client = role_client(state).await?;
+    let value = api::role::role_update(&client, org_id, role_id, name, description)
+        .await
+        .map_err(|e| role_write_failed(e, "failed to update the role", "the update", &check))?;
+    Ok(role_result(&value, "the update", &check))
 }
 
 // ─── webhook / webhook_manage ────────────────────────────────────────────────
@@ -18144,6 +18794,246 @@ mod ripley_tool_tests {
         );
     }
 
+    /// `count` reads the documented route and takes the folder under either
+    /// name, so a `node_id` never silently becomes a count of the root.
+    #[tokio::test]
+    async fn files_count_reads_the_folder_it_was_given() {
+        const READY: &[u8] = br#"{"result":true,"count":{"state":"ready","folder_id":"f1","counts":{"files":5,"folders":1,"notes":0,"links":0,"total":6},"complete":true,"incomplete_reason":null}}"#;
+        for (extra, path) in [
+            (
+                vec![("workspace_id", "w1"), ("folder", "f1")],
+                "/workspace/w1/storage/f1/count/",
+            ),
+            (
+                vec![("share_id", "s1"), ("node_id", "f1")],
+                "/share/s1/storage/f1/count/",
+            ),
+            (
+                vec![("workspace_id", "w1")],
+                "/workspace/w1/storage/root/count/",
+            ),
+        ] {
+            let (router, captured) = router_answering(READY).await;
+            let mut args = Map::new();
+            args.insert("action".to_owned(), json!("count"));
+            for (key, value) in extra {
+                args.insert(key.to_owned(), json!(value));
+            }
+            let res = router.call_tool("files", args).await.expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert!(text.contains("ready") && text.contains('6'), "{text}");
+            assert!(!text.contains("warning:"), "{text}");
+            let request = captured.lock().expect("capture lock").clone();
+            assert!(
+                request.starts_with(&format!("GET {path} ")),
+                "want {path}, got {request}"
+            );
+        }
+
+        let router = authed_router().await;
+        let mut args = Map::new();
+        for (key, value) in [
+            ("action", "count"),
+            ("workspace_id", "w1"),
+            ("folder", "f1"),
+            ("node_id", "f2"),
+        ] {
+            args.insert(key.to_owned(), json!(value));
+        }
+        let text = result_to_string(&router.call_tool("files", args).await.expect("call_tool ok"));
+        assert!(text.contains("one folder"), "{text}");
+    }
+
+    /// A busy count is reported from the first response, with the wait it
+    /// names. The stub answers once, so a second request would lose both.
+    #[tokio::test]
+    async fn files_count_reports_a_busy_server_from_one_request() {
+        const BUSY: &[u8] = br#"{"result":false,"error":{"code":140111,"text":"Too many counts are running.","params":{"reason":"count_capacity","retry_after_seconds":30}}}"#;
+        let (router, _) = router_answering_status("HTTP/1.1 503 Service Unavailable", BUSY).await;
+        let mut args = Map::new();
+        args.insert("action".to_owned(), json!("count"));
+        args.insert("workspace_id".to_owned(), json!("w1"));
+        let res = router.call_tool("files", args).await.expect("call_tool ok");
+        assert_eq!(res.is_error, Some(true));
+        let text = result_to_string(&res);
+        assert!(text.contains("Too many counts are running"), "{text}");
+        assert!(text.contains("retry_after_seconds: 30"), "{text}");
+    }
+
+    #[test]
+    fn folder_count_results_say_what_is_not_an_answer() {
+        use super::folder_count_result;
+
+        let counting = folder_count_result(&json!({
+            "state": "counting", "folder_id": "root",
+            "progress": {"files": 7, "folders": 1, "notes": 0, "links": 0, "total": 8},
+            "retry_after_seconds": 4
+        }));
+        assert_ne!(counting.is_error, Some(true));
+        let text = result_to_string(&counting);
+        assert!(text.contains("NOT an answer"), "{text}");
+        assert!(
+            text.contains("again with the same arguments after 4 seconds"),
+            "{text}"
+        );
+
+        let partial = result_to_string(&folder_count_result(&json!({
+            "state": "ready", "folder_id": "root",
+            "counts": {"files": 7, "folders": 1, "notes": 0, "links": 0, "total": 8},
+            "complete": false, "incomplete_reason": "depth_limit"
+        })));
+        assert!(
+            partial.contains("incomplete") && partial.contains("at least 7 files"),
+            "{partial}"
+        );
+
+        let failed = folder_count_result(&json!({"state": "failed", "retry_after_seconds": 30}));
+        assert_eq!(failed.is_error, Some(true));
+    }
+
+    /// A role name cannot pass for a second role in a warning, also once the
+    /// result is rendered as markdown (which would drop an escape).
+    #[tokio::test]
+    async fn a_role_name_in_a_warning_stays_one_entry() {
+        const LEFT: &[u8] = br#"{"result":true,"permissions":"member","via_roles":[{"id":"r1","name":"A\" (r9, admin), \u201cB","permissions":"member"}]}"#;
+        let (router, _) = router_answering(LEFT).await;
+        let args = watch_args(
+            "leave",
+            &[("entity_type", json!("share")), ("entity_id", json!("s1"))],
+        );
+        let text = result_to_string(&router.call_tool("member", args).await.expect("ok"));
+        // The helper serializes the result as JSON.
+        let text = text.replace("\\\"", "\"");
+        let warning = text.split("warning:").nth(1).expect("a warning");
+        let warning = warning.split(" To end it").next().unwrap_or_default();
+        assert!(
+            warning.contains("the role \"A' (r9, admin), 'B\" (r1, member)"),
+            "{warning}"
+        );
+        assert_eq!(warning.matches('"').count(), 2, "{warning}");
+    }
+
+    /// The command to check with keeps the server's password to itself and
+    /// says when a credential is needed.
+    #[tokio::test]
+    async fn role_check_commands_name_no_secret() {
+        for given in [true, false] {
+            let addr = {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let _ = sock.read(&mut [0u8; 8192]).await;
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 502 X\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+                            .await;
+                    }
+                });
+                addr
+            };
+            let state = Arc::new(McpState::new_unauthenticated_for_test(&format!(
+                "http://user:hunter2@{addr}"
+            )));
+            state.set_token("test-token".to_owned()).await;
+            if given {
+                state.mark_credential_given();
+            }
+            let router = ToolRouter::new_for_tests(state);
+            let args = watch_args("create", &[("org_id", json!(WS_ID)), ("name", json!("D"))]);
+            let text = result_to_string(&router.call_tool("role_manage", args).await.expect("ok"));
+            assert!(text.contains("outcome is unknown"), "{text}");
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(!text.contains("test-token"), "{text}");
+            assert!(
+                text.contains(&format!("`fastio --api-base=http://{addr} role list")),
+                "{text}"
+            );
+            assert!(text.contains("use the original one"), "{text}");
+            assert_eq!(
+                text.contains("given with --token, FASTIO_TOKEN or FASTIO_API_KEY"),
+                given,
+                "{text}"
+            );
+        }
+    }
+
+    /// An update a role keeps ineffective says so.
+    #[tokio::test]
+    async fn member_update_warns_when_a_role_keeps_the_level_higher() {
+        const AFTER: &[u8] = br#"{"result":true,"permissions":"member","direct_permission":"view","via_roles":[{"id":"r1","name":"Editors","permissions":"member"}]}"#;
+        for (role, warns) in [("view", true), ("member", false)] {
+            let (router, _) = router_answering(AFTER).await;
+            let args = watch_args(
+                "update",
+                &[
+                    ("entity_type", json!("workspace")),
+                    ("entity_id", json!("w1")),
+                    ("member_id", json!("u1")),
+                    ("role", json!(role)),
+                ],
+            );
+            let text = result_to_string(&router.call_tool("member", args).await.expect("ok"));
+            assert_eq!(text.contains("still has `member` access"), warns, "{text}");
+        }
+    }
+
+    /// `remove` and `leave` relay the access that is left and warn about it; a
+    /// response without the fields says nothing about access.
+    #[tokio::test]
+    async fn member_removal_reports_the_access_that_is_left() {
+        const LEFT: &[u8] = br#"{"result":true,"permissions":"member","direct_permission":null,"via_roles":[{"id":"r1","name":"Editors","permissions":"member"}]}"#;
+        const NONE: &[u8] =
+            br#"{"result":true,"permissions":null,"direct_permission":null,"via_roles":[]}"#;
+        const SILENT: &[u8] = br#"{"result":true}"#;
+        for (action, subject) in [
+            ("remove", "member u1 still has"),
+            ("leave", "you still have"),
+        ] {
+            for body in [LEFT, NONE, SILENT] {
+                let (router, _) = router_answering(body).await;
+                let mut args = Map::new();
+                for (key, value) in [
+                    ("action", action),
+                    ("entity_type", "share"),
+                    ("entity_id", "s1"),
+                    ("member_id", "u1"),
+                ] {
+                    args.insert(key.to_owned(), json!(value));
+                }
+                let res = router
+                    .call_tool("member", args)
+                    .await
+                    .expect("call_tool ok");
+                let text = result_to_string(&res);
+                if body == LEFT {
+                    assert!(text.contains(subject) && text.contains("Editors"), "{text}");
+                } else {
+                    assert!(!text.contains("warning:"), "{text}");
+                }
+                assert_eq!(text.contains("permission"), body != SILENT, "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn billing_payment_method_only_reads() {
+        const CARD: &[u8] = br#"{"result":true,"payment_method":{"type":"card","last4":"4242"},"can_replace":false,"reason":"payment_due"}"#;
+        let (router, captured) = router_answering(CARD).await;
+        let mut args = Map::new();
+        args.insert("action".to_owned(), json!("billing-payment-method"));
+        args.insert("org_id".to_owned(), json!("o1"));
+        let res = router.call_tool("org", args).await.expect("call_tool ok");
+        assert!(result_to_string(&res).contains("payment_due"));
+        let request = captured.lock().expect("capture lock").clone();
+        assert!(
+            request.starts_with("GET /org/o1/billing/payment-method/ "),
+            "{request}"
+        );
+    }
+
     /// A bad VALUE is rejected by the shared `ContentReadParams::validate`, not
     /// by a second MCP-only rule, and the wire parameter is named in the
     /// message so an agent knows which argument to change.
@@ -21551,6 +22441,7 @@ mod ripley_tool_tests {
             .expect("org tool registered");
         for required in [
             "billing-details",
+            "billing-payment-method",
             "billing-usage",
             "billing-subscribe",
             "billing-reactivate",
@@ -27982,7 +28873,7 @@ mod ripley_tool_tests {
         assert_eq!(manage_ann.destructive_hint, Some(true));
         // No other tool gained annotations.
         for tool in &tools {
-            if !tool.name.starts_with("webhook") {
+            if !tool.name.starts_with("webhook") && !tool.name.starts_with("role") {
                 assert!(tool.annotations.is_none(), "{}", tool.name);
             }
         }
@@ -28008,9 +28899,9 @@ mod ripley_tool_tests {
     }
 
     /// The default server (cloud import and e-signatures off, as shipped)
-    /// advertises the previous tools plus exactly the two webhook tools.
+    /// advertises exactly these tools.
     #[test]
-    fn default_surface_adds_exactly_the_two_webhook_tools() {
+    fn default_surface_is_exactly_the_documented_tools() {
         let router = ToolRouter::new_with_filter(
             Arc::new(McpState::new_unauthenticated_for_test(
                 "https://api.fast.io/current",
@@ -28048,9 +28939,438 @@ mod ripley_tool_tests {
             "howto",
             "webhook",
             "webhook_manage",
+            "role",
+            "role_manage",
         ];
         want.sort_unstable();
         assert_eq!(names, want);
+    }
+
+    const ROLE_USER: &str = "3000000000000000003";
+
+    /// Every access change: its name, its inputs, the preview form (sorted)
+    /// and the write it must send with token `tok` (request line start, sorted
+    /// form).
+    #[allow(clippy::type_complexity)]
+    fn every_role_change() -> Vec<(
+        &'static str,
+        Vec<(&'static str, Value)>,
+        &'static str,
+        String,
+        &'static str,
+    )> {
+        let org = || ("org_id", json!(WS_ID));
+        let role = || ("role_id", json!("r1"));
+        let base = format!("/org/{WS_ID}/roles/r1/");
+        vec![
+            (
+                "add-members",
+                vec![org(), role(), ("user_ids", json!([ROLE_USER, WS_ID]))],
+                "action=add_members&user_ids=U%2CW",
+                format!("POST {base}members/ "),
+                "plan_token=tok&user_ids=U%2CW",
+            ),
+            (
+                "remove-member",
+                vec![org(), role(), ("user_id", json!(ROLE_USER))],
+                "action=remove_members&user_ids=U",
+                format!("DELETE {base}members/{ROLE_USER}/?plan_token=tok "),
+                "",
+            ),
+            (
+                "link-group",
+                vec![org(), role(), ("group_id", json!("g1"))],
+                "action=link_group&group_id=g1",
+                format!("POST {base}group/ "),
+                "group_id=g1&plan_token=tok",
+            ),
+            (
+                "unlink-group",
+                vec![org(), role(), ("group_id", json!("g1"))],
+                "action=unlink_group&group_id=g1",
+                format!("DELETE {base}group/?"),
+                "",
+            ),
+            (
+                "delete",
+                vec![org(), role()],
+                "action=delete",
+                format!("DELETE {base}?plan_token=tok "),
+                "",
+            ),
+            (
+                "assign",
+                vec![
+                    ("workspace_id", json!(WS_ID)),
+                    role(),
+                    ("level", json!("guest")),
+                ],
+                "level=guest",
+                format!("POST /workspace/{WS_ID}/roles/r1/ "),
+                "level=guest&plan_token=tok",
+            ),
+            (
+                "unassign",
+                vec![("share_id", json!(WS_ID)), role()],
+                "remove=true",
+                format!("DELETE /share/{WS_ID}/roles/r1/?plan_token=tok "),
+                "",
+            ),
+        ]
+    }
+
+    /// The captured form body, pairs sorted, with the test ids shortened.
+    fn sorted_form(captured: &std::sync::Arc<std::sync::Mutex<String>>) -> String {
+        let request = captured.lock().expect("capture lock").clone();
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let mut pairs: Vec<&str> = body.split('&').collect();
+        pairs.sort_unstable();
+        pairs.join("&").replace(ROLE_USER, "U").replace(WS_ID, "W")
+    }
+
+    #[test]
+    fn role_tools_are_registered_with_allowlists_and_annotations() {
+        let changes: Vec<&str> = every_role_change().iter().map(|c| c.0).collect();
+        for tool in ["role", "role_manage"] {
+            let def = TOOL_DEFS
+                .iter()
+                .find(|d| d.name == tool)
+                .expect("registered");
+            let names: Vec<&str> = def.params.iter().map(|(n, _, _)| *n).collect();
+            for action in def.actions.iter().filter(|a| **a != "describe") {
+                let previews: Vec<Option<&str>> = if *action == "preview" {
+                    changes.iter().copied().map(Some).collect()
+                } else {
+                    vec![None]
+                };
+                for change in previews {
+                    let allowed = super::role_action_params(tool, action, change)
+                        .unwrap_or_else(|| panic!("{tool} {action} has no allowlist"));
+                    for param in allowed {
+                        assert!(names.contains(&param), "{tool} {action}: {param}");
+                    }
+                }
+            }
+            for word in ["starter", "business", "enterprise", "price", "upgrade"] {
+                assert!(!def.description.to_lowercase().contains(word), "{word}");
+            }
+        }
+        let tools = ToolRouter::list_tools_all().tools;
+        let hints = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name.as_ref() == name)
+                .and_then(|t| t.annotations.clone())
+                .expect("annotations")
+        };
+        assert_eq!(hints("role").read_only_hint, Some(true));
+        assert_eq!(hints("role_manage").read_only_hint, Some(false));
+        assert_eq!(hints("role_manage").destructive_hint, Some(true));
+        // The read tool can do nothing that the manage tool does.
+        let role = TOOL_DEFS.iter().find(|d| d.name == "role").expect("role");
+        for change in changes.iter().chain(&["create", "update"]) {
+            assert!(!role.actions.contains(change), "{change}");
+        }
+    }
+
+    /// Each access change previews and applies on its documented routes, and
+    /// without a plan token nothing is sent.
+    #[tokio::test]
+    async fn role_changes_preview_then_apply_and_need_a_token() {
+        const PREVIEW: &[u8] = br#"{"result":true,"plan_token":"TOK9","expires":"2026-12-22 17:00:00 UTC","totals":{"new":1,"raised":0,"lowered":0,"lost":2,"unchanged":0,"people":3},"seat_delta":-1,"exceeds_limit":false,"limits":[],"shares_as_admin":0,"shares_no_longer_admin":4,"people":[],"pagination":{"total":3,"limit":1,"offset":0,"has_more":true}}"#;
+        for (name, inputs, preview_form, write_line, write_form) in every_role_change() {
+            let mut preview_args = watch_args("preview", &inputs);
+            preview_args.insert("change".to_owned(), json!(name));
+            preview_args.insert("limit".to_owned(), json!(1));
+            let (router, captured) = router_answering(PREVIEW).await;
+            let res = router
+                .call_tool("role", preview_args)
+                .await
+                .expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert_ne!(res.is_error, Some(true), "{name}: {text}");
+            let line = request_line(&captured);
+            assert!(line.starts_with("POST "), "{line}");
+            assert!(line.contains("/roles/r1/preview/?limit=1 "), "{line}");
+            assert_eq!(sorted_form(&captured), preview_form, "{name}");
+            for part in [
+                "PREVIEW ONLY",
+                "TOK9",
+                "2 lost",
+                "seats: -1",
+                "the people rows shown do not",
+                "start again from offset 0",
+            ] {
+                assert!(text.contains(part), "{name}: {part}: {text}");
+            }
+
+            let (router, captured) = router_answering(br#"{"result":true}"#).await;
+            for token in [None, Some(json!("")), Some(Value::Null)] {
+                let mut args = watch_args(name, &inputs);
+                if let Some(token) = token {
+                    args.insert("plan_token".to_owned(), token);
+                }
+                let res = router
+                    .call_tool("role_manage", args)
+                    .await
+                    .expect("call_tool ok");
+                assert_eq!(res.is_error, Some(true), "{name}");
+                assert!(result_to_string(&res).contains("plan_token"), "{name}");
+            }
+            assert_eq!(request_line(&captured), "", "{name}: nothing may be sent");
+            let mut args = watch_args(name, &inputs);
+            args.insert("plan_token".to_owned(), json!("tok"));
+            let res = router
+                .call_tool("role_manage", args)
+                .await
+                .expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert_ne!(res.is_error, Some(true), "{name}: {text}");
+            assert!(text.contains("applied"), "{text}");
+            let line = request_line(&captured);
+            assert!(line.starts_with(&write_line), "{write_line}: {line}");
+            if name == "unlink-group" {
+                assert!(line.contains("group_id=g1"), "{line}");
+                assert!(line.contains("plan_token=tok"), "{line}");
+            }
+            assert_eq!(sorted_form(&captured), write_form, "{name}");
+        }
+    }
+
+    /// A preview over a member limit tells the agent it cannot be applied.
+    #[tokio::test]
+    async fn role_preview_over_the_limit_says_it_cannot_be_applied() {
+        const OVER: &[u8] = br#"{"result":true,"plan_token":"TOK9","totals":{},"exceeds_limit":true,"limits":[{"workspace_id":"777","limit":20,"current":19,"after":22}],"people":[]}"#;
+        let (router, _) = router_answering(OVER).await;
+        let args = watch_args(
+            "preview",
+            &[
+                ("workspace_id", json!(WS_ID)),
+                ("role_id", json!("r1")),
+                ("change", json!("assign")),
+                ("level", json!("member")),
+            ],
+        );
+        let text = result_to_string(&router.call_tool("role", args).await.expect("ok"));
+        assert!(text.contains("cannot be applied"), "{text}");
+        assert!(text.contains("22 after, limit 20"), "{text}");
+        assert!(!text.contains("then call role_manage"), "{text}");
+    }
+
+    /// The reads and the two edits reach their routes.
+    #[tokio::test]
+    async fn role_reads_and_edits_dispatch_to_their_routes() {
+        let org = || ("org_id", json!(WS_ID));
+        let role = || ("role_id", json!("r1"));
+        let base = format!("/org/{WS_ID}/roles/");
+        let cases = vec![
+            (
+                "role",
+                watch_args("list", &[org(), ("search", json!("des"))]),
+                format!("GET {base}list/?search=des "),
+            ),
+            (
+                "role",
+                watch_args("available", &[("share_id", json!(WS_ID))]),
+                format!("GET /share/{WS_ID}/roles/available/ "),
+            ),
+            (
+                "role",
+                watch_args("details", &[org(), role()]),
+                format!("GET {base}r1/details/ "),
+            ),
+            (
+                "role",
+                watch_args(
+                    "members",
+                    &[
+                        ("workspace_id", json!(WS_ID)),
+                        role(),
+                        ("limit", json!("500")),
+                    ],
+                ),
+                format!("GET /workspace/{WS_ID}/roles/r1/members/list/?limit=500 "),
+            ),
+            (
+                "role",
+                watch_args("groups", &[org()]),
+                format!("GET {base}groups/list/ "),
+            ),
+            (
+                "role",
+                watch_args("assignments", &[org(), role()]),
+                format!("GET {base}r1/assignments/list/ "),
+            ),
+            (
+                "role",
+                watch_args("locations", &[org()]),
+                format!("GET {base}locations/list/ "),
+            ),
+            (
+                "role",
+                watch_args("locations", &[org(), ("in_workspace_id", json!(WS_ID))]),
+                format!("GET {base}locations/{WS_ID}/shares/list/ "),
+            ),
+            (
+                "role_manage",
+                watch_args("create", &[org(), ("name", json!("Design"))]),
+                format!("POST {base}create/ "),
+            ),
+            (
+                "role_manage",
+                watch_args("update", &[org(), role(), ("description", json!(""))]),
+                format!("POST {base}r1/update/ "),
+            ),
+        ];
+        for (tool, args, want) in cases {
+            let (router, captured) =
+                router_answering(br#"{"result":true,"role":{"id":"r1","name":"Design"}}"#).await;
+            let res = router.call_tool(tool, args).await.expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert_ne!(res.is_error, Some(true), "{want}: {text}");
+            let line = request_line(&captured);
+            assert!(line.starts_with(&want), "want {want:?}, got {line:?}");
+        }
+    }
+
+    /// Bad inputs are refused before any request, each naming its problem.
+    #[tokio::test]
+    async fn role_refusals_send_nothing() {
+        let (router, captured) = router_answering(br#"{"result":true}"#).await;
+        let org = || ("org_id", json!(WS_ID));
+        let role = || ("role_id", json!("r1"));
+        let token = || ("plan_token", json!("t"));
+        let cases = vec![
+            (
+                "role",
+                watch_args("delete", &[org(), role()]),
+                "Unknown role action",
+            ),
+            (
+                "role_manage",
+                watch_args("preview", &[org()]),
+                "Unknown role_manage action",
+            ),
+            (
+                "role",
+                watch_args("preview", &[org(), role()]),
+                "preview needs change",
+            ),
+            (
+                "role",
+                watch_args("preview", &[org(), role(), ("change", json!("nuke"))]),
+                "preview needs change",
+            ),
+            (
+                "role",
+                watch_args(
+                    "preview",
+                    &[
+                        org(),
+                        role(),
+                        ("change", json!("delete")),
+                        ("level", json!("view")),
+                    ],
+                ),
+                "`level` is not accepted",
+            ),
+            (
+                "role",
+                watch_args(
+                    "preview",
+                    &[
+                        org(),
+                        role(),
+                        ("change", json!("delete")),
+                        ("limit", json!(501)),
+                    ],
+                ),
+                "limit must be",
+            ),
+            ("role", watch_args("list", &[]), "exactly one scope"),
+            (
+                "role",
+                watch_args(
+                    "list",
+                    &[("share_id", json!(WS_ID)), ("search", json!("x"))],
+                ),
+                "organization's role list only",
+            ),
+            (
+                "role_manage",
+                watch_args("delete", &[org(), ("role_id", json!("..")), token()]),
+                "role ID must not be",
+            ),
+            (
+                "role_manage",
+                watch_args(
+                    "assign",
+                    &[
+                        ("workspace_id", json!(WS_ID)),
+                        role(),
+                        ("level", json!("owner")),
+                        token(),
+                    ],
+                ),
+                "unknown level",
+            ),
+            (
+                "role_manage",
+                watch_args("add-members", &[org(), role(), token()]),
+                "1 to 1000",
+            ),
+            ("role_manage", watch_args("create", &[org()]), "name"),
+            (
+                "role_manage",
+                watch_args("update", &[org(), role()]),
+                "nothing to update",
+            ),
+        ];
+        for (tool, args, want) in cases {
+            let res = router.call_tool(tool, args).await.expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert_eq!(res.is_error, Some(true), "{want}: {text}");
+            assert!(text.contains(want), "want {want:?}, got {text}");
+        }
+        assert_eq!(request_line(&captured), "");
+    }
+
+    /// A refusal carries its hint and roles; an unknown outcome says how to
+    /// check and gives no other advice.
+    #[tokio::test]
+    async fn role_write_failures_are_explained() {
+        let args = || {
+            watch_args(
+                "delete",
+                &[
+                    ("org_id", json!(WS_ID)),
+                    ("role_id", json!("r1")),
+                    ("plan_token", json!("tok")),
+                ],
+            )
+        };
+        let (router, _) = router_answering_status(
+            "HTTP/1.1 409 Conflict",
+            br#"{"result":false,"error":{"code":1,"text":"Stale.","params":{"reason":"stale_plan"}}}"#,
+        )
+        .await;
+        let text = result_to_string(&router.call_tool("role_manage", args()).await.expect("ok"));
+        assert!(
+            text.contains(fastio_cli::api::role::HINT_STALE_PLAN),
+            "{text}"
+        );
+        let (router, _) = router_answering_status("HTTP/1.1 502 Bad Gateway", b"x").await;
+        let text = result_to_string(&router.call_tool("role_manage", args()).await.expect("ok"));
+        assert!(text.contains("outcome is unknown"), "{text}");
+        assert!(
+            text.contains(&format!(" role list --org {WS_ID}`")),
+            "{text}"
+        );
+        // The command reaches the server this one talks to.
+        assert!(
+            text.contains("`fastio --api-base=http://127.0.0.1:"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

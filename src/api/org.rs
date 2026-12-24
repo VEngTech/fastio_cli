@@ -164,6 +164,25 @@ pub async fn get_billing_details(client: &ApiClient, org_id: &str) -> Result<Val
     client.get(&billing_details_path(org_id)).await
 }
 
+/// Build the path for the payment-method endpoint.
+fn billing_payment_method_path(org_id: &str) -> String {
+    format!(
+        "/org/{}/billing/payment-method/",
+        urlencoding::encode(org_id)
+    )
+}
+
+/// Get the payment method the next charge uses, and whether it can be
+/// replaced now.
+///
+/// `GET /org/{org_id}/billing/payment-method/`
+///
+/// Read only. Replacing the card needs a payment form in a browser, so the
+/// replacement calls have no function here.
+pub async fn get_payment_method(client: &ApiClient, org_id: &str) -> Result<Value, CliError> {
+    client.get(&billing_payment_method_path(org_id)).await
+}
+
 /// List available billing plans.
 ///
 /// `GET /org/billing/plan/list/`
@@ -600,67 +619,6 @@ pub async fn delete_invitation(
     client.delete(&path).await
 }
 
-/// Create a transfer token.
-///
-/// `POST /org/{org_id}/transfer/token/create/`
-pub async fn transfer_token_create(client: &ApiClient, org_id: &str) -> Result<Value, CliError> {
-    let form = HashMap::new();
-    let path = format!(
-        "/org/{}/transfer/token/create/",
-        urlencoding::encode(org_id),
-    );
-    client.post(&path, &form).await
-}
-
-/// List transfer tokens.
-///
-/// `GET /org/{org_id}/transfer/token/list/`
-pub async fn transfer_token_list(
-    client: &ApiClient,
-    org_id: &str,
-    limit: Option<u32>,
-    offset: Option<u32>,
-) -> Result<Value, CliError> {
-    let path = format!("/org/{}/transfer/token/list/", urlencoding::encode(org_id),);
-    let mut params = HashMap::new();
-    if let Some(l) = limit {
-        params.insert("limit".to_owned(), l.to_string());
-    }
-    if let Some(o) = offset {
-        params.insert("offset".to_owned(), o.to_string());
-    }
-    if params.is_empty() {
-        client.get(&path).await
-    } else {
-        client.get_with_params(&path, &params).await
-    }
-}
-
-/// Delete a transfer token.
-///
-/// `DELETE /org/{org_id}/transfer/token/{token_id}/`
-pub async fn transfer_token_delete(
-    client: &ApiClient,
-    org_id: &str,
-    token_id: &str,
-) -> Result<Value, CliError> {
-    let path = format!(
-        "/org/{}/transfer/token/{}/",
-        urlencoding::encode(org_id),
-        urlencoding::encode(token_id),
-    );
-    client.delete(&path).await
-}
-
-/// Claim org ownership via transfer token.
-///
-/// `POST /org/transfer/claim/`
-pub async fn transfer_claim(client: &ApiClient, token: &str) -> Result<Value, CliError> {
-    let mut form = HashMap::new();
-    form.insert("token".to_owned(), token.to_owned());
-    client.post("/org/transfer/claim/", &form).await
-}
-
 /// Discover all organizations.
 ///
 /// `GET /orgs/all/`
@@ -938,7 +896,8 @@ mod tests {
     use super::{
         BillingMetersParams, UpdateOrgParams, billing_credit_usage_path, billing_details_path,
         billing_invoices_path, billing_invoices_query, billing_members_path, billing_meters_path,
-        billing_meters_query, billing_root_path, build_create_workspace_form, update_org_form,
+        billing_meters_query, billing_payment_method_path, billing_root_path,
+        build_create_workspace_form, update_org_form,
     };
     use crate::api::DEEP_INDEXING_FORM_KEY;
     use crate::error::CliError;
@@ -1094,6 +1053,14 @@ mod tests {
     #[test]
     fn billing_details_path_builds() {
         assert_eq!(billing_details_path("19"), "/org/19/billing/details/");
+    }
+
+    #[test]
+    fn billing_payment_method_path_builds() {
+        assert_eq!(
+            billing_payment_method_path("1/9"),
+            "/org/1%2F9/billing/payment-method/"
+        );
     }
 
     #[test]

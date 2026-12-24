@@ -13,6 +13,7 @@ pub mod tools;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -77,6 +78,11 @@ pub struct McpState {
     profile_name: String,
     /// The config directory the server was started with.
     config_dir: PathBuf,
+    /// Whether the credential was given for the process instead of stored in
+    /// the profile ([`crate::commands::credential_given`]). A sign-in during
+    /// the session does not end that: a command run in the same environment
+    /// still prefers the given credential over the profile.
+    credential_given: AtomicBool,
     /// The browser login in flight, if any. Locked only to check, reserve,
     /// take, or cancel — never across network I/O.
     pending_login: tokio::sync::Mutex<Option<PendingLogin>>,
@@ -115,6 +121,12 @@ impl McpState {
     /// The config directory the server was started with.
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    /// Whether the credential was given for the process (`--token` or the
+    /// environment) instead of stored in the profile.
+    pub fn credential_given(&self) -> bool {
+        self.credential_given.load(Ordering::Relaxed)
     }
 
     /// The pending browser-login slot.
@@ -176,9 +188,16 @@ impl McpState {
             // Never the real config dir: a test that saves credentials picks
             // its own directory with `with_login_config`.
             config_dir: std::env::temp_dir().join("fastio-mcp-test-unused-config"),
+            credential_given: AtomicBool::new(false),
             pending_login: tokio::sync::Mutex::new(None),
             login_deadline: loopback::DEFAULT_DEADLINE,
         }
+    }
+
+    /// Mark the credential as given for the process, for unit tests.
+    #[cfg(test)]
+    pub fn mark_credential_given(&self) {
+        self.credential_given.store(true, Ordering::Relaxed);
     }
 
     /// Override the profile, config dir, and login deadline, for unit tests.
@@ -230,6 +249,7 @@ impl FastioMcpServer {
             authenticated: RwLock::new(authenticated),
             profile_name: profile_name.to_owned(),
             config_dir: config_dir.to_owned(),
+            credential_given: AtomicBool::new(crate::commands::credential_given(token_override)),
             pending_login: tokio::sync::Mutex::new(None),
             login_deadline: loopback::DEFAULT_DEADLINE,
         });
@@ -613,6 +633,10 @@ mod tests {
             Some("override-token")
         );
         assert!(*server.state.authenticated.read().await);
+        // A sign-in does not end that: the environment still holds the old one.
+        assert!(server.state.credential_given());
+        server.state.set_token("signed-in".to_owned()).await;
+        assert!(server.state.credential_given());
     }
 
     /// `clear_token` genuinely de-authenticates the live MCP session — it drops

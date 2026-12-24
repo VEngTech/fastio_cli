@@ -3,10 +3,11 @@
 /// Handles organization CRUD, billing, member management, transfer,
 /// and discovery operations.
 use anyhow::{Context, Result};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::CommandContext;
 use fastio_cli::api;
+use fastio_cli::output::OutputFormat;
 
 /// Org subcommand variants.
 #[allow(clippy::large_enum_variant)]
@@ -91,13 +92,6 @@ pub enum OrgCommand {
     },
     /// Invitations subcommands.
     Invitations(OrgInvitationsCommand),
-    /// Transfer token subcommands.
-    TransferToken(OrgTransferTokenCommand),
-    /// Claim org ownership via transfer token.
-    TransferClaim {
-        /// Transfer token string.
-        token: String,
-    },
     /// List org workspaces.
     Workspaces {
         /// Organization ID.
@@ -186,6 +180,11 @@ pub enum DiscoverCommand {
 pub enum BillingCommand {
     /// Get billing details for an org (canonical `details`; `info` alias).
     Details {
+        /// Organization ID.
+        org_id: String,
+    },
+    /// Get the payment method the next charge uses (read only).
+    PaymentMethod {
         /// Organization ID.
         org_id: String,
     },
@@ -351,33 +350,6 @@ pub enum OrgInvitationsCommand {
     },
 }
 
-/// Org transfer token subcommand variants.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum OrgTransferTokenCommand {
-    /// Create a transfer token.
-    Create {
-        /// Organization ID.
-        org_id: String,
-    },
-    /// List transfer tokens.
-    List {
-        /// Organization ID.
-        org_id: String,
-        /// Max results per page.
-        limit: Option<u32>,
-        /// Offset for pagination.
-        offset: Option<u32>,
-    },
-    /// Delete a transfer token.
-    Delete {
-        /// Organization ID.
-        org_id: String,
-        /// Token ID.
-        token_id: String,
-    },
-}
-
 /// Org asset subcommand variants.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -504,8 +476,6 @@ pub async fn execute(command: &OrgCommand, ctx: &CommandContext<'_>) -> Result<(
         OrgCommand::PublicDetails { org_id } => public_details(ctx, org_id).await,
         OrgCommand::Limits { org_id } => limits(ctx, org_id).await,
         OrgCommand::Invitations(cmd) => org_invitations(cmd, ctx).await,
-        OrgCommand::TransferToken(cmd) => org_transfer_token(cmd, ctx).await,
-        OrgCommand::TransferClaim { token } => transfer_claim(ctx, token).await,
         OrgCommand::Workspaces {
             org_id,
             limit,
@@ -659,6 +629,25 @@ async fn billing(cmd: &BillingCommand, ctx: &CommandContext<'_>) -> Result<()> {
                 .context("failed to get billing details")?;
             billing_format::format_details(&mut value);
             ctx.output.render(&value)?;
+        }
+        BillingCommand::PaymentMethod { org_id } => {
+            validate_org_id(org_id)?;
+            let value = api::org::get_payment_method(&client, org_id)
+                .await
+                .context("failed to get the payment method")?;
+            // Table and CSV would take `payment_method` for the whole answer
+            // and drop the fields beside it, so they get one row, with the
+            // card's fields in columns of their own.
+            match value {
+                Value::Object(row)
+                    if matches!(ctx.output.format, OutputFormat::Table | OutputFormat::Csv) =>
+                {
+                    let fields = ctx.output.fields.as_deref();
+                    let row = super::lift_nested(row, "payment_method", fields);
+                    ctx.output.render(&Value::Array(vec![Value::Object(row)]))?;
+                }
+                value => ctx.output.render(&value)?,
+            }
         }
         BillingCommand::Plans => {
             let mut value = api::org::list_billing_plans(&client)
@@ -1256,40 +1245,6 @@ async fn org_invitations(cmd: &OrgInvitationsCommand, ctx: &CommandContext<'_>) 
     Ok(())
 }
 
-/// Handle org transfer token subcommands.
-async fn org_transfer_token(cmd: &OrgTransferTokenCommand, ctx: &CommandContext<'_>) -> Result<()> {
-    let client = ctx.build_client()?;
-    match cmd {
-        OrgTransferTokenCommand::Create { org_id } => {
-            let value = api::org::transfer_token_create(&client, org_id)
-                .await
-                .context("failed to create transfer token")?;
-            ctx.output.render(&value)?;
-        }
-        OrgTransferTokenCommand::List {
-            org_id,
-            limit,
-            offset,
-        } => {
-            let value = api::org::transfer_token_list(&client, org_id, *limit, *offset)
-                .await
-                .context("failed to list transfer tokens")?;
-            ctx.output.render(&value)?;
-        }
-        OrgTransferTokenCommand::Delete { org_id, token_id } => {
-            api::org::transfer_token_delete(&client, org_id, token_id)
-                .await
-                .context("failed to delete transfer token")?;
-            let value = json!({
-                "status": "deleted",
-                "token_id": token_id,
-            });
-            ctx.output.render(&value)?;
-        }
-    }
-    Ok(())
-}
-
 /// Handle org asset subcommands.
 async fn org_asset(cmd: &OrgAssetCommand, ctx: &CommandContext<'_>) -> Result<()> {
     let client = ctx.build_client()?;
@@ -1338,16 +1293,6 @@ async fn limits(ctx: &CommandContext<'_>, org_id: &str) -> Result<()> {
     let value = api::org::get_limits(&client, org_id)
         .await
         .context("failed to get limits")?;
-    ctx.output.render(&value)?;
-    Ok(())
-}
-
-/// Claim org ownership via transfer token.
-async fn transfer_claim(ctx: &CommandContext<'_>, token_str: &str) -> Result<()> {
-    let client = ctx.build_client()?;
-    let value = api::org::transfer_claim(&client, token_str)
-        .await
-        .context("failed to claim transfer")?;
     ctx.output.render(&value)?;
     Ok(())
 }

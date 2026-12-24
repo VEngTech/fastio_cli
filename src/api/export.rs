@@ -430,7 +430,7 @@ where
 /// on [`poll_export`].
 pub async fn poll_job<F, Fut, R, T>(
     initial: Option<Value>,
-    mut fetch: F,
+    fetch: F,
     deadline: Duration,
     policy: PollPolicy,
     record: R,
@@ -441,6 +441,39 @@ where
     Fut: Future<Output = Result<Value, CliError>>,
     R: Fn(&Value) -> Option<&Value>,
     T: Fn(&Value) -> bool,
+{
+    poll_job_paced(
+        initial,
+        fetch,
+        deadline,
+        policy,
+        record,
+        is_terminal,
+        |_| None,
+    )
+    .await
+}
+
+/// [`poll_job`] for a job whose records say how long to wait before the next
+/// read. `pace` returns that wait; `None` uses the policy's own backoff. Only
+/// that backoff is shortened to fit one last read before the deadline: when a
+/// wait named by a record does not fit, the poll ends at once with
+/// [`PollOutcome::DeadlineReached`].
+pub async fn poll_job_paced<F, Fut, R, T, P>(
+    initial: Option<Value>,
+    mut fetch: F,
+    deadline: Duration,
+    policy: PollPolicy,
+    record: R,
+    is_terminal: T,
+    pace: P,
+) -> Result<PollOutcome, CliError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Value, CliError>>,
+    R: Fn(&Value) -> Option<&Value>,
+    T: Fn(&Value) -> bool,
+    P: Fn(&Value) -> Option<Duration>,
 {
     let end = tokio::time::Instant::now()
         .checked_add(deadline)
@@ -453,12 +486,13 @@ where
         if is_terminal(rec) {
             return Ok(PollOutcome::Finished(rec.clone()));
         }
-        if !sleep_before_next(&mut delay, policy, end).await {
+        if !sleep_before_next(&mut delay, pace(rec), policy, end).await {
             return Ok(PollOutcome::DeadlineReached(last));
         }
     }
 
     loop {
+        let mut asked = None;
         let bound = if forced_read {
             policy.request_timeout
         } else {
@@ -473,31 +507,38 @@ where
                 if is_terminal(rec) {
                     return Ok(PollOutcome::Finished(rec.clone()));
                 }
+                asked = pace(rec);
                 last = Some(rec.clone());
             }
         }
-        if !sleep_before_next(&mut delay, policy, end).await {
+        if !sleep_before_next(&mut delay, asked, policy, end).await {
             return Ok(PollOutcome::DeadlineReached(last));
         }
     }
 }
 
-/// Sleep for the current delay, shortened so at least
-/// `policy.min_read_window` of the deadline is left for the next read, then
-/// double the delay up to the cap. `false` when no such window is left, so the
-/// caller stops instead of reading once more.
+/// Sleep before the next read, leaving at least `policy.min_read_window` of
+/// the deadline for it. An `asked` wait is slept in full or not at all; the
+/// current delay, used when there is none, is shortened to fit and then
+/// doubles up to the cap. `false` when there is no room, so the caller stops
+/// instead of reading once more.
 async fn sleep_before_next(
     delay: &mut Duration,
+    asked: Option<Duration>,
     policy: PollPolicy,
     end: tokio::time::Instant,
 ) -> bool {
-    let left = end.saturating_duration_since(tokio::time::Instant::now());
-    let wait = (*delay).min(left.saturating_sub(policy.min_read_window));
-    if wait.is_zero() {
+    let room = end
+        .saturating_duration_since(tokio::time::Instant::now())
+        .saturating_sub(policy.min_read_window);
+    let wait = asked.unwrap_or_else(|| (*delay).min(room));
+    if wait.is_zero() || wait > room {
         return false;
     }
     tokio::time::sleep(wait).await;
-    *delay = policy.next_delay(*delay);
+    if asked.is_none() {
+        *delay = policy.next_delay(*delay);
+    }
     true
 }
 
@@ -746,6 +787,72 @@ mod tests {
         // Capped at 20 ms: about 20 reads fit in 400 ms. An uncapped doubling
         // would fit 7, no backoff about 80.
         assert!((12..=40).contains(&stamps.len()), "{}", stamps.len());
+    }
+
+    /// A wait named by the record replaces the backoff; a record without one
+    /// falls back to it.
+    #[tokio::test]
+    async fn a_paced_poll_waits_as_long_as_each_record_asks() {
+        let stamps: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::default();
+        let sink = Arc::clone(&stamps);
+        let fetch = move || {
+            let mut stamps = sink.lock().expect("lock");
+            stamps.push(tokio::time::Instant::now());
+            std::future::ready(Ok(match stamps.len() {
+                1 => serde_json::json!({"wait": 120}),
+                2 => serde_json::json!({"wait": 60}),
+                3 => serde_json::json!({}),
+                _ => serde_json::json!({"done": true}),
+            }))
+        };
+        let out = poll_job_paced(
+            None,
+            fetch,
+            LONG,
+            FAST,
+            |v| Some(v),
+            |v| v.get("done").is_some(),
+            |v| v.get("wait")?.as_u64().map(Duration::from_millis),
+        )
+        .await
+        .expect("poll");
+        assert!(matches!(out, PollOutcome::Finished(_)));
+        let stamps = stamps.lock().expect("lock").clone();
+        let gaps: Vec<Duration> = stamps.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps.len(), 3);
+        for (gap, at_least) in gaps.iter().zip([120u64, 60, 5]) {
+            assert!(*gap >= Duration::from_millis(at_least), "{gaps:?}");
+        }
+    }
+
+    /// A wait the record names is never cut short to squeeze in another read.
+    #[tokio::test]
+    async fn a_named_wait_that_does_not_fit_ends_the_poll_at_once() {
+        for in_hand in [false, true] {
+            let record = serde_json::json!({"wait_secs": 10});
+            let calls = Arc::new(Mutex::new(0usize));
+            let counter = Arc::clone(&calls);
+            let reply = record.clone();
+            let fetch = move || {
+                *counter.lock().expect("lock") += 1;
+                std::future::ready(Ok(reply.clone()))
+            };
+            let started = tokio::time::Instant::now();
+            let out = poll_job_paced(
+                in_hand.then(|| record.clone()),
+                fetch,
+                Duration::from_secs(3),
+                FAST,
+                |v| Some(v),
+                |_| false,
+                |v| v.get("wait_secs")?.as_u64().map(Duration::from_secs),
+            )
+            .await
+            .expect("poll");
+            assert_eq!(out, PollOutcome::DeadlineReached(Some(record)));
+            assert_eq!(*calls.lock().expect("lock"), usize::from(!in_hand));
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
     }
 
     #[tokio::test]

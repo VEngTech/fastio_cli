@@ -704,6 +704,9 @@ fn reason_hint(reason: &str, http_status: u16) -> Option<&'static str> {
         ("key_limit", 409) => Some(HINT_SA_KEY_LIMIT),
         ("service_account_disabled", 409) => Some(HINT_SA_DISABLED),
         ("workspace_unavailable", 409) => Some(HINT_SA_WORKSPACE_UNAVAILABLE),
+        // Member removals and leaves; every other role refusal is mapped in
+        // `api::role`, by the commands that can receive it.
+        ("role_access_only", _) => Some(HINT_ROLE_ACCESS_ONLY),
         ("comment_not_root", _) => Some(HINT_COMMENT_NOT_ROOT),
         ("comment_is_suggestion", _) => Some(HINT_COMMENT_IS_SUGGESTION),
         ("state_version_conflict", 409) => Some(HINT_COMMENT_STATE_VERSION),
@@ -744,6 +747,14 @@ fn reason_hint(reason: &str, http_status: u16) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// `role_access_only` — a member removal or a leave with no direct access to
+/// drop: the access comes only from organization roles.
+pub const HINT_ROLE_ACCESS_ONLY: &str = "This access comes only from an organization role, so \
+     there is no direct access to remove. Either take the person out of the role (`fastio role \
+     members remove <role-id> <user-id> --org <org-id> --preview`), which ends all access that \
+     role gives them, or take the role off this one place (`fastio role unassign <role-id> \
+     --workspace <id>|--share <id> --preview`), which affects everyone in it.";
 
 /// `plan_required` (402) — the organization's plan lacks the feature.
 pub const HINT_PLAN_FEATURE_REQUIRED: &str = "The organization's plan does not include this \
@@ -837,8 +848,7 @@ pub(crate) fn without_request_url(e: reqwest::Error) -> reqwest::Error {
 /// Code `1680` — the platform's **generic** access-denied code (`APP_DENIED`).
 ///
 /// **The wording here is deliberately resource-agnostic.** `1680` is
-/// `APP_DENIED` and is emitted from many unrelated surfaces — org transfer
-/// tokens ("caller is not an agent account"), OAuth provider refusals,
+/// `APP_DENIED` and is emitted from many unrelated surfaces — OAuth provider refusals,
 /// e-signing (signer-token access, and editing a non-draft envelope), audit-log
 /// queries missing admin permission, and metadata templates in use. Wording
 /// this hint for one domain would tell a user rejected by any of the others
@@ -848,7 +858,7 @@ pub(crate) fn without_request_url(e: reqwest::Error) -> reqwest::Error {
 ///
 /// The cloud-import ownership rule (grafting is identity-owner only, no admin
 /// bypass; write-back is owner-or-admin) is real — it belongs in the import
-/// command's own documentation, not on a code shared with five other
+/// command's own documentation, not on a code shared with several other
 /// subsystems.
 pub const HINT_ACCESS_DENIED: &str = "You are authenticated, but not permitted to perform this action on this resource — this is an authorization failure, not a login problem. \
      Common causes: the resource belongs to another account, the action requires ownership rather than membership, or it requires an admin role you do not hold. \
@@ -1478,7 +1488,7 @@ impl ApiError {
     /// Numbers may arrive string-encoded (the framework does this for some
     /// codes — see `ApiClient::extract_error`), so a numeric string is accepted.
     #[must_use]
-    fn param_u64(&self, key: &str) -> Option<u64> {
+    pub(crate) fn param_u64(&self, key: &str) -> Option<u64> {
         match self.details.as_deref()?.get("params")? {
             serde_json::Value::Object(map) => map.get(key).and_then(json_u64),
             _ => None,
@@ -2088,6 +2098,9 @@ fn render_details(f: &mut fmt::Formatter<'_>, details: &serde_json::Value) -> fm
                 // no field is dropped. Both key and value are untrusted server
                 // text, so bound each.
                 let rendered = match val {
+                    Value::Array(roles) if key == "blocking_roles" => {
+                        truncate_detail(&render_blocking_roles(roles)).into_owned()
+                    }
                     Value::String(s) => truncate_detail(s).into_owned(),
                     Value::Null => "null".to_owned(),
                     // Serialize nested object/array values with a byte cap so a
@@ -2193,6 +2206,21 @@ fn compact_json_bounded(value: &serde_json::Value) -> String {
     String::from_utf8_lossy(&writer.buf).into_owned()
 }
 
+/// The roles that give the access a refusal is about
+/// ([`role_label`](crate::api::role::role_label)). The count is bounded like
+/// every other rendered parameter.
+fn render_blocking_roles(roles: &[serde_json::Value]) -> String {
+    let mut shown: Vec<String> = roles
+        .iter()
+        .take(MAX_RENDERED_PARAMS)
+        .map(|role| crate::api::role::role_label(role, None))
+        .collect();
+    if roles.len() > MAX_RENDERED_PARAMS {
+        shown.push(format!("{} more", roles.len() - MAX_RENDERED_PARAMS));
+    }
+    shown.join(", ")
+}
+
 /// Truncate a detail string on a char boundary, appending an ellipsis marker
 /// so the reader knows it was clipped.
 fn truncate_detail(s: &str) -> std::borrow::Cow<'_, str> {
@@ -2215,6 +2243,25 @@ mod tests {
 
     fn api_err(code: u32, http_status: u16) -> ApiError {
         ApiError::new(code, None, "boom".to_owned(), http_status)
+    }
+
+    #[test]
+    fn role_access_only_names_its_roles_and_gets_the_shared_hint() {
+        let err = ApiError::new(1, None, "refused".to_owned(), 403).with_details(
+            serde_json::json!({"params": {
+                "reason": "role_access_only",
+                "blocking_roles": [
+                    {"id": "r1", "name": "Des\u{202e}ign\u{1b}[31m\nX"},
+                    {"id": "r2", "name": "Finance"},
+                ],
+            }}),
+        );
+        assert_eq!(err.suggestion(), Some(HINT_ROLE_ACCESS_ONLY));
+        let text = err.to_string();
+        assert!(
+            text.contains("param blocking_roles: \"Design[31m X\" (r1), \"Finance\" (r2)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2714,8 +2761,8 @@ mod tests {
     ///
     /// Asserting the opposite — that the hint must name the cloud-import
     /// ownership rule ("member permission", "write-back") and must NOT be
-    /// generic — would encode a bug as a requirement. `1680` is emitted from org
-    /// transfer tokens, OAuth provider refusals, e-signing, audit-log gating and
+    /// generic — would encode a bug as a requirement. `1680` is emitted from
+    /// OAuth provider refusals, e-signing, audit-log gating and
     /// metadata templates; a cloud-import wording tells every one of those users
     /// about a subsystem they never touched.
     ///

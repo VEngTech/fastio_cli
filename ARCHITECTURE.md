@@ -128,9 +128,9 @@ Both modes share a common API layer, ensuring zero code duplication.
   `state`, treated as a deny; a different `state` is refused), refusing invalid requests while it
   waits, then shuts down — bounded by a 10-minute timeout
 
-### `api/` — 35 Modules
+### `api/` — 36 Modules
 
-Count convention: **33 endpoint modules** = `src/api/*.rs` excluding `mod.rs` (declarations) and `types.rs` (shared structs; the `—` table row). The table below lists representative modules, not all 33.
+Count convention: **34 endpoint modules** = `src/api/*.rs` excluding `mod.rs` (declarations) and `types.rs` (shared structs; the `—` table row). The table below lists representative modules, not all 34.
 
 Each module contains typed functions mapping to Fast.io REST endpoints:
 
@@ -138,9 +138,9 @@ Each module contains typed functions mapping to Fast.io REST endpoints:
 |--------|-----------|-------------|
 | `auth.rs` | 32 functions | Login, 2FA, API keys, OAuth sessions (incl. scope narrowing), PKCE |
 | `user.rs` | 16 functions | Profile, search, assets, invitations |
-| `org.rs` | 42 functions | CRUD, billing, members, transfer, discovery, assets |
+| `org.rs` | 43 functions | CRUD, billing, members, transfer, discovery, assets |
 | `workspace.rs` | 35 functions | CRUD, metadata, notes, archiving |
-| `storage.rs` | 24 functions | File/folder CRUD, versions, locks, search, extracted-text reads (`/content/` single-file windows and the workspace-only multi-file relevance read) |
+| `storage.rs` | 25 functions | File/folder CRUD, folder counts (paced by the server through `poll_job_paced` in `export.rs`), versions, locks, search, extracted-text reads (`/content/` single-file windows and the workspace-only multi-file relevance read) |
 | `upload.rs` | 17 functions | Sessions, chunks, finalize, web import, limits |
 | `download.rs` | 2 functions | Token-based downloads, ZIP |
 | `share.rs` | 16 functions | CRUD, storage, members, password |
@@ -150,7 +150,8 @@ Each module contains typed functions mapping to Fast.io REST endpoints:
 | `event.rs` | 7 functions | Search, summarize, details, polling, and the change feeds (`changes` for org / workspace / share scopes, `org_changes`) |
 | `watch.rs` | 14 functions | Workspace Watch: watch and destination routes, request validation (strict id charsets before any request), secret-bearing response parsing with redacting `Debug` wrappers, refusal mapping |
 | `webhook.rs` | 15 functions | Webhook endpoints at org, workspace or share scope: create/list/events/limits/details/update/delete, verify (re-send or `--code` paste-back), rotate-secret, test, pause/resume, and the delivery log (list/stats/details/resend). Reuses `watch.rs`'s secret-bearing parsing; secret-minting and other one-shot calls are never retried |
-| `member.rs` | 9 functions | Add, remove, transfer, leave, join |
+| `role.rs` | 6 functions | Organization roles. `RoleList` covers the seven list routes; `RoleChange` is one validated access change, from which both its preview and its write are built. The `plan_token` is a form field on a POST and a query parameter on a DELETE; writes are sent once and never redirected (`post_once_no_redirect`, `delete_once_no_redirect`). `map_role_error` keys hints on `params.reason` |
+| `member.rs` | 9 functions | Add, remove, transfer, leave, join; relays the access left after a removal or a leave |
 | `apps.rs` | 4 functions | List, details, launch, tool-apps |
 | `import.rs` | 22 functions | Providers, identities, sources, jobs, writebacks |
 | `locking.rs` | 3 functions | Acquire, status, release |
@@ -158,9 +159,9 @@ Each module contains typed functions mapping to Fast.io REST endpoints:
 | `fileshare.rs` | 10 functions | File Shares — durable single-file link shares (replacing the retired QuickShare): management create/list/update/delete + grants, password-capable anonymous consumption (details/versions), write-back path builders, websocket-auth token, named-key extractors |
 | `types.rs` | — | Shared response structs |
 
-### `commands/` — 42 Modules
+### `commands/` — 43 Modules
 
-Count convention: the heading counts all 42 `src/bin/fastio/commands/*.rs` files, as the `api/` heading does; **41 command modules** = those excluding `mod.rs` (declarations); there is no `types.rs` here. (Note: `secret_output.rs` is a shared HELPER module, not a command group — it is counted here because the convention counts every `*.rs` under `commands/` except `mod.rs`.) The table below lists representative modules, not all 41.
+Count convention: the heading counts all 43 `src/bin/fastio/commands/*.rs` files, as the `api/` heading does; **42 command modules** = those excluding `mod.rs` (declarations); there is no `types.rs` here. (Note: `secret_output.rs` is a shared HELPER module, not a command group — it is counted here because the convention counts every `*.rs` under `commands/` except `mod.rs`.) The table below lists representative modules, not all 42.
 
 Each module handles one command group, orchestrating API calls and output rendering:
 
@@ -168,9 +169,9 @@ Each module handles one command group, orchestrating API calls and output render
 |--------|----------|-------------|
 | `auth.rs` | 22 | Login, 2FA, API keys, OAuth sessions, scopes |
 | `user.rs` | 16 | Profile, search, assets, invitations |
-| `org.rs` | 42 | Full org management with nested billing/members/invitations/transfer/assets |
+| `org.rs` | 43 | Full org management with nested billing/members/invitations/transfer/assets |
 | `workspace.rs` | 24 | CRUD, metadata, notes |
-| `files.rs` | 23 | Storage operations, locking, `content` (extracted-text chunk reads) |
+| `files.rs` | 24 | Storage operations, locking, `count` (everything below a folder, waits until ready), `content` (extracted-text chunk reads) |
 | `upload.rs` | 18 | Chunked upload with progress bars, session management |
 | `download.rs` | 3 | Streaming download with progress bars |
 | `share.rs` | 17 | Share management with nested files/members |
@@ -183,6 +184,7 @@ Each module handles one command group, orchestrating API calls and output render
 | `webhook.rs` | 16 | Webhook endpoint management (`webhook create` … `deliveries resend`); scope is exactly one of `--org` / `--workspace` / `--share`; secrets shown once or written to a new file through `secret_output.rs` |
 | `watch_listen.rs` | 2 | `watch listen` and `webhook listen`: one hyper HTTP/1 receiver bound to 127.0.0.1, dispatched before config load (no login), with a `ListenMode` selecting the differences. Per request: capped body read → signature check → `webhook-id` dedupe → compact JSON line through a single stdout writer → 204 only after the write is flushed (503 if it fails). Webhook mode parses the body right after the signature check and answers a signed `endpoint.verification` at once with 200 `{"challenge": …}` (never deduped, not waiting for stdout; its line is printed best-effort); its dedupe window is 4 days (`--dedupe-ttl`) instead of 20 minutes |
 | `watch_verify.rs` | — | Private Standard Webhooks verifier: exact body bytes, each header exactly once, ±300 s timestamp, any `v1` signature against any configured secret, constant-time compare |
+| `role.rs` | 16 | Organization roles. Every access change runs through one function that previews (`--preview`), applies a previewed token (`--plan-token`), or does both (`--yes`, which stops before the write when a member limit would be exceeded and never re-previews after `stale_plan`). Preview totals go to stderr so stdout stays structured |
 | `member.rs` | 9 | Member management |
 | `invitation.rs` | 4 | Invitation management |
 | `preview.rs` | 3 | Preview URLs and transforms |
@@ -208,7 +210,7 @@ Each module handles one command group, orchestrating API calls and output render
 - Tracing disabled to keep stdout clean for JSON-RPC
 
 #### `tools.rs`
-- 29 action-routed tools in `TOOL_DEFS`; 27 are advertised on a default server, because `import` (cloud-import kill-switch off) and `sign` (e-signatures disabled) are filtered from `list_tools`. Each multiplexes many actions via its `action` parameter
+- 31 action-routed tools in `TOOL_DEFS`; 29 are advertised on a default server, because `import` (cloud-import kill-switch off) and `sign` (e-signatures disabled) are filtered from `list_tools`. Each multiplexes many actions via its `action` parameter
 - Each tool has an `action` parameter for routing (mirrors the remote MCP server pattern)
 - All handlers call existing `src/api/` functions — zero duplicated API logic
 - Returns MCP text content blocks with markdown-formatted data,
@@ -347,7 +349,7 @@ variant.
 
 1. **Direct REST API** — calls `api.fast.io` directly, not through the MCP server, for single-hop latency
 2. **Shared API layer** — both CLI and MCP modes use `src/api/`, ensuring feature parity
-3. **Action-based MCP tools** — mirrors the remote MCP server's consolidated tool pattern (29 registered action-routed tools, 27 advertised by default since `import` and `sign` are filtered, rather than one tool per individual action)
+3. **Action-based MCP tools** — mirrors the remote MCP server's consolidated tool pattern (31 registered action-routed tools, 29 advertised by default since `import` and `sign` are filtered, rather than one tool per individual action)
 4. **Form-encoded POST bodies** — matches the Fast.io API convention (not JSON, unless specifically required)
 5. **Cursor-based pagination** — for storage endpoints; offset-based for other list endpoints
 6. **CSPRNG for PKCE** — `getrandom` crate, not `HashMap::RandomState`

@@ -34,6 +34,50 @@ impl CommandContext<'_> {
     }
 }
 
+/// A line on stderr, unless `--quiet`. Best effort: a closed stderr must not
+/// turn a finished command into a failure.
+pub(crate) fn note(ctx: &CommandContext<'_>, text: &str) {
+    use std::io::Write as _;
+    if !ctx.output.quiet {
+        let _ = writeln!(std::io::stderr().lock(), "{text}");
+    }
+}
+
+/// Whether the credential is given for this process (`--token`,
+/// `FASTIO_TOKEN` or `FASTIO_API_KEY`) and so wins over the stored ones, as in
+/// [`fastio_cli::auth::token::resolve_token`].
+pub(crate) fn credential_given(flag_token: Option<&str>) -> bool {
+    flag_token.is_some_and(|token| !token.is_empty())
+        || ["FASTIO_TOKEN", "FASTIO_API_KEY"]
+            .iter()
+            .any(|name| std::env::var(name).is_ok_and(|value| !value.is_empty()))
+}
+
+/// Put the fields of the object under `key` in `row` itself, for a table or CSV
+/// row. The object also stays under its own name when `fields` asks for it.
+pub(crate) fn lift_nested(
+    row: serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    fields: Option<&[String]>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let keep = fields.is_some_and(|fields| fields.iter().any(|field| field == key));
+    let mut out = serde_json::Map::new();
+    for (name, value) in row {
+        match value {
+            serde_json::Value::Object(inner) if name == key => {
+                if keep {
+                    out.insert(name, serde_json::Value::Object(inner.clone()));
+                }
+                out.extend(inner);
+            }
+            value => {
+                out.insert(name, value);
+            }
+        }
+    }
+    out
+}
+
 /// Resolve authentication and build an API client with an explicit
 /// server-verbosity [`fastio_cli::output::OutputDetail`].
 ///
@@ -450,6 +494,9 @@ pub mod metadata;
 pub mod org;
 /// File preview commands.
 pub mod preview;
+/// Organization role commands (named groups of members, assigned to
+/// workspaces and shares).
+pub mod role;
 /// Unified (grouped-bucket) search commands.
 pub mod search;
 /// Shared one-time-secret output helpers (extract / write 0600 / redact).

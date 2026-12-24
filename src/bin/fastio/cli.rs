@@ -217,6 +217,23 @@ pub enum Commands {
     /// <id>|--share <id>`.
     #[command(subcommand)]
     Webhook(WebhookCommands),
+    /// Organization roles: named groups of members (such as "Design") that you
+    /// assign to workspaces and shares.
+    ///
+    /// Everyone in a role gets its level on each workspace and share it is
+    /// assigned to; taking someone out of the role ends that access. Access
+    /// adds up: a person's level is the highest of their direct level and
+    /// their roles' levels.
+    ///
+    /// Not to be confused with the `--role` option of `member`, `org members`
+    /// and `share members`, which sets one person's own permission level.
+    ///
+    /// Changes to who has access are previewed first. Pass exactly one of
+    /// `--preview` (show who gains or loses access, change nothing),
+    /// `--plan-token <TOKEN>` (apply exactly what was previewed) or `--yes`
+    /// (preview and apply in one go).
+    #[command(subcommand)]
+    Role(RoleCommands),
     /// Per-workspace dashboard: the calling member's ranked, actionable card
     /// feed (@mentions, file activity, file versions, and synthesis cards).
     /// Dismiss / snooze / undismiss are per-member and out-of-band — they only
@@ -1962,13 +1979,8 @@ pub enum UserSettingsCommands {
 ///
 /// `Update` carries the full documented org-settings surface, so that variant
 /// is large; boxing a clap subcommand payload is non-idiomatic here.
-///
-/// `Debug` is implemented manually (not derived) so the `transfer-claim` bearer
-/// `token` (a capability that grants org-ownership claim) is never rendered
-/// verbatim through the `Cli` Debug tree (secrets must never appear in
-/// Debug output).
 #[allow(clippy::large_enum_variant)]
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 #[non_exhaustive]
 pub enum OrgCommands {
     /// List your organizations.
@@ -2080,15 +2092,6 @@ pub enum OrgCommands {
     /// Org invitation management.
     #[command(subcommand)]
     Invitations(OrgInvitationsCommands),
-    /// Transfer token management.
-    #[command(subcommand, name = "transfer-token")]
-    TransferToken(OrgTransferTokenCommands),
-    /// Claim org ownership via transfer token.
-    #[command(name = "transfer-claim")]
-    TransferClaim {
-        /// Transfer token string.
-        token: String,
-    },
     /// Discover all organizations.
     #[command(name = "discover-all")]
     DiscoverAll {
@@ -2202,150 +2205,6 @@ pub enum OrgCommands {
     },
 }
 
-impl fmt::Debug for OrgCommands {
-    #[allow(clippy::too_many_lines)] // a flat field-by-field render over every variant
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::List { limit, offset } => f
-                .debug_struct("List")
-                .field("limit", limit)
-                .field("offset", offset)
-                .finish(),
-            Self::Create {
-                name,
-                domain,
-                description,
-                industry,
-                billing_email,
-            } => f
-                .debug_struct("Create")
-                .field("name", name)
-                .field("domain", domain)
-                .field("description", description)
-                .field("industry", industry)
-                .field("billing_email", billing_email)
-                .finish(),
-            Self::Info { org_id } => f.debug_struct("Info").field("org_id", org_id).finish(),
-            Self::Update {
-                org_id,
-                name,
-                domain,
-                description,
-                industry,
-                billing_email,
-                perm_member_manage,
-                perm_authorized_domains,
-                owner_defined,
-            } => f
-                .debug_struct("Update")
-                .field("org_id", org_id)
-                .field("name", name)
-                .field("domain", domain)
-                .field("description", description)
-                .field("industry", industry)
-                .field("billing_email", billing_email)
-                .field("perm_member_manage", perm_member_manage)
-                .field("perm_authorized_domains", perm_authorized_domains)
-                .field("owner_defined", owner_defined)
-                .finish(),
-            Self::Delete { org_id, confirm } => f
-                .debug_struct("Delete")
-                .field("org_id", org_id)
-                .field("confirm", confirm)
-                .finish(),
-            Self::Billing(c) => f.debug_tuple("Billing").field(c).finish(),
-            Self::Members(c) => f.debug_tuple("Members").field(c).finish(),
-            Self::Transfer {
-                org_id,
-                new_owner_id,
-            } => f
-                .debug_struct("Transfer")
-                .field("org_id", org_id)
-                .field("new_owner_id", new_owner_id)
-                .finish(),
-            Self::Discover { limit, offset } => f
-                .debug_struct("Discover")
-                .field("limit", limit)
-                .field("offset", offset)
-                .finish(),
-            Self::PublicDetails { org_id } => f
-                .debug_struct("PublicDetails")
-                .field("org_id", org_id)
-                .finish(),
-            Self::Limits { org_id } => f.debug_struct("Limits").field("org_id", org_id).finish(),
-            Self::Invitations(c) => f.debug_tuple("Invitations").field(c).finish(),
-            Self::TransferToken(c) => f.debug_tuple("TransferToken").field(c).finish(),
-            // Redact the bearer transfer-claim token.
-            Self::TransferClaim { token: _ } => f
-                .debug_struct("TransferClaim")
-                .field("token", &format_args!("<redacted>"))
-                .finish(),
-            Self::DiscoverAll { limit, offset } => f
-                .debug_struct("DiscoverAll")
-                .field("limit", limit)
-                .field("offset", offset)
-                .finish(),
-            Self::DiscoverAvailable { limit, offset } => f
-                .debug_struct("DiscoverAvailable")
-                .field("limit", limit)
-                .field("offset", offset)
-                .finish(),
-            Self::DiscoverCheckDomain { domain } => f
-                .debug_struct("DiscoverCheckDomain")
-                .field("domain", domain)
-                .finish(),
-            Self::DiscoverExternal { limit, offset } => f
-                .debug_struct("DiscoverExternal")
-                .field("limit", limit)
-                .field("offset", offset)
-                .finish(),
-            Self::Workspaces {
-                org_id,
-                limit,
-                offset,
-                archived,
-            } => f
-                .debug_struct("Workspaces")
-                .field("org_id", org_id)
-                .field("limit", limit)
-                .field("offset", offset)
-                .field("archived", archived)
-                .finish(),
-            Self::Shares {
-                org_id,
-                limit,
-                offset,
-            } => f
-                .debug_struct("Shares")
-                .field("org_id", org_id)
-                .field("limit", limit)
-                .field("offset", offset)
-                .finish(),
-            Self::OrgAsset(c) => f.debug_tuple("OrgAsset").field(c).finish(),
-            Self::CreateWorkspace {
-                org_id,
-                name,
-                folder_name,
-                description,
-                perm_join,
-                perm_member_manage,
-                deep_indexing,
-                metadata_extraction,
-            } => f
-                .debug_struct("CreateWorkspace")
-                .field("org_id", org_id)
-                .field("name", name)
-                .field("folder_name", folder_name)
-                .field("description", description)
-                .field("perm_join", perm_join)
-                .field("perm_member_manage", perm_member_manage)
-                .field("deep_indexing", deep_indexing)
-                .field("metadata_extraction", metadata_extraction)
-                .finish(),
-        }
-    }
-}
-
 /// Org billing subcommands.
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
@@ -2355,6 +2214,17 @@ pub enum OrgBillingCommands {
     /// Renamed from `info` (kept as a hidden back-compat alias).
     #[command(alias = "info")]
     Details {
+        /// Organization ID.
+        org_id: String,
+    },
+    /// Show the card (or Link account) the next charge uses.
+    ///
+    /// `can_replace` says whether it can be replaced now, and `reason` why not.
+    /// Replace it in the web app: that needs a payment form in a browser. When
+    /// `reason` is `payment_due`, an invoice must be paid first: see
+    /// `payment_recovery` in `org billing details`.
+    #[command(name = "payment-method")]
+    PaymentMethod {
         /// Organization ID.
         org_id: String,
     },
@@ -2554,35 +2424,6 @@ pub enum OrgInvitationsCommands {
     },
 }
 
-/// Org transfer token subcommands.
-#[derive(Subcommand, Debug)]
-#[non_exhaustive]
-pub enum OrgTransferTokenCommands {
-    /// Create a transfer token.
-    Create {
-        /// Organization ID.
-        org_id: String,
-    },
-    /// List transfer tokens.
-    List {
-        /// Organization ID.
-        org_id: String,
-        /// Max results per page.
-        #[arg(long)]
-        limit: Option<u32>,
-        /// Offset for pagination.
-        #[arg(long)]
-        offset: Option<u32>,
-    },
-    /// Delete a transfer token.
-    Delete {
-        /// Organization ID.
-        org_id: String,
-        /// Token ID.
-        token_id: String,
-    },
-}
-
 /// Org asset subcommands.
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
@@ -2758,6 +2599,8 @@ pub enum WorkspaceCommands {
 #[non_exhaustive]
 pub enum MemberCommands {
     /// List workspace members.
+    ///
+    /// `email_address` is null for a service account or an agent.
     List {
         /// Workspace ID.
         #[arg(long)]
@@ -2781,6 +2624,11 @@ pub enum MemberCommands {
         role: Option<String>,
     },
     /// Remove a member from a workspace.
+    ///
+    /// Removes direct access only. Someone who also has access through an
+    /// organization role keeps it: `permissions`, `direct_permission` and
+    /// `via_roles` then show what is left. Null `permissions` means no access
+    /// is left; missing fields mean the server did not report it.
     Remove {
         /// Member ID to remove.
         member_id: String,
@@ -2789,6 +2637,9 @@ pub enum MemberCommands {
         workspace: String,
     },
     /// Update a member's role.
+    ///
+    /// Sets the direct level only. When an organization role gives the person
+    /// a higher level here, `permissions` (the effective level) stays at it.
     Update {
         /// Member ID to update.
         member_id: String,
@@ -2800,6 +2651,11 @@ pub enum MemberCommands {
         role: String,
     },
     /// Get member details.
+    ///
+    /// `permissions` is the effective level. When a role gives the person
+    /// access, `expires` is absent; the end of their direct access, if any, is
+    /// in `direct_expires`. `email_address` is null for a service account or an
+    /// agent.
     Info {
         /// Member ID.
         member_id: String,
@@ -3339,6 +3195,40 @@ pub enum FilesCommands {
         share: Option<String>,
         /// Node ID.
         node_id: String,
+    },
+    /// Count the files, folders, notes and links below a folder, at every depth.
+    ///
+    /// The way to answer "how many files are in here?": it takes a few calls
+    /// however large the folder is. Trashed items and the folder itself are not
+    /// counted, and links are counted but not followed.
+    ///
+    /// Waits until the count is ready. A failed count, or one not ready within
+    /// `--timeout`, exits non-zero; it stops early when the server asks for a
+    /// longer wait than is left. `complete: false` means the folder was too
+    /// large to finish and the numbers are a minimum. A result is reused for a
+    /// few minutes, so recent changes may be missing (see `counted_at`). Only
+    /// one of your counts runs at a time.
+    Count {
+        /// Workspace ID (omit when targeting a share).
+        #[arg(long, required_unless_present = "share", conflicts_with = "share")]
+        workspace: Option<String>,
+        /// Share ID (alternative storage context to --workspace).
+        #[arg(long)]
+        share: Option<String>,
+        /// Folder node ID (defaults to root, the whole workspace or share).
+        folder: Option<String>,
+        /// Start or read the count once and return, even if it is still
+        /// running. `progress` is then not an answer.
+        #[arg(long, conflicts_with = "timeout")]
+        no_wait: bool,
+        /// How long to wait for the count, in seconds (at most 86400).
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = 600,
+            value_parser = clap::value_parser!(u64).range(1..=86_400)
+        )]
+        timeout: u64,
     },
     /// Search for files in a workspace or share by filename, contents, or both.
     ///
@@ -4536,6 +4426,8 @@ pub enum ShareFilesCommands {
 #[non_exhaustive]
 pub enum ShareMembersCommands {
     /// List share members.
+    ///
+    /// `email_address` is null for a service account or an agent.
     List {
         /// Share ID.
         share_id: String,
@@ -4572,6 +4464,10 @@ pub enum ShareMembersCommands {
         invitation_expires: Option<String>,
     },
     /// Update a member's permissions, notification preference, or expiration.
+    ///
+    /// `--role` sets the direct level only. When an organization role gives the
+    /// person a higher level here, `permissions` (the effective level) stays at
+    /// it.
     Update {
         /// Share ID.
         share_id: String,
@@ -4588,6 +4484,11 @@ pub enum ShareMembersCommands {
         expires: Option<String>,
     },
     /// Get member details.
+    ///
+    /// `permissions` is the effective level. When a role gives the person
+    /// access, `expires` is absent; the end of their direct access, if any, is
+    /// in `direct_expires`. `email_address` is null for a service account or an
+    /// agent.
     Info {
         /// Share ID.
         share_id: String,
@@ -4602,6 +4503,9 @@ pub enum ShareMembersCommands {
         member_id: String,
     },
     /// Leave a share (self-removal). Owners must transfer ownership first.
+    ///
+    /// Drops your direct access only. If an organization role also gives you
+    /// access, you keep it, and the output shows what is left.
     Leave {
         /// Share ID.
         share_id: String,
@@ -4612,6 +4516,11 @@ pub enum ShareMembersCommands {
         share_id: String,
     },
     /// Remove a member from a share.
+    ///
+    /// Removes direct access only. Someone who also has access through an
+    /// organization role keeps it: `permissions`, `direct_permission` and
+    /// `via_roles` then show what is left. Null `permissions` means no access
+    /// is left; missing fields mean the server did not report it.
     Remove {
         /// Share ID.
         share_id: String,
@@ -6269,6 +6178,322 @@ pub enum DestinationCommands {
     },
 }
 
+// ─── Role ───────────────────────────────────────────────────────────────────
+
+/// The workspace or share a role is assigned to.
+#[derive(clap::Args, Debug, Clone)]
+#[group(required = true, multiple = false)]
+pub struct RolePlaceArgs {
+    /// Workspace ID (19 digits).
+    #[arg(long, value_name = "WORKSPACE_ID")]
+    pub workspace: Option<String>,
+    /// Share ID (19 digits); portals are shares.
+    #[arg(long, value_name = "SHARE_ID")]
+    pub share: Option<String>,
+}
+
+/// How an access change is carried out: exactly one of the three.
+#[derive(clap::Args, Debug, Clone)]
+#[group(required = true, multiple = false)]
+pub struct RoleConfirmArgs {
+    /// Show who would gain or lose access, and the plan token that applies
+    /// it. Changes nothing.
+    #[arg(long)]
+    pub preview: bool,
+    /// Apply exactly the change that was previewed, with the token its
+    /// preview returned. Refused if anything about the outcome has changed.
+    #[arg(long, value_name = "TOKEN")]
+    pub plan_token: Option<String>,
+    /// Preview and apply in one go, without asking. Stops before applying
+    /// when the change would exceed a member limit.
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// Paging of a `--preview`. Declared as conflicts, because clap does not
+/// enforce a `requires` on a member of an exclusive group once another member
+/// is present.
+#[derive(clap::Args, Debug, Clone)]
+pub struct RolePreviewPageArgs {
+    /// With --preview: people rows per page (1-500; server default 100).
+    #[arg(long, conflicts_with_all = ["plan_token", "yes"], value_parser = clap::value_parser!(u32).range(1..=500))]
+    pub limit: Option<u32>,
+    /// With --preview: people rows to skip.
+    ///
+    /// If a page returns a different `plan_token`, something changed since the
+    /// earlier pages: start again from offset 0.
+    #[arg(long, conflicts_with_all = ["plan_token", "yes"])]
+    pub offset: Option<u32>,
+}
+
+/// `role` subcommands.
+#[derive(Subcommand, Debug)]
+#[non_exhaustive]
+pub enum RoleCommands {
+    /// List roles: all of an organization's, or those assigned to a
+    /// workspace or share.
+    ///
+    /// A role on a workspace can reach its shares too: its people with
+    /// `member` or `admin` there are Admins of every share in the workspace.
+    /// `--share` lists only roles assigned to the share itself.
+    List {
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+        /// With --org: only roles whose name contains this text.
+        #[arg(long, requires = "org")]
+        search: Option<String>,
+        /// With --org: only the roles this person is in (19-digit user ID).
+        #[arg(long, requires = "org")]
+        user_id: Option<String>,
+        /// Rows per page (1-500; server default 100).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: Option<u32>,
+        /// Rows to skip.
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    /// List the organization's roles not assigned to a workspace or share
+    /// yet.
+    Available {
+        #[command(flatten)]
+        place: RolePlaceArgs,
+        /// Only roles whose name contains this text.
+        #[arg(long)]
+        search: Option<String>,
+        /// Rows per page (1-500; server default 100).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: Option<u32>,
+        /// Rows to skip.
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    /// Create a role. It starts with no people and no places.
+    ///
+    /// Sent once and never retried: if the outcome is unknown, list the
+    /// roles before creating another.
+    Create {
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+        /// Role name, unique in the organization (up to 100 characters).
+        #[arg(long)]
+        name: String,
+        /// Description (up to 500 characters).
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Show one role.
+    Details {
+        /// Role ID (from `role list`).
+        role_id: String,
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+    },
+    /// Rename a role or change its description.
+    #[command(group(
+        clap::ArgGroup::new("changes")
+            .required(true)
+            .multiple(true)
+            .args(["name", "description"])
+    ))]
+    Update {
+        /// Role ID (from `role list`).
+        role_id: String,
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+        /// New name (up to 100 characters).
+        #[arg(long)]
+        name: Option<String>,
+        /// New description (up to 500 characters; an empty value clears it).
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Delete a role. Its people lose the access it gave them.
+    Delete {
+        /// Role ID (from `role list`).
+        role_id: String,
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+        #[command(flatten)]
+        confirm: RoleConfirmArgs,
+        #[command(flatten)]
+        page: RolePreviewPageArgs,
+    },
+    /// The people in a role.
+    #[command(subcommand)]
+    Members(RoleMembersCommands),
+    /// List the groups your directory syncs, and the roles they fill.
+    Groups {
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+        /// Only groups whose name contains this text.
+        #[arg(long)]
+        search: Option<String>,
+        /// Rows per page (1-500; server default 100).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: Option<u32>,
+        /// Rows to skip.
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    /// Have a synced directory group fill a role.
+    ///
+    /// The people of the group join the role, and later changes of the group
+    /// follow by themselves. A role has one group at most: linking another
+    /// replaces it. People added by hand stay.
+    LinkGroup {
+        /// Role ID (from `role list`).
+        role_id: String,
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+        /// Group ID (from `role groups`).
+        #[arg(long)]
+        group_id: String,
+        #[command(flatten)]
+        confirm: RoleConfirmArgs,
+        #[command(flatten)]
+        page: RolePreviewPageArgs,
+    },
+    /// Unlink a role's directory group.
+    ///
+    /// Everyone who is in the role only through the group leaves it; people
+    /// added by hand stay.
+    UnlinkGroup {
+        /// Role ID (from `role list`).
+        role_id: String,
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+        /// ID of the group that is linked now (`group` in `role details`).
+        #[arg(long)]
+        group_id: String,
+        #[command(flatten)]
+        confirm: RoleConfirmArgs,
+        #[command(flatten)]
+        page: RolePreviewPageArgs,
+    },
+    /// List every workspace and share a role is assigned to.
+    Assignments {
+        /// Role ID (from `role list`).
+        role_id: String,
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+        /// Rows per page (1-500; server default 100).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: Option<u32>,
+        /// Rows to skip.
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    /// List every workspace of an organization with the roles assigned to
+    /// it, or one workspace's shares with theirs.
+    Locations {
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+        /// List this workspace's shares instead (19-digit workspace ID).
+        #[arg(long, value_name = "WORKSPACE_ID")]
+        in_workspace: Option<String>,
+        /// Only workspaces whose name, or a share's name in them, contains
+        /// this text (with --in-workspace: only shares).
+        #[arg(long)]
+        search: Option<String>,
+        /// Rows per page (1-500; server default 100).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: Option<u32>,
+        /// Rows to skip.
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    /// Assign a role to a workspace or share, or change its level there.
+    Assign {
+        /// Role ID (from `role list`).
+        role_id: String,
+        /// The level everyone in the role gets there.
+        #[arg(
+            long,
+            value_parser = clap::builder::PossibleValuesParser::new(fastio_cli::api::role::ROLE_LEVELS)
+        )]
+        level: String,
+        #[command(flatten)]
+        place: RolePlaceArgs,
+        #[command(flatten)]
+        confirm: RoleConfirmArgs,
+        #[command(flatten)]
+        page: RolePreviewPageArgs,
+    },
+    /// Take a role off a workspace or share. The role itself stays.
+    Unassign {
+        /// Role ID (from `role list`).
+        role_id: String,
+        #[command(flatten)]
+        place: RolePlaceArgs,
+        #[command(flatten)]
+        confirm: RoleConfirmArgs,
+        #[command(flatten)]
+        page: RolePreviewPageArgs,
+    },
+}
+
+/// `role members` subcommands.
+#[derive(Subcommand, Debug)]
+#[non_exhaustive]
+pub enum RoleMembersCommands {
+    /// List the people in a role.
+    ///
+    /// With --org, `permissions` is each person's level in the organization
+    /// and `sources` says how they got into the role. With --workspace or
+    /// --share it is their effective level there.
+    List {
+        /// Role ID (from `role list`).
+        role_id: String,
+        #[command(flatten)]
+        scope: WebhookScopeArgs,
+        /// Rows per page (1-500; server default 100).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: Option<u32>,
+        /// Rows to skip.
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    /// Add people to a role.
+    Add {
+        /// Role ID (from `role list`).
+        role_id: String,
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+        /// User IDs, comma-separated (1 to 1000). Each must be a member of the
+        /// organization.
+        #[arg(long)]
+        user_ids: String,
+        #[command(flatten)]
+        confirm: RoleConfirmArgs,
+        #[command(flatten)]
+        page: RolePreviewPageArgs,
+    },
+    /// Take one person out of a role.
+    Remove {
+        /// Role ID (from `role list`).
+        role_id: String,
+        /// User ID (19 digits).
+        user_id: String,
+        /// Org ID (19 digits).
+        #[arg(long, value_name = "ORG_ID")]
+        org: String,
+        #[command(flatten)]
+        confirm: RoleConfirmArgs,
+        #[command(flatten)]
+        page: RolePreviewPageArgs,
+    },
+}
+
 // ─── Webhook ────────────────────────────────────────────────────────────────
 
 /// The scope a `webhook` command acts on: exactly one of org, workspace or
@@ -7125,6 +7350,8 @@ pub enum RipleyCommands {
         /// `high` reasons more deeply with no per-reply step limit; replies are
         /// slower and use more credits. Effort applies to one message — pass it
         /// again on each follow-up that should use it.
+        ///
+        /// During a trial, `high` is accepted but the message runs as `normal`.
         #[arg(long, value_parser = fastio_cli::api::ai::EFFORT_VALUES)]
         effort: Option<String>,
     },
@@ -7194,6 +7421,8 @@ pub enum RipleyCommands {
         /// `high` reasons more deeply with no per-reply step limit; replies are
         /// slower and use more credits. Effort applies to one message — pass it
         /// again on each follow-up that should use it.
+        ///
+        /// During a trial, `high` is accepted but the message runs as `normal`.
         #[arg(long, value_parser = fastio_cli::api::ai::EFFORT_VALUES)]
         effort: Option<String>,
     },
@@ -11550,39 +11779,6 @@ mod lock_org_debug_tests {
     }
 
     #[test]
-    fn org_transfer_claim_debug_redacts_token() {
-        // The bearer transfer-claim token (grants org-ownership claim) must
-        // never render verbatim, on the enum or through the full Cli Debug path.
-        const SECRET: &str = "transfer-bearer-SECRET";
-        let parsed = cli(&["fastio", "org", "transfer-claim", SECRET]);
-        let inner = match &parsed.command {
-            Commands::Org(c) => c,
-            other => panic!("expected Org, got {other:?}"),
-        };
-        let dbg = format!("{inner:?}");
-        assert!(
-            !dbg.contains(SECRET),
-            "transfer-claim token must not leak: {dbg}"
-        );
-        assert!(
-            dbg.contains("<redacted>"),
-            "must show the redaction marker: {dbg}"
-        );
-        let full = format!("{parsed:?}");
-        assert!(
-            !full.contains(SECRET),
-            "Cli Debug must not leak the transfer-claim token: {full}"
-        );
-        assert!(full.contains("<redacted>"));
-
-        // A non-secret OrgCommands variant still renders its fields normally.
-        let listed = cli(&["fastio", "org", "info", "1234567890123456789"]);
-        assert!(format!("{listed:?}").contains("1234567890123456789"));
-    }
-
-    // `OrgCommands` is a large hand-written Debug; this guards against a
-    // formatting regression on a non-secret field while we are here.
-    #[test]
     fn org_create_workspace_debug_renders_fields() {
         let parsed = cli(&[
             "fastio",
@@ -11615,6 +11811,16 @@ mod auth_user_secret_debug_tests {
         let err = Cli::try_parse_from(["fastio", "auth", "signup"])
             .expect_err("`auth signup` must be rejected");
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    /// The platform no longer has transfer tokens, so these must not parse.
+    #[test]
+    fn org_transfer_tokens_are_not_commands() {
+        for command in ["transfer-token", "transfer-claim"] {
+            let err = Cli::try_parse_from(["fastio", "org", command])
+                .expect_err("transfer tokens must be rejected");
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        }
     }
 
     /// `user update --password/--current-password` must redact both secrets on

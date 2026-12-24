@@ -45,6 +45,9 @@ pub mod metadata;
 pub mod org;
 /// File preview endpoints.
 pub mod preview;
+/// Organization role endpoints: roles, their people and groups, and where
+/// they are assigned.
+pub mod role;
 /// Unified (grouped-bucket) search endpoints across a workspace or share.
 pub mod search;
 /// Workspace service account (non-human member + API keys) endpoints.

@@ -33,7 +33,8 @@ Heuristics for agents:
   `--effort high` on `ripley ask` / `ripley chat` (MCP: `effort` on `ask`,
   `chat-create`, `message-send`). `high` reasons more deeply with no per-reply
   step limit, but is slower and uses more credits. Effort applies to one
-  message — pass it again on each follow-up that should use it.
+  message — pass it again on each follow-up that should use it. During a
+  trial, `high` is accepted but the message runs as `normal`.
 - **`turn_limit_reached: true` means "continue", not "failed".** A `normal`
   reply that used up its per-reply step budget wraps up early and may be
   incomplete; the chat is intact. Send an ordinary follow-up such as
@@ -332,7 +333,50 @@ fastio files purge  --workspace WS_ID NODE_ID        # permanent
 # A file's EXTRACTED TEXT (what search and AI indexed), not its raw bytes
 fastio files content --workspace WS_ID NODE_ID --query "termination clause"
 fastio files content --workspace WS_ID NODE_ID --chunk-from 40 --chunk-to 42
+
+# How many files are in here? Everything below a folder, at every depth
+fastio files count --workspace WS_ID --format json              # the whole workspace
+fastio files count FOLDER_NODE_ID --share SHARE_ID --timeout 120
 ```
+
+**Counting files.** Use `files count` (MCP: `files` action `count`), never a
+walk over `files list`.
+
+- The command waits until the count is ready. It exits non-zero when the count
+  fails or is not ready within `--timeout`, and stops early when the server asks
+  for a longer wait than is left. The numbers in a timeout message, or
+  under `progress` with `--no-wait`, are **not an answer**.
+- `complete: false` means the folder was too large to finish and the numbers
+  are a minimum: say "at least", never "exactly".
+- A result is reused for a few minutes; `counted_at` says when it was taken.
+- Only one of your counts runs at a time. To count several folders, wait for
+  each before starting the next.
+- Over MCP one call waits up to 25 seconds. While `state` is `counting`, call it
+  again with the same arguments.
+
+### Members and access
+
+```bash
+fastio member info   --workspace WS_ID USER_ID --format json
+fastio member remove --workspace WS_ID USER_ID --format json
+fastio share members remove SHARE_ID USER_ID --format json
+fastio share members leave SHARE_ID
+```
+
+Someone can have direct access, access through an organization role, or both.
+
+- **Removing someone, or leaving, drops direct access only.** `permissions`,
+  `direct_permission` and `via_roles` in the output are the access that is
+  left, and a warning on stderr names it. `"status": "removed"` alone does not
+  mean the person has no access.
+- `permissions: null` means no access is left. **Missing fields mean the server
+  did not report it**, not that there is none.
+- **Updating someone's level sets the direct level only.** When a role gives a
+  higher level, `permissions` stays at it, and a note on stderr says so.
+- In member details, `permissions` is the effective level. `expires` is absent
+  while a role gives access; the end of the direct access is in
+  `direct_expires`.
+- `email_address` is `null` for service accounts and agents.
 
 ### Upload / download
 
@@ -1144,6 +1188,79 @@ fastio auth status                    # shows account_type: service_account, its
 - **Never paste a service account secret into an MCP tool argument** or any
   other transcript; set it in the environment of the process that needs it.
 
+## Organization roles
+
+A **role** is a named group of organization members, such as "Design". Assign it
+to a workspace or share at a level (`admin`, `member`, `guest` or `view`) and
+everyone in it gets that level there. Access adds up: a person's level is the
+highest of their direct level and their roles' levels. This is not the `--role`
+option of `member` or `share members`, which sets one person's own level.
+
+```bash
+fastio role list --org ORG_ID                     # all roles, with role_count / role_limit
+fastio role list --workspace WS_ID                # roles assigned here (or --share SHARE_ID)
+fastio role available --workspace WS_ID           # roles not assigned here yet
+fastio role create --org ORG_ID --name Design     # no people and no places yet
+fastio role members list ROLE_ID --org ORG_ID     # who is in it, and how they got in
+fastio role assignments ROLE_ID --org ORG_ID      # every place it is assigned to
+fastio role locations --org ORG_ID                # every workspace with its roles
+```
+
+**Changing who has access takes two steps.** `members add`, `members remove`,
+`link-group`, `unlink-group`, `delete`, `assign` and `unassign` need exactly one
+of `--preview`, `--plan-token` or `--yes`:
+
+```bash
+# 1. Preview: who gains or loses access, seats, member limits. Changes nothing.
+fastio role assign ROLE_ID --level member --workspace WS_ID --preview --format json
+# 2. Show the outcome to the person. Once they agree, apply exactly that.
+fastio role assign ROLE_ID --level member --workspace WS_ID --plan-token=TOKEN
+```
+
+- The preview's totals, and the exact command that applies it, are on stderr.
+  With `--format json` or `markdown`, stdout is the response (`plan_token`,
+  `totals`, `seat_delta`, `limits`, `people`, …). With `table` or `csv`, stdout
+  is only the `people` rows; name the other fields with `--fields` to add them.
+  There `totals` is one column per number: name `totals_new`, `totals_lost` and
+  so on, not `totals`. The result of `--yes` has the same columns.
+- Totals cover everyone, but one page of `people` may not: compare it with
+  `pagination.total` and read every page with `--limit` / `--offset`. If a page
+  returns a different `plan_token`, something changed: start again from offset 0.
+- For a share, the levels shown are the access given on the share itself.
+  Someone who is an Admin of it through its workspace stays an Admin only while
+  they keep that workspace access. `shares_as_admin` and
+  `shares_no_longer_admin` count the shares where someone becomes an Admin or
+  stops being one.
+- The command that applies it repeats `--profile` and `--api-base` when they are
+  needed. When a value cannot be printed exactly or holds a password, the note
+  says what to add. A token or API key is never printed: pass one again.
+- Apply signed in as the same person, with a credential that can make changes. A
+  read-only one can only preview.
+- `role groups --format csv` (or `table`) has `sync_connected` and `last_sync`
+  only when `--fields` names them, and no `last_sync` column while it is null.
+- When `exceeds_limit` is true the change cannot be applied.
+- `--yes` previews and applies in one go, stops before applying when a member
+  limit would be exceeded, and reports the preview's totals. Use it only when
+  the person has already agreed to whatever the outcome is.
+- `stale_plan` means the outcome is no longer the one that was previewed, or the
+  token expired. Nothing was changed. Preview again and show the new outcome;
+  the CLI never does that by itself.
+- Writes are sent once and never retried. When the outcome is unknown, the error
+  names the command that shows the current state: run it before trying again.
+- `members add` takes 1 to 1000 user IDs (`--user-ids ID,ID`), all members of
+  the organization. `members remove` takes one.
+- A person who is in a role only through a synced directory group cannot be
+  removed here (`directory_managed_member`): change the group in the directory.
+- Removing a member, or leaving, is refused with `role_access_only` when the
+  access comes only from a role. The error names the roles.
+
+The built-in MCP server has two role tools. `role` is read-only: list,
+available, details, members, groups, assignments, locations and preview (with
+`change`: add-members, remove-member, link-group, unlink-group, delete, assign
+or unassign). `role_manage` holds create, update and those changes. Each change
+requires the `plan_token` of its preview, and there is no equivalent of `--yes`:
+show the person the preview's outcome first.
+
 ## Billing
 
 Org billing lives under `fastio org billing`:
@@ -1157,8 +1274,14 @@ fastio org billing usage ORG_ID              # credit usage
 fastio org billing meters ORG_ID --meter METER [--workspace-id ID | --share-id ID]
 fastio org billing invoices ORG_ID [--starting-after CURSOR]
 fastio org billing details ORG_ID
+fastio org billing payment-method ORG_ID     # card on file (read only)
 fastio org billing members ORG_ID
 ```
+
+`payment-method` shows the card or Link account the next charge uses, and whether
+it can be replaced (`can_replace`, `reason`). Replacing it needs a payment form in
+a browser, so that is done in the web app. When `reason` is `payment_due`, use
+`payment_recovery` from `org billing details` instead.
 
 A `402` / billing error surfaces an actionable hint pointing at
 `fastio org billing plans` / `subscribe`.
@@ -1219,7 +1342,8 @@ It speaks MCP over stdio and exposes the CLI's operations as action-routed tools
 (`ripley`, `fileshare`, `files`, `org`, `workspace`, …). The `files`
 tool mirrors the three ways to reach a file's words: `read` for raw bytes,
 `content` for one file's extracted text as addressed chunks, and `content-many`
-to score up to 10 files against one question in a single call. Tool results are
+to score up to 10 files against one question in a single call. Its `count` action
+counts everything below a folder. Tool results are
 rendered as GitHub-flavored Markdown for compact, high-signal consumption. This
 same guide is available as the `skill://guide` MCP resource and via
 `fastio skill`.

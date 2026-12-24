@@ -93,6 +93,7 @@ for the authoritative live set.
 - auth, user, org, workspace
 - search, files, upload, download, share, fileshare
 - ripley, member, comment, event, watch, webhook, webhook_manage, invitation, dashboard
+- role, role_manage (organization roles; preview an access change and show it to the person first)
 - preview, asset, apps, import, lock, metadata
 - system, id, howto
 

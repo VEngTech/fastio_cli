@@ -215,7 +215,7 @@ async fn read(command: WebhookCommands, ctx: &CommandContext<'_>) -> Result<()> 
 }
 
 /// The scope a command acts on (clap guarantees exactly one flag).
-fn scope_of(args: &WebhookScopeArgs) -> Result<ChangeScope<'_>> {
+pub(super) fn scope_of(args: &WebhookScopeArgs) -> Result<ChangeScope<'_>> {
     match (
         args.org.as_deref(),
         args.workspace.as_deref(),
@@ -315,7 +315,7 @@ fn redacted(mut response: Value) -> Value {
 /// (`columns`), and the page counts go to stderr once instead of onto every
 /// row. An empty page shows the curated header only. An unidentified list
 /// goes through [`render_list`].
-fn render_curated_list(
+pub(super) fn render_curated_list(
     output: &OutputConfig,
     response: &Value,
     spec: &ListSpec,

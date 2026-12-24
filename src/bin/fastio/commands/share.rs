@@ -692,7 +692,10 @@ async fn members(cmd: &ShareMembersCommand, ctx: &CommandContext<'_>) -> Result<
             )
             .await
             .context("failed to update share member")?;
-            ctx.output.render(&value)?;
+            super::member::render_access_change(ctx, &value)?;
+            if let Some(role) = role {
+                super::member::note_higher_access(ctx, &value, role, member_id);
+            }
         }
         ShareMembersCommand::Info {
             share_id,
@@ -719,7 +722,8 @@ async fn members(cmd: &ShareMembersCommand, ctx: &CommandContext<'_>) -> Result<
             let value = api::member::leave(&client, "share", share_id)
                 .await
                 .context("failed to leave share")?;
-            ctx.output.render(&value)?;
+            super::member::render_access_change(ctx, &value)?;
+            super::member::warn_remaining_access(ctx, &value, "you still have");
         }
         ShareMembersCommand::Join { share_id } => {
             validate_share_id(share_id)?;
@@ -733,7 +737,7 @@ async fn members(cmd: &ShareMembersCommand, ctx: &CommandContext<'_>) -> Result<
             member_id,
         } => {
             validate_share_id(share_id)?;
-            api::member::remove_member(&client, "share", share_id, member_id)
+            let response = api::member::remove_member(&client, "share", share_id, member_id)
                 .await
                 .context("failed to remove share member")?;
             let value = json!({
@@ -741,7 +745,7 @@ async fn members(cmd: &ShareMembersCommand, ctx: &CommandContext<'_>) -> Result<
                 "share_id": share_id,
                 "member_id": member_id,
             });
-            ctx.output.render(&value)?;
+            super::member::render_removal(ctx, &response, value, member_id)?;
         }
     }
     Ok(())

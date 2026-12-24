@@ -214,9 +214,10 @@ Pipelines that need machine-parseable output can opt back in with
 
 | Group | Description |
 |-------|-------------|
-| `org` | Org CRUD, billing, members, transfer tokens, discovery, assets |
+| `org` | Org CRUD, billing (incl. `billing payment-method`, the card on file), members, ownership transfer, discovery, assets |
 | `workspace` | Workspace CRUD, search, limits, `jobs-status` (poll async jobs) |
-| `member` | Workspace/share member management |
+| `member` | Workspace/share member management. Removing someone drops their direct access only; the result shows any access an organization role still gives them. Updating sets the direct level only; a higher level from a role still applies |
+| `role` | Organization roles — named groups of members that you assign to workspaces and shares at a level: `list`, `available`, `create`, `details`, `update`, `delete`, `members list\|add\|remove`, `groups`, `link-group`, `unlink-group`, `assignments`, `locations`, `assign`, `unassign`. Changes to who has access take exactly one of `--preview`, `--plan-token <token>` or `--yes`. Not the per-person `--role` permission level |
 | `service-account` | Workspace service accounts — non-human members that use API keys (alias `sa`): list, create, info, update, disable, enable, delete, and `key list/create/revoke`. Admin/owner only; secrets are shown once |
 | `invitation` | List, accept, decline, delete invitations; `join` accepts or declines one by its email key |
 | `dashboard` | Per-workspace dashboard card feed: get, dismiss, undismiss |
@@ -226,7 +227,7 @@ Pipelines that need machine-parseable output can opt back in with
 | Group | Description |
 |-------|-------------|
 | `search` | Unified search — one query across a workspace or share, grouped into `files` / `metadata` / `comments` buckets. Start here for any "find X" |
-| `files` | List, create folders, move, copy, rename, delete, trash, versions, search (flat file list, `--workspace` or `--share`), `content` (a file's extracted text as addressable chunks — relevance `--query`, `--page`, `--chunk-from/--chunk-to`, or `--nodes` to score up to 10 files at once), lock |
+| `files` | List, create folders, move, copy, rename, delete, trash, versions, search (flat file list, `--workspace` or `--share`), `content` (a file's extracted text as addressable chunks — relevance `--query`, `--page`, `--chunk-from/--chunk-to`, or `--nodes` to score up to 10 files at once), `count` (files, folders, notes and links at every depth below a folder), lock |
 | `upload` | File upload (chunked with progress), text upload, URL import, session management |
 | `download` | File download (streaming with progress), folder ZIP, batch |
 | `lock` | Acquire, check status, heartbeat, release file locks |
@@ -253,7 +254,7 @@ Pipelines that need machine-parseable output can opt back in with
 
 | Group | Description |
 |-------|-------------|
-| `ripley` | Fastio's delegated AI agent — ask, chat, history, message management, `transactions`, local-file chat attachments (`chat --attach-local`, `attachment`) (`ai` is a hidden alias). `--effort normal\|high` picks the reply effort per message. Searching is not a Ripley verb — use `search` |
+| `ripley` | Fastio's delegated AI agent — ask, chat, history, message management, `transactions`, local-file chat attachments (`chat --attach-local`, `attachment`) (`ai` is a hidden alias). `--effort normal\|high` picks the reply effort per message (during a trial, `high` runs as `normal`). Searching is not a Ripley verb — use `search` |
 
 ### Platform
 
@@ -283,7 +284,7 @@ The CLI includes a built-in [Model Context Protocol](https://modelcontextprotoco
 fastio mcp
 ```
 
-This exposes the CLI's action-routed tool surface as MCP tools over stdio, compatible with Claude Desktop, VS Code, and other MCP-compatible clients. A few high-risk or local-byte operations (fileshare upload write-back and ws-token, and service account management, which mints secrets) remain CLI-only. Likewise watch destinations: the MCP `watch` tool manages watches and lists destinations, but creating or changing a destination is CLI-only. Webhooks have two MCP tools: `webhook` (read-only) and `webhook_manage`. `create` and `rotate-secret` return the signing secret once, in that result only; `webhook listen` stays CLI-only.
+This exposes the CLI's action-routed tool surface as MCP tools over stdio, compatible with Claude Desktop, VS Code, and other MCP-compatible clients. A few high-risk or local-byte operations (fileshare upload write-back and ws-token, and service account management, which mints secrets) remain CLI-only. Likewise watch destinations: the MCP `watch` tool manages watches and lists destinations, but creating or changing a destination is CLI-only. Webhooks have two MCP tools: `webhook` (read-only) and `webhook_manage`. `create` and `rotate-secret` return the signing secret once, in that result only; `webhook listen` stays CLI-only. Organization roles have two as well: `role` (read-only, includes `preview`) and `role_manage`, where every change to who has access requires the `plan_token` of a preview.
 
 Tool responses are rendered as GitHub-flavored Markdown by default,
 byte-equivalent to the Fastio API's `?output=markdown` output.
