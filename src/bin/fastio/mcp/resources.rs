@@ -20,7 +20,7 @@ const SKILL_GUIDE_URI: &str = "skill://guide";
 
 /// List available MCP resources.
 pub async fn list_resources(state: &McpState) -> ListResourcesResult {
-    let authenticated = state.is_authenticated().await;
+    let authenticated = state.is_usable().await;
     let session_description = if authenticated {
         "Current session status (authenticated)"
     } else {
@@ -44,18 +44,18 @@ pub async fn list_resources(state: &McpState) -> ListResourcesResult {
 pub async fn read_resource(state: &McpState, uri: &str) -> Result<ReadResourceResult, McpError> {
     match uri {
         "session://status" => {
-            let authenticated = state.is_authenticated().await;
-            let status = if authenticated {
+            state.renew_stored_session().await;
+            let status = if let Some(problem) = state.auth_problem().await {
+                serde_json::json!({
+                    "authenticated": false,
+                    "api_base": state.api_base(),
+                    "hint": problem,
+                })
+            } else {
                 serde_json::json!({
                     "authenticated": true,
                     "api_base": state.api_base(),
                     "hint": "Session is active. You can call any tool. This resource does not check what the credential is allowed to do — call the auth tool with action=\"scopes\" for the live view of that."
-                })
-            } else {
-                serde_json::json!({
-                    "authenticated": false,
-                    "api_base": state.api_base(),
-                    "hint": "Not authenticated. Use the auth tool with action=login-start to sign in through the browser (then action=login-status), or action=set-api-key with an API key. Running `fastio auth login` in a terminal also works."
                 })
             };
             // Constructor, not a struct literal: these types are
@@ -79,6 +79,95 @@ pub async fn read_resource(state: &McpState, uri: &str) -> Result<ReadResourceRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words after each `fastio ` in `text` that starts a line or an inline
+    /// code span, up to the end of that line or span.
+    fn named_commands(text: &str) -> Vec<Vec<String>> {
+        // Join string literals continued on the next line.
+        let mut joined = String::new();
+        let mut rest = text;
+        while let Some((head, tail)) = rest.split_once("\\\n") {
+            joined.push_str(head);
+            rest = tail.trim_start();
+        }
+        joined.push_str(rest);
+        let mut found = Vec::new();
+        for (at, name) in joined.match_indices("fastio ") {
+            let span = joined[..at].ends_with('`');
+            let line_start = joined[..at].rfind('\n').map_or(0, |i| i + 1);
+            // Environment assignments may precede a command in a code block.
+            let starts_line = joined[line_start..at]
+                .split_whitespace()
+                .all(|word| word.contains('=') && !word.contains('`'));
+            if !span && !starts_line {
+                continue;
+            }
+            let rest = &joined[at + name.len()..];
+            let end = rest.find(if span { '`' } else { '\n' });
+            let command = &rest[..end.unwrap_or(rest.len())];
+            found.push(command.split_whitespace().map(str::to_owned).collect());
+        }
+        found
+    }
+
+    /// Why `words` name no command of the CLI, if they do not.
+    fn unknown_command(words: &[String]) -> Option<String> {
+        use clap::CommandFactory as _;
+        let mut command = crate::cli::Cli::command();
+        let mut words = words.iter();
+        while let Some(word) = words.next() {
+            if let Some(flag) = word.strip_prefix("--") {
+                let takes_value = command
+                    .get_arguments()
+                    .any(|arg| arg.get_long() == Some(flag) && arg.get_action().takes_values());
+                if takes_value {
+                    words.next();
+                }
+                continue;
+            }
+            // A placeholder, or a pattern for several commands, names none.
+            let plain = word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            if !command.has_subcommands() || !plain {
+                return None;
+            }
+            let Some(next) = command.find_subcommand(word).cloned() else {
+                return Some(format!("{} has no command {word:?}", command.get_name()));
+            };
+            command = next;
+        }
+        None
+    }
+
+    /// Every `fastio ...` command named in the server's texts and in the guides
+    /// exists.
+    #[test]
+    fn named_commands_exist() {
+        let mut count = 0;
+        let mut problems = Vec::new();
+        for (file, text) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("tools.rs", include_str!("tools.rs")),
+            ("prompts.rs", include_str!("prompts.rs")),
+            ("local_files.rs", include_str!("local_files.rs")),
+            ("AGENTS.md", include_str!("../../../../AGENTS.md")),
+            ("README.md", include_str!("../../../../README.md")),
+            (
+                "ARCHITECTURE.md",
+                include_str!("../../../../ARCHITECTURE.md"),
+            ),
+        ] {
+            for words in named_commands(text) {
+                count += 1;
+                if let Some(problem) = unknown_command(&words) {
+                    problems.push(format!("{file}: fastio {}: {problem}", words.join(" ")));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+        assert!(count > 200, "found only {count}");
+        let bad = ["--profile", "work", "auth", "no-such"].map(str::to_owned);
+        assert!(unknown_command(&bad).is_some());
+    }
 
     /// `list_resources` must advertise the `skill://guide` resource with a
     /// markdown mime type so agents can discover the guide.

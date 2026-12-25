@@ -41,8 +41,10 @@ use serde_json::Value;
 /// server- and peer-authored text RAW (table is the TTY default), where an
 /// unstripped ESC would let untrusted content — e.g. a room message body
 /// authored by another agent — inject ANSI sequences into the viewer's
-/// terminal. JSON output is unaffected (serde escapes control characters).
-pub(crate) fn strip_terminal_hostile(s: &str) -> String {
+/// terminal. JSON output escapes the same characters instead
+/// ([`json::escape_hidden`]), which keeps the value unchanged.
+#[must_use]
+pub fn strip_terminal_hostile(s: &str) -> String {
     s.chars()
         .filter(|&c| !markdown::is_stripped_char(c))
         .collect()
@@ -223,7 +225,11 @@ const PAGINATION_SIDECAR_KEYS: &[&str] = &[
 /// every successful one printed a spurious "fields were not shown" warning.
 /// The defining property is *"describes the request, not the payload"* — decide
 /// membership by that, not by which commands happen to be in view.
-const RESPONSE_ANNOTATION_KEYS: &[&str] = &["search_metadata", "metadata_filter"];
+const RESPONSE_ANNOTATION_KEYS: &[&str] = &[
+    "search_metadata",
+    "metadata_filter",
+    "shares_of_unknown_org",
+];
 
 /// Whether a value carries a payload a caller would miss if it were dropped.
 ///
@@ -435,7 +441,13 @@ pub struct OutputConfig {
     /// Optional server-side verbosity (`--detail`); threaded into envelope
     /// GETs as `?output=<detail>`. Orthogonal to [`OutputConfig::format`].
     pub detail: Option<OutputDetail>,
+    /// The [`PAGE_FLAGS`] the running command accepts, named in the
+    /// more-results notice.
+    pub page_flags: Vec<&'static str>,
 }
+
+/// Long names of the flags that ask a command for its next page.
+pub const PAGE_FLAGS: &[&str] = &["cursor", "starting-after", "offset"];
 
 impl OutputConfig {
     /// Build an `OutputConfig` from CLI flags.
@@ -465,10 +477,21 @@ impl OutputConfig {
             no_color,
             quiet,
             detail: OutputDetail::from_flag(detail),
+            page_flags: Vec::new(),
         }
     }
 
+    /// Set the paging flags the running command accepts.
+    #[must_use]
+    pub fn with_page_flags(mut self, flags: Vec<&'static str>) -> Self {
+        self.page_flags = flags;
+        self
+    }
+
     /// Render a JSON value to stdout using the configured format.
+    ///
+    /// Table and CSV show rows only, so when the response says more pages
+    /// follow, one stderr line says so.
     pub fn render(&self, value: &Value) -> Result<(), std::io::Error> {
         if self.quiet {
             return Ok(());
@@ -479,12 +502,24 @@ impl OutputConfig {
         // unconditionally made EVERY render deep-clone the entire response body
         // for nothing — and the no-`--fields` case is the common one, on
         // listings that are the largest payloads the CLI handles.
+        let tabular = matches!(self.format, OutputFormat::Table | OutputFormat::Csv);
         let filtered: Cow<'_, Value> = match self.fields.as_deref() {
+            // Paging state is not a column; tabular output reports it below.
+            Some(f) if !f.is_empty() && tabular => Cow::Owned(format::project(value, f)),
             Some(f) if !f.is_empty() => Cow::Owned(format::filter_fields(value, Some(f))),
             _ => Cow::Borrowed(value),
         };
-        let filtered = filtered.as_ref();
+        self.render_filtered(filtered.as_ref())?;
 
+        if tabular && let Some(notice) = paging_notice(value, &self.page_flags) {
+            // Best effort: the rows were already rendered.
+            let _ = writeln!(std::io::stderr().lock(), "{notice}");
+        }
+        Ok(())
+    }
+
+    /// Render a value that `--fields` was already applied to.
+    fn render_filtered(&self, filtered: &Value) -> Result<(), std::io::Error> {
         // Unified-search responses carry a top-level `buckets` map. The
         // default `flatten_response` path returns only the FIRST array it
         // finds, which would silently drop every bucket but one — so detect
@@ -492,7 +527,7 @@ impl OutputConfig {
         // section. JSON passthrough is unchanged (the bucket structure is
         // already faithfully serialized).
         if self.format != OutputFormat::Json
-            && let Value::Object(map) = &filtered
+            && let Value::Object(map) = filtered
             && let Some(Value::Object(buckets)) = map.get("buckets")
         {
             return render_buckets(buckets, self.format, self.no_color);
@@ -517,6 +552,73 @@ impl OutputConfig {
             OutputFormat::Markdown => markdown::render(filtered),
         }
     }
+}
+
+/// The one-line notice that more pages follow, or `None` when `value` does not
+/// say so with `has_more: true`; or, without `has_more`, with a `next_cursor` or
+/// with a `total` beyond the `offset` and `limit` of this page (top level or
+/// under `pagination`).
+///
+/// `flags` are the [`PAGE_FLAGS`] the command accepts; the notice names the
+/// one that continues the listing.
+fn paging_notice(value: &Value, flags: &[&str]) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let map = value.as_object()?;
+    let read = |key: &str| {
+        map.get(key)
+            .filter(|v| !v.is_null())
+            .or_else(|| map.get("pagination")?.get(key))
+            .filter(|v| !v.is_null())
+    };
+    let number = |key: &str| read(key).and_then(Value::as_u64);
+    // Compared with the limit, not the rows: a list may show more rows than
+    // it counts, such as the replies below each comment.
+    let short_of_total = || match (number("total"), number("offset"), number("limit")) {
+        (Some(total), Some(offset), Some(limit)) => {
+            limit > 0 && offset.saturating_add(limit) < total
+        }
+        _ => false,
+    };
+    let more = match read("has_more") {
+        Some(more) => more.as_bool() == Some(true),
+        None => {
+            read("next_cursor")
+                .and_then(Value::as_str)
+                .is_some_and(|c| !c.is_empty())
+                || short_of_total()
+        }
+    };
+    if !more {
+        return None;
+    }
+    let cursor = read("next_cursor")
+        .or_else(|| read("cursor"))
+        .and_then(Value::as_str)
+        .map(one_line)
+        .filter(|c| !c.is_empty());
+    let by_cursor = flags.iter().find(|f| **f != "offset");
+
+    let mut notice = "more results are available".to_owned();
+    if let (Some(flag), Some(cursor)) = (by_cursor, &cursor) {
+        let _ = write!(notice, "; next page: --{flag} {cursor}");
+        return Some(notice);
+    }
+    if flags.contains(&"offset") {
+        match (number("offset"), number("limit")) {
+            (Some(offset), Some(limit)) if limit > 0 => {
+                let next = offset.saturating_add(limit);
+                let _ = write!(notice, "; next page: --offset {next}");
+            }
+            _ => notice.push_str("; continue with a higher --offset"),
+        }
+    } else if let Some(flag) = by_cursor {
+        let _ = write!(notice, "; continue with --{flag}");
+    }
+    if let Some(cursor) = cursor {
+        let _ = write!(notice, " (next cursor: {cursor})");
+    }
+    Some(notice)
 }
 
 /// Warn on stderr that the flattened render is showing only part of the
@@ -920,6 +1022,81 @@ pub(crate) fn flatten_response(value: &Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn paging_notice_names_the_flag_the_command_accepts() {
+        let nested = json!({
+            "nodes": {"items": [{"id": "a"}]},
+            "pagination": {"has_more": true, "next_cursor": "c\u{1b}2"}
+        });
+        assert_eq!(
+            paging_notice(&nested, &["cursor"]).as_deref(),
+            Some("more results are available; next page: --cursor c2")
+        );
+        assert_eq!(
+            paging_notice(&nested, &[]).as_deref(),
+            Some("more results are available (next cursor: c2)")
+        );
+        let offset = json!({"events": [], "has_more": true, "offset": 50, "limit": 25});
+        assert_eq!(
+            paging_notice(&offset, &["offset"]).as_deref(),
+            Some("more results are available; next page: --offset 75")
+        );
+        let bare = json!({"items": [], "cursor": null, "has_more": true});
+        assert_eq!(
+            paging_notice(&bare, &["offset"]).as_deref(),
+            Some("more results are available; continue with a higher --offset")
+        );
+        // Some lists return the next cursor as `cursor`.
+        let plain = json!({"items": [], "cursor": "c9", "has_more": true});
+        assert_eq!(
+            paging_notice(&plain, &["cursor"]).as_deref(),
+            Some("more results are available; next page: --cursor c9")
+        );
+    }
+
+    #[test]
+    fn paging_notice_accepts_a_next_cursor_without_has_more() {
+        let content = json!({"chunks": [{"text": "a"}], "next_cursor": "c3", "truncated": false});
+        assert_eq!(
+            paging_notice(&content, &["cursor"]).as_deref(),
+            Some("more results are available; next page: --cursor c3")
+        );
+    }
+
+    #[test]
+    fn paging_notice_compares_the_page_with_the_total() {
+        for value in [
+            json!({"web_uploads": [], "total": 80, "limit": 50, "offset": 0}),
+            json!({"sources": [], "pagination": {"total": 80, "limit": 50, "offset": 0}}),
+        ] {
+            assert_eq!(
+                paging_notice(&value, &["offset"]).as_deref(),
+                Some("more results are available; next page: --offset 50"),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn paging_notice_is_silent_on_the_last_page() {
+        for value in [
+            json!({"items": [], "total": 80, "limit": 50, "offset": 50}),
+            json!({"items": [], "total": 50, "limit": 50, "offset": 0}),
+            json!({"items": [], "total": 80}),
+            json!({"items": [], "has_more": false, "total": 80, "limit": 50, "offset": 0}),
+            json!({"items": [], "has_more": false, "next_cursor": "c"}),
+            json!({"items": [], "pagination": {"has_more": false}}),
+            json!({"items": []}),
+            json!({"items": [], "next_cursor": null}),
+            json!({"items": [], "next_cursor": ""}),
+            // Not known to be paging state unless `has_more` says so.
+            json!({"items": [], "cursor": "c"}),
+            json!([{"has_more": true}]),
+        ] {
+            assert_eq!(paging_notice(&value, &["cursor"]), None, "{value}");
+        }
+    }
 
     #[test]
     fn one_line_keeps_text_on_one_line() {

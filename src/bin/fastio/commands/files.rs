@@ -5,16 +5,17 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
 
-use super::secret_output::capture_or_redact_lock_token;
+use super::secret_output::{capture_or_redact_lock_token, resolve_lock_token};
 use super::{CommandContext, PollAction, classify_poll_error};
 use fastio_cli::api;
 use fastio_cli::api::export::PollOutcome;
 use fastio_cli::api::storage::FolderCountState;
 use fastio_cli::client::ApiClient;
 use fastio_cli::error::CliError;
-use fastio_cli::output::{OutputConfig, OutputFormat};
+use fastio_cli::output::{OutputConfig, OutputFormat, strip_terminal_hostile};
 
 /// Which profile a flat file search (`/storage/search/`) runs against.
 ///
@@ -269,6 +270,8 @@ pub enum FilesCommand {
         node_id: String,
         /// Target workspace ID.
         to_workspace: String,
+        /// Destination folder ID, or `root`.
+        parent: String,
     },
     /// Restore a specific version of a file.
     VersionRestore {
@@ -353,7 +356,9 @@ pub enum FileLockCommand {
         /// Node ID.
         node_id: String,
         /// Lock token returned by the acquire command.
-        lock_token: String,
+        lock_token: Option<String>,
+        /// File to read the lock token from instead.
+        lock_token_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -649,7 +654,8 @@ pub async fn execute(command: &FilesCommand, ctx: &CommandContext<'_>) -> Result
             workspace,
             node_id,
             to_workspace,
-        } => transfer(ctx, workspace, node_id, to_workspace).await,
+            parent,
+        } => transfer(ctx, workspace, node_id, to_workspace, parent).await,
         FilesCommand::VersionRestore {
             workspace,
             share,
@@ -753,8 +759,10 @@ async fn file_lock(cmd: &FileLockCommand, ctx: &CommandContext<'_>) -> Result<()
             workspace,
             node_id,
             lock_token,
+            lock_token_file,
         } => {
-            api::storage::lock_release(&client, workspace, node_id, lock_token)
+            let token = resolve_lock_token(lock_token.as_deref(), lock_token_file.as_deref())?;
+            api::storage::lock_release(&client, workspace, node_id, token.expose_secret())
                 .await
                 .context("failed to release lock")?;
             let value = json!({
@@ -803,9 +811,10 @@ async fn list(
 
 /// Get file/folder details for one or more nodes.
 ///
-/// One id keeps the single-node endpoint shape; 2+ ids route through
-/// the bulk endpoint with client-side chunking at
-/// `api::storage::BULK_DETAILS_MAX_IDS`.
+/// One id keeps the single-node endpoint shape; 2+ ids in a workspace route
+/// through the bulk endpoint with client-side chunking at
+/// `api::storage::BULK_DETAILS_MAX_IDS`, and 2+ ids in a share are fetched
+/// one by one.
 /// Runtime cap on positional node IDs per `fastio files info` invocation.
 ///
 /// Bounds wall-time and rate-limit footprint. Enforced here (rather
@@ -899,6 +908,12 @@ async fn run_bulk_info(
     workspace: &str,
     unique: &[String],
 ) -> Result<BulkInfoAggregate> {
+    if context_type == "share" {
+        let resp = api::storage::get_share_nodes_details(client, workspace, unique)
+            .await
+            .context("failed to fetch node details")?;
+        return Ok(aggregate_chunks(unique.len(), vec![resp]));
+    }
     let chunk_size = api::storage::BULK_DETAILS_MAX_IDS;
     let mut chunks: Vec<api::storage::BulkDetailsResponse> = Vec::new();
     for chunk in unique.chunks(chunk_size) {
@@ -1011,9 +1026,7 @@ fn render_bulk_info(ctx: &CommandContext<'_>, agg: &BulkInfoAggregate) -> Result
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             // Server-supplied `node_id` is left empty by the parser
-            // when missing (no synthetic placeholder); render
-            // `<no id>` only at the presentation layer so the data
-            // layer stays clean (round-2 review N3).
+            // when missing; `<no id>` is only for display.
             let nid = if raw_nid.is_empty() {
                 "<no id>"
             } else {
@@ -1027,7 +1040,10 @@ fn render_bulk_info(ctx: &CommandContext<'_>, agg: &BulkInfoAggregate) -> Result
                 .get("message")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            eprintln!("  {nid}: [{code}] {msg}");
+            eprintln!(
+                "{}",
+                strip_terminal_hostile(&format!("  {nid}: [{code}] {msg}"))
+            );
         }
     }
     Ok(())
@@ -1718,18 +1734,20 @@ async fn add_link(
     Ok(())
 }
 
-/// Transfer a node to another workspace.
+/// Copy a node into another workspace.
 async fn transfer(
     ctx: &CommandContext<'_>,
     workspace: &str,
     node_id: &str,
     to_workspace: &str,
+    parent: &str,
 ) -> Result<()> {
     validate_workspace_id(workspace)?;
     validate_node_id(node_id, "node ID")?;
     validate_workspace_id(to_workspace)?;
+    validate_node_id(parent, "destination folder ID")?;
     let client = ctx.build_client()?;
-    let value = api::storage::transfer_node(&client, workspace, node_id, to_workspace)
+    let value = api::storage::transfer_node(&client, workspace, node_id, to_workspace, parent)
         .await
         .context("failed to transfer node")?;
     ctx.output.render(&value)?;
@@ -1924,7 +1942,7 @@ fn render_content_many(ctx: &CommandContext<'_>, value: &serde_json::Value) -> R
                 .get("reason")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown");
-            eprintln!("{id}: {reason}");
+            eprintln!("{}", strip_terminal_hostile(&format!("{id}: {reason}")));
         }
     }
     Ok(())

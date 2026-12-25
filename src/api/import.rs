@@ -91,7 +91,41 @@ pub async fn provision_identity(
         "/cloudsync/workspace/{}/identities/provision/",
         urlencoding::encode(workspace_id),
     );
-    client.post_json(&path, &body).await
+    // Sent once: only the first answer carries the sign-in link.
+    client
+        .post_json_no_replay(
+            &path,
+            &body,
+            Some(
+                "List the workspace's identities before you retry. If one is still provisioning, \
+                 its sign-in link is not shown again: revoke it first, or wait about 15 minutes.",
+            ),
+        )
+        .await
+}
+
+/// Why a [`provision_identity`] response has no sign-in link although a person
+/// still has to sign in, or `None` when nothing is missing.
+///
+/// The link is issued once. Polling the identity never returns it.
+#[must_use]
+pub fn missing_sign_in_link_hint(response: &Value) -> Option<&'static str> {
+    let identity = response.get("identity")?;
+    let waiting = identity.get("status").and_then(Value::as_str) == Some("provisioning")
+        && identity
+            .get("properties")
+            .and_then(|p| p.get("oauth_pending"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    let has_link = response
+        .get("authorize_url")
+        .and_then(Value::as_str)
+        .is_some_and(|url| !url.is_empty());
+    (waiting && !has_link).then_some(
+        "this connection is waiting for a sign-in that was already started, and its sign-in link \
+         is shown only once. Use revoke-identity and then provision-identity to get a new link, \
+         or run provision-identity again about 15 minutes after the first attempt.",
+    )
 }
 
 /// Get identity details.
@@ -374,7 +408,13 @@ pub async fn create_source(
         "/cloudsync/workspace/{}/sources/create/",
         urlencoding::encode(params.workspace_id),
     );
-    client.post_json(&path, &body).await
+    client
+        .post_json_no_replay(
+            &path,
+            &body,
+            Some("List the workspace's import sources before you retry."),
+        )
+        .await
 }
 
 /// Get import source details.
@@ -610,6 +650,47 @@ pub async fn list_writebacks(
     } else {
         client.get_with_params(&path, &params).await
     }
+}
+
+/// Say that a full page of [`list_jobs`] (`key` = `jobs`) or
+/// [`list_writebacks`] (`writebacks`) may not be the last one, or `None` for a
+/// page shorter than its limit.
+///
+/// `pagination.total` counts the rows of the page, so it cannot tell.
+#[must_use]
+pub fn full_page_notice(response: &Value, key: &str) -> Option<String> {
+    let rows = response.get(key)?.as_array()?.len() as u64;
+    let pagination = response.get("pagination")?;
+    let limit = pagination.get("limit")?.as_u64().filter(|l| *l > 0)?;
+    if rows < limit {
+        return None;
+    }
+    let offset = pagination
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(format!(
+        "this page is full, so more {key} may exist (total counts this page only); the next page \
+         starts at offset {}",
+        offset.saturating_add(rows)
+    ))
+}
+
+/// Why a push, retry or resolve response means the file will not be written
+/// back, or `None` when the write-back was queued. The server answers 200
+/// either way.
+#[must_use]
+pub fn writeback_failure(response: &Value) -> Option<String> {
+    let writeback = response.get("writeback")?;
+    if writeback.get("status").and_then(Value::as_str) != Some("failed") {
+        return None;
+    }
+    let reason = writeback
+        .get("error_message")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("no reason given");
+    Some(format!("the write-back was not queued: {reason}"))
 }
 
 /// Get write-back job details.

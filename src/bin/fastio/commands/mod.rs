@@ -94,8 +94,9 @@ pub fn build_client_with_detail(
 ) -> anyhow::Result<fastio_cli::client::ApiClient> {
     let resolved = fastio_cli::auth::token::resolve_token(flag_token, profile_name, config_dir)
         .context("failed to resolve token")?;
-    let t = resolved
-        .ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))?;
+    let t = resolved.ok_or_else(|| {
+        anyhow::anyhow!(fastio_cli::auth::token::missing_credentials(profile_name))
+    })?;
     fastio_cli::client::ApiClient::with_detail(api_base, Some(t), detail)
         .context("failed to create API client")
 }
@@ -137,7 +138,8 @@ impl CommandContext<'_> {
                     eprintln!(
                         "warning: stored credentials expired — proceeding without \
                          authentication (the File Share may require a link password or a \
-                         grant; run `fastio auth login` to authenticate)"
+                         grant; run `{}` to authenticate)",
+                        fastio_cli::auth::token::login_command(self.profile_name)
                     );
                 }
                 None

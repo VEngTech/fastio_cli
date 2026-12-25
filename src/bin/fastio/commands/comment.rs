@@ -270,7 +270,7 @@ fn validate_container_entity_type(entity_type: &str) -> Result<()> {
         anyhow::bail!(
             "entity type 'fileshare' requires a node: a File Share comment always \
              targets a specific file, never the whole container. Use `fastio comment \
-             list --entity-type fileshare --entity-id <id> --node-id <node>` instead."
+             list <node> --entity-type fileshare --entity-id <id>` instead."
         );
     }
     anyhow::ensure!(
@@ -616,15 +616,39 @@ async fn edit(ctx: &CommandContext<'_>, comment_id: &str, text: &str) -> Result<
 /// Delete a comment.
 async fn delete(ctx: &CommandContext<'_>, comment_id: &str) -> Result<()> {
     let client = ctx.build_client()?;
-    api::comment::delete_comment(&client, comment_id)
+    let response = api::comment::delete_comment(&client, comment_id)
         .await
         .context("failed to delete comment")?;
-    let value = json!({
+    let mut value = json!({
         "status": "deleted",
         "comment_id": comment_id,
     });
+    let skipped = api::comment::skipped_replies(&response);
+    // Table and CSV would show the list instead of the comment; the warning
+    // names the replies in every format.
+    if !skipped.is_empty() && !is_tabular(ctx) {
+        value["skipped"] = json!(skipped);
+    }
     ctx.output.render(&value)?;
+    warn_skipped_replies(ctx, &skipped);
     Ok(())
+}
+
+/// Whether the output format shows one list of rows only.
+fn is_tabular(ctx: &CommandContext<'_>) -> bool {
+    matches!(ctx.output.format, OutputFormat::Table | OutputFormat::Csv)
+}
+
+/// Say on stderr which replies a delete left in place.
+fn warn_skipped_replies(ctx: &CommandContext<'_>, skipped: &[&str]) {
+    if skipped.is_empty() || ctx.output.quiet {
+        return;
+    }
+    let ids = fastio_cli::output::strip_terminal_hostile(&skipped.join(", "));
+    eprintln!(
+        "{} these replies were not deleted: {ids}. Their authors or a moderator can delete them.",
+        "warning:".yellow().bold()
+    );
 }
 
 /// Get comment details.
@@ -674,7 +698,16 @@ async fn bulk_delete(ctx: &CommandContext<'_>, comment_ids: &[String]) -> Result
     let value = api::comment::bulk_delete_comments(&client, &ids)
         .await
         .context("failed to bulk-delete comments")?;
-    ctx.output.render(&value)?;
+    // One row per comment: `results` is keyed by id, which is not a list.
+    let rows = is_tabular(ctx)
+        .then(|| value.get("results").and_then(Value::as_object))
+        .flatten()
+        .map(|results| json!({ "results": results.values().collect::<Vec<_>>() }));
+    ctx.output.render(rows.as_ref().unwrap_or(&value))?;
+    warn_skipped_replies(ctx, &api::comment::skipped_replies(&value));
+    if let Some(failure) = api::comment::bulk_delete_failure(&value) {
+        anyhow::bail!(failure);
+    }
     Ok(())
 }
 
@@ -848,7 +881,7 @@ mod tests {
             .expect_err("fileshare has no container-scoped listing");
         let msg = err.to_string();
         assert!(
-            msg.contains("--node-id"),
+            msg.contains("fastio comment list <node> --entity-type fileshare"),
             "the error must point at the working alternative, got: {msg}"
         );
     }

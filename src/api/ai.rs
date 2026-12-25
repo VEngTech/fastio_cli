@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::client::ApiClient;
+use crate::client::{ApiClient, unparseable_response_status};
 use crate::error::{ApiError, CliError};
 
 /// Optional scope/attachment parameters shared by chat create and follow-up
@@ -218,6 +218,27 @@ pub fn build_uploads(attachment_ids: &[String]) -> Option<String> {
     Some(serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_owned()))
 }
 
+/// Refusals of a chat publish because publishing is disabled platform-wide
+/// (HTTP 403), in a workspace and in a share. Other 403s come from access rules.
+pub const PUBLISH_DISABLED_CODES: [u32; 2] = [135_600, 126_328];
+
+/// Refuse a comma-separated scope value with an entry that has no node ID. The
+/// question would otherwise be asked, and billed, without that file or folder.
+///
+/// # Errors
+///
+/// [`CliError::Parse`] naming `label` and the value.
+pub fn check_scope_entries(label: &str, value: &str) -> Result<(), CliError> {
+    let node = |entry: &str| entry.split(':').next().unwrap_or_default().trim().len();
+    if value.split(',').any(|entry| node(entry) == 0) {
+        return Err(CliError::Parse(format!(
+            "{label}: \"{value}\" has an entry with no node ID. Leave the option \
+             out to ask without it."
+        )));
+    }
+    Ok(())
+}
+
 /// Build a `/ai/agent/` structured reference array — the shared JSON shape used
 /// by BOTH the `references` and `subjects` form fields — from CSV inputs.
 ///
@@ -229,8 +250,8 @@ pub fn build_uploads(attachment_ids: &[String]) -> Option<String> {
 /// `nodeId:depth` (depth dropped) → FOLDER items
 /// `{"type":"folder","id":<node>,"folder_details":{"node_id":<node>}}`.
 ///
-/// Entries are trimmed; empty entries skipped; items DEDUPED by `(type, id)`
-/// (first occurrence wins). Returns `None` when no items result (so the caller
+/// Entries are trimmed; empty entries skipped; exact repeats dropped. The same
+/// file with another version is kept: the API settles or refuses it. Returns `None` when no items result (so the caller
 /// omits the field). `serde_json::to_string` of a `Vec<Value>` never fails, so
 /// the fallback arm only satisfies the type.
 fn build_ref_array(file_csvs: &[Option<&str>], folder_csv: Option<&str>) -> Option<String> {
@@ -251,10 +272,11 @@ fn build_ref_array(file_csvs: &[Option<&str>], folder_csv: Option<&str>) -> Opti
             if node.is_empty() {
                 continue;
             }
-            if seen.iter().any(|(t, id)| *t == "file" && id == node) {
+            let pinned = format!("{node}:{version}");
+            if seen.iter().any(|(t, id)| *t == "file" && *id == pinned) {
                 continue;
             }
-            seen.push(("file", node.to_owned()));
+            seen.push(("file", pinned));
             items.push(serde_json::json!({
                 "type": "file",
                 "id": node,
@@ -353,16 +375,19 @@ pub async fn send_message(
     client.post(&path, &form).await
 }
 
-/// Insert `idempotency_key`, generating one when the caller has no preference.
-///
-/// An EMPTY explicit key is treated as "no key" rather than sent as a blank
-/// field — the server would take a blank string as a real key, and every blank
-/// request would then collide with every other one.
+/// The idempotency key to send: the caller's exactly as given, since a changed
+/// key names another turn, or a new one when it is absent or blank. The server
+/// would take a blank string as a real key, and every blank request would then
+/// collide with every other one.
+#[must_use]
+pub fn idempotency_key_or_new(key: Option<&str>) -> String {
+    key.filter(|k| !k.trim().is_empty())
+        .map_or_else(new_idempotency_key, str::to_owned)
+}
+
+/// Insert `idempotency_key`; see [`idempotency_key_or_new`].
 fn insert_idempotency_key(form: &mut HashMap<String, String>, key: Option<&str>) {
-    let key = match key {
-        Some(k) if !k.trim().is_empty() => k.trim().to_owned(),
-        Some(_) | None => new_idempotency_key(),
-    };
+    let key = idempotency_key_or_new(key);
     if !key.is_empty() {
         form.insert("idempotency_key".to_owned(), key);
     }
@@ -504,48 +529,155 @@ pub async fn get_message_details(
     client.get(&path).await
 }
 
-/// List messages in a chat.
-///
-/// `GET /workspace/{workspace_id}/ai/agent/{chat_id}/messages/list/[{offset}]`
-///
-/// The offset is a **path segment**, not a query parameter, per the published
-/// API docs: "A numeric path segment after `/messages/list/` is a pagination
-/// offset (e.g. `.../messages/list/50`)." Sent as `?offset=` it is swallowed —
-/// this endpoint does not declare that query parameter — and `--offset 50`
-/// silently returns page 1, so paging through a long chat re-reads the first
-/// page forever.
-///
-/// The endpoint declares **no query parameters at all** and "returns all
-/// messages in chronological order", so there is no server-side `limit`
-/// either; a `?limit=` is likewise swallowed. Capping the list is done by the
-/// caller on the returned items.
-pub async fn list_messages(
-    client: &ApiClient,
-    workspace_id: &str,
-    chat_id: &str,
-    offset: Option<u32>,
-) -> Result<Value, CliError> {
-    client
-        .get(&messages_list_path(workspace_id, chat_id, offset))
-        .await
+/// Most chats or messages the server returns in one page.
+pub const LIST_PAGE_SIZE: usize = 150;
+
+/// What follows a [`ListPage`], as far as the response shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NextPage {
+    /// Nothing was cut and the page was not full.
+    None,
+    /// More may follow, starting at this offset.
+    Offset(u64),
+    /// More may exist, but this list accepts no offset.
+    Unreachable,
+    /// More exist, but the response does not show at which offset.
+    UnknownOffset,
 }
 
-/// Build the list-messages path, appending the offset as a trailing segment.
-///
-/// Extracted and tested because the difference between a working offset and a
-/// silently-ignored one is invisible in the response: both return page 1.
-fn messages_list_path(workspace_id: &str, chat_id: &str, offset: Option<u32>) -> String {
-    let base = format!(
-        "/workspace/{}/ai/agent/{}/messages/list/",
-        urlencoding::encode(workspace_id),
-        urlencoding::encode(chat_id),
-    );
+/// One page of chats or messages.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ListPage {
+    /// The response body, with its items cut to the requested limit.
+    pub body: Value,
+    /// Whether more may follow.
+    pub next: NextPage,
+}
+
+impl ListPage {
+    /// Cut `body[collection].items` to `limit` and work out what follows.
+    ///
+    /// The server has no `limit` and reports neither a total nor whether more
+    /// follow, so a full page is the only sign that the list may go on.
+    /// `offset` is `None` for a list that cannot be paged.
+    fn new(mut body: Value, collection: &str, limit: Option<u32>, offset: Option<u32>) -> Self {
+        let (received, kept) = Self::cut(&mut body, collection, limit);
+        let next = if kept > 0 && (kept < received || received >= LIST_PAGE_SIZE) {
+            offset.map_or(NextPage::Unreachable, |o| {
+                NextPage::Offset(u64::from(o).saturating_add(kept as u64))
+            })
+        } else {
+            NextPage::None
+        };
+        Self { body, next }
+    }
+
+    /// [`Self::new`] for chats of every kind.
+    ///
+    /// The server takes [`LIST_PAGE_SIZE`] chats from `offset` and then drops
+    /// internal ones, so a short page need not be the last, and the next page
+    /// starts a whole page size on. Where the last shown chat of a cut page
+    /// stands is known only when the page was full, so that none was dropped.
+    fn all_kinds(mut body: Value, limit: Option<u32>, offset: Option<u32>) -> Self {
+        let (received, kept) = Self::cut(&mut body, "chats", limit);
+        let next = match offset {
+            _ if kept == 0 => NextPage::None,
+            None => NextPage::Unreachable,
+            Some(o) if kept < received && received == LIST_PAGE_SIZE => {
+                NextPage::Offset(u64::from(o).saturating_add(kept as u64))
+            }
+            Some(_) if kept < received => NextPage::UnknownOffset,
+            Some(o) => NextPage::Offset(u64::from(o).saturating_add(LIST_PAGE_SIZE as u64)),
+        };
+        Self { body, next }
+    }
+
+    /// Cut `body[collection].items` to `limit`. Returns how many items the
+    /// server sent and how many are left.
+    fn cut(body: &mut Value, collection: &str, limit: Option<u32>) -> (usize, usize) {
+        let Some(list) = body.get_mut(collection).and_then(Value::as_object_mut) else {
+            return (0, 0);
+        };
+        let Some(items) = list.get_mut("items").and_then(Value::as_array_mut) else {
+            return (0, 0);
+        };
+        let received = items.len();
+        if let Some(limit) = limit {
+            items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
+        let kept = items.len();
+        if kept < received {
+            // `count` is the number of items returned.
+            list.insert("count".to_owned(), Value::from(kept));
+        }
+        (received, kept)
+    }
+
+    /// One line saying that more may exist and how to get it, or `None`.
+    /// `offset_arg` is how the caller spells the offset, up to its value
+    /// (`--offset ` or `offset=`).
+    #[must_use]
+    pub fn notice(&self, offset_arg: &str) -> Option<String> {
+        match self.next {
+            NextPage::None => None,
+            NextPage::Offset(next) => Some(format!(
+                "more results may exist; next page: {offset_arg}{next}"
+            )),
+            NextPage::Unreachable => Some(format!(
+                "more results may exist; this list shows at most {LIST_PAGE_SIZE} and cannot be \
+                 paged"
+            )),
+            NextPage::UnknownOffset => Some(
+                "more results exist, but a list of kind `all` that was cut by a limit has no \
+                 known next offset; leave out the limit, or list the kinds `user` and `agent` \
+                 separately"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+/// Append a page offset to a list path. The offset is a **path segment**: the
+/// list endpoints ignore an `?offset=` query parameter and answer page 1.
+fn with_offset(base: String, offset: Option<u32>) -> String {
     match offset {
-        // Offset 0 is page 1, which the bare path already returns — appending it
-        // would send a segment for no reason.
+        // The bare path is page 1.
         None | Some(0) => base,
         Some(o) => format!("{base}{o}"),
     }
+}
+
+/// List messages in a chat, oldest first, up to [`LIST_PAGE_SIZE`] a page.
+///
+/// `GET /{context_type}/{context_id}/ai/agent/{chat_id}/messages/list/[{offset}]`
+///
+/// `limit` is applied here, to the returned items: the endpoint has none.
+pub async fn list_messages(
+    client: &ApiClient,
+    context_type: &str,
+    context_id: &str,
+    chat_id: &str,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Result<ListPage, CliError> {
+    let sub = messages_list_path(chat_id, offset);
+    let body = ai_api(client, context_type, context_id, &sub, "GET", None, None).await?;
+    Ok(ListPage::new(
+        body,
+        "messages",
+        limit,
+        Some(offset.unwrap_or(0)),
+    ))
+}
+
+/// The list-messages path below `/ai/`.
+fn messages_list_path(chat_id: &str, offset: Option<u32>) -> String {
+    with_offset(
+        format!("agent/{}/messages/list/", urlencoding::encode(chat_id)),
+        offset,
+    )
 }
 
 /// Optional filters for [`list_chats`].
@@ -557,9 +689,9 @@ fn messages_list_path(workspace_id: &str, chat_id: &str, offset: Option<u32>) ->
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct ListChatsOptions {
-    /// Maximum number of chats to return.
+    /// Maximum number of chats to return, applied to the returned page.
     pub limit: Option<u32>,
-    /// Number of chats to skip for pagination.
+    /// Number of chats to skip. Not available with `deleted`.
     pub offset: Option<u32>,
     /// Filter by chat kind: `user`, `agent`, or `all`. `None` defers to the
     /// server default (`user`).
@@ -583,40 +715,49 @@ impl ListChatsOptions {
     }
 }
 
-/// List chats in a workspace.
+/// List the chats of a workspace or share, up to [`LIST_PAGE_SIZE`] a page.
 ///
-/// `GET /workspace/{workspace_id}/ai/agent/list/` (or
-/// `.../ai/agent/list/deleted` when `options.deleted` is set). The `kind`
-/// filter (`user`/`agent`/`all`) is threaded through as a query param.
+/// `GET /{context_type}/{context_id}/ai/agent/list/[{offset}]`, or
+/// `.../ai/agent/list/deleted` when `options.deleted` is set. Both use the same
+/// path segment, so an offset with `deleted` is refused before any request.
+/// `kind` (`user`/`agent`/`all`) is a query parameter.
 pub async fn list_chats(
     client: &ApiClient,
-    workspace_id: &str,
+    context_type: &str,
+    context_id: &str,
     options: &ListChatsOptions,
-) -> Result<Value, CliError> {
-    let mut params = HashMap::new();
-    if let Some(l) = options.limit {
-        params.insert("limit".to_owned(), l.to_string());
+) -> Result<ListPage, CliError> {
+    let paged = options.offset.is_some_and(|o| o > 0);
+    if options.deleted && paged {
+        return Err(CliError::Parse(
+            "deleted chats cannot be paged: leave out the offset".to_owned(),
+        ));
     }
-    if let Some(o) = options.offset {
-        params.insert("offset".to_owned(), o.to_string());
-    }
-    if let Some(k) = &options.kind {
-        params.insert("kind".to_owned(), k.clone());
-    }
-    let suffix = if options.deleted {
-        "list/deleted"
+    let sub = if options.deleted {
+        "agent/list/deleted".to_owned()
     } else {
-        "list/"
+        with_offset("agent/list/".to_owned(), options.offset)
     };
-    let path = format!(
-        "/workspace/{}/ai/agent/{suffix}",
-        urlencoding::encode(workspace_id),
-    );
-    if params.is_empty() {
-        client.get(&path).await
+    let params = options
+        .kind
+        .as_ref()
+        .map(|k| HashMap::from([("kind".to_owned(), k.clone())]));
+    let body = ai_api(
+        client,
+        context_type,
+        context_id,
+        &sub,
+        "GET",
+        None,
+        params.as_ref(),
+    )
+    .await?;
+    let offset = (!options.deleted).then(|| options.offset.unwrap_or(0));
+    Ok(if options.kind.as_deref() == Some("all") {
+        ListPage::all_kinds(body, options.limit, offset)
     } else {
-        client.get_with_params(&path, &params).await
-    }
+        ListPage::new(body, "chats", options.limit, offset)
+    })
 }
 
 /// List AI token-usage transactions for a workspace.
@@ -641,7 +782,8 @@ pub async fn transactions(client: &ApiClient, workspace_id: &str) -> Result<Valu
 /// **Share-only** per the published API docs; the caller must reject a
 /// workspace context before calling this. The optional `user_context` form
 /// field guides generation. Generated values are applied directly to the
-/// share server-side.
+/// share server-side, and each call runs the model again, so the request is
+/// sent once.
 pub async fn autotitle(
     client: &ApiClient,
     share_id: &str,
@@ -652,7 +794,14 @@ pub async fn autotitle(
     if let Some(c) = user_context {
         form.insert("user_context".to_owned(), c.to_owned());
     }
-    client.post(&path, &form).await
+    client
+        .post_no_replay(
+            &path,
+            &form,
+            "Check the share's title and description before you retry: they may already have been \
+             generated, and every run uses credits.",
+        )
+        .await
 }
 
 /// Get full details (and history) for a single chat.
@@ -689,7 +838,7 @@ pub async fn update_chat(
     client.post(&path, &form).await
 }
 
-/// Publish a private chat (make it public; one-way).
+/// Publish a private chat (make it public).
 ///
 /// `POST /{context_type}/{context_id}/ai/agent/{chat_id}/publish/`. The body
 /// is empty — an empty form is sent.
@@ -1027,7 +1176,7 @@ pub async fn request_attachment_read(
 /// `token` (and `inline=1` when asked) in the query string.
 ///
 /// # Errors
-/// When either id is empty.
+/// When either id is empty or is not a valid path segment.
 pub fn attachment_read_url(
     api_base: &str,
     workspace_id: &str,
@@ -1036,11 +1185,10 @@ pub fn attachment_read_url(
     inline: bool,
 ) -> Result<String, CliError> {
     let path = attachment_path(workspace_id, Some(attachment_id), "read/")?;
-    let mut url = format!(
-        "{}{path}?token={}",
-        api_base.trim_end_matches('/'),
-        urlencoding::encode(token)
-    );
+    let mut url = crate::request_path::request_url(
+        api_base,
+        &format!("{path}?token={}", urlencoding::encode(token)),
+    )?;
     if inline {
         url.push_str("&inline=1");
     }
@@ -1120,9 +1268,48 @@ pub async fn ai_api_form(
 /// `APP_CONFLICT` → HTTP 409): workspace continue-message, workspace
 /// new-thread, share continue-message, share new-thread. All four are HTTP 409
 /// (source: the Ripley SSE wire contract, §4). Shared by the CLI
-/// `map_ai_send_error` and the MCP `ai_send_err_to_result` so the two
+/// `map_ai_send_error` and the MCP `ai_send_error_text` so the two
 /// error-mapping paths cannot drift out of sync.
 pub const CONVERSATION_TOO_LARGE_CODES: [u32; 4] = [168_116, 153_795, 148_135, 144_657];
+
+/// Whether a failed create or message send may still have created the turn, so
+/// that only a retry with the same idempotency key avoids a second one.
+///
+/// Such a send is repeated automatically, so the last failure says nothing
+/// about the earlier attempts: a rate limit or a refused connection counts too.
+/// A 4xx answer, or a request that could not be built, does not.
+#[must_use]
+pub fn send_outcome_unknown(err: &CliError) -> bool {
+    match err {
+        CliError::Http(e) => !e.is_builder(),
+        // Such as a 4xx page from a gateway.
+        CliError::Parse(_) => !unparseable_response_status(err)
+            .is_some_and(|status| (400..500).contains(&status) && !matches!(status, 408 | 429)),
+        CliError::RateLimit { .. } | CliError::OutcomeUnknown { .. } => true,
+        CliError::Api(api) => match api.http_status {
+            // A success status whose body is not a valid answer.
+            200..=299 => api.code == 0 && api.error_code.is_none(),
+            408 | 429 => true,
+            status => status >= 500,
+        },
+        _ => false,
+    }
+}
+
+/// Whether a failed create or message send went out at all, so that an earlier
+/// automatic attempt may have created the turn whatever the last answer says.
+/// Only an error from before the first attempt rules that out.
+#[must_use]
+pub fn send_was_attempted(err: &CliError) -> bool {
+    match err {
+        CliError::Http(e) => !e.is_builder(),
+        CliError::Auth(_)
+        | CliError::Config(_)
+        | CliError::Io(_)
+        | CliError::InvalidHeaderValue { .. } => false,
+        _ => true,
+    }
+}
 
 /// Return the message-detail object inside a message-details body, handling
 /// BOTH the workspace `message` wrapper and the share `turn` wrapper.
@@ -1223,6 +1410,14 @@ pub fn turn_status(msg: &Value) -> String {
         .and_then(scalar)
         .or_else(|| msg.get("state").and_then(scalar))
         .unwrap_or_default()
+}
+
+/// The status of the turn in the reply to a chat create, when that turn has
+/// already ended: a repeated idempotency key returns the original turn.
+#[must_use]
+pub fn ended_turn_status(create_reply: &Value) -> Option<String> {
+    let status = turn_status(message_detail(create_reply));
+    is_terminal_turn_status(&status).then_some(status)
 }
 
 /// Extract the answer text from a completed turn.
@@ -1426,7 +1621,8 @@ mod tests {
         super::insert_idempotency_key(&mut form, Some("  reuse-me  "));
         assert_eq!(
             form.get("idempotency_key").map(String::as_str),
-            Some("reuse-me")
+            Some("  reuse-me  "),
+            "a changed key would name another turn"
         );
 
         let mut blank = std::collections::HashMap::new();
@@ -1438,42 +1634,101 @@ mod tests {
         );
     }
 
-    /// The offset is a path segment, not `?offset=`.
-    ///
-    /// Both renderings return HTTP 200 and both return page 1 when the offset is
-    /// ignored, so the response cannot tell you which one you sent. Only the
-    /// URL can, which is why this asserts the full literal.
+    /// The offset is a path segment: the server ignores `?offset=`.
     #[test]
     fn messages_list_offset_is_a_path_segment() {
+        let path = super::messages_list_path;
+        assert_eq!(path("chat1", Some(50)), "agent/chat1/messages/list/50");
+        assert_eq!(path("chat1", None), "agent/chat1/messages/list/");
+        assert_eq!(path("chat1", Some(0)), "agent/chat1/messages/list/");
+        assert_eq!(path("c d", Some(7)), "agent/c%20d/messages/list/7");
+    }
+
+    fn page_of(n: usize) -> Value {
+        let items: Vec<Value> = (0..n).map(|i| json!({"seq": i})).collect();
+        json!({"messages": {"count": n, "items": items}})
+    }
+
+    #[test]
+    fn a_limit_cuts_items_and_count_and_gives_the_next_offset() {
+        let page = ListPage::new(page_of(3), "messages", Some(2), Some(10));
         assert_eq!(
-            super::messages_list_path("123", "chat1", Some(50)),
-            "/workspace/123/ai/agent/chat1/messages/list/50"
+            page.body["messages"]["items"],
+            json!([{"seq": 0}, {"seq": 1}])
         );
-        // No offset, and offset 0, are both "page 1" — the bare path.
+        assert_eq!(page.body["messages"]["count"], json!(2));
+        assert_eq!(page.next, NextPage::Offset(12));
+
+        for limit in [None, Some(3), Some(9)] {
+            let page = ListPage::new(page_of(3), "messages", limit, Some(0));
+            assert_eq!(page.body, page_of(3));
+            assert_eq!(page.next, NextPage::None);
+        }
+        let odd = json!({"unexpected": true});
+        let page = ListPage::new(odd.clone(), "messages", Some(1), Some(0));
+        assert_eq!((page.body, page.next), (odd, NextPage::None));
+    }
+
+    #[test]
+    fn a_full_page_says_more_may_exist() {
+        let page = ListPage::new(page_of(150), "messages", None, Some(150));
         assert_eq!(
-            super::messages_list_path("123", "chat1", None),
-            "/workspace/123/ai/agent/chat1/messages/list/"
+            page.notice("--offset ").as_deref(),
+            Some("more results may exist; next page: --offset 300")
         );
-        assert_eq!(
-            super::messages_list_path("123", "chat1", Some(0)),
-            "/workspace/123/ai/agent/chat1/messages/list/"
-        );
-        // A query-string offset is exactly the defect being pinned out.
-        assert!(
-            !super::messages_list_path("123", "chat1", Some(50)).contains("offset="),
-            "the offset must not be sent as a query parameter"
-        );
-        let p = super::messages_list_path("a/b", "c d", Some(7));
-        assert!(p.contains("a%2Fb") && p.contains("c%20d"), "{p}");
+        let page = ListPage::new(page_of(149), "messages", None, Some(0));
+        assert_eq!(page.notice("--offset "), None);
+        // A list without an offset never names one.
+        let page = ListPage::new(page_of(150), "messages", None, None);
+        let notice = page.notice("offset=").unwrap_or_default();
+        assert!(notice.contains("cannot be paged"), "{notice}");
+        assert!(!notice.contains("offset="), "{notice}");
+    }
+
+    #[test]
+    fn a_page_of_every_kind_steps_by_the_server_page_size() {
+        let chats = |n: usize| json!({"chats": {"count": n, "items": vec![json!({}); n]}});
+        let next = |n, limit, offset| ListPage::all_kinds(chats(n), limit, offset).next;
+        assert_eq!(next(149, None, Some(0)), NextPage::Offset(150));
+        assert_eq!(next(80, Some(80), Some(150)), NextPage::Offset(300));
+        assert_eq!(next(0, None, Some(300)), NextPage::None);
+        assert_eq!(next(3, None, None), NextPage::Unreachable);
+        assert_eq!(next(9, Some(5), Some(0)), NextPage::UnknownOffset);
+        assert_eq!(next(150, Some(5), Some(150)), NextPage::Offset(155));
+
+        let page = ListPage::all_kinds(chats(9), Some(5), Some(0));
+        assert_eq!(page.body["chats"]["count"], json!(5));
+        let notice = page.notice("--offset ").unwrap_or_default();
+        assert!(notice.contains("more results exist"), "{notice}");
+        assert!(!notice.contains("--offset"), "{notice}");
+    }
+
+    #[test]
+    fn only_a_refused_send_has_a_known_outcome() {
+        let api = |code, status| CliError::Api(ApiError::new(code, None, "x".to_owned(), status));
+        for err in [
+            api(0, 502),
+            api(1, 500),
+            api(0, 200),
+            CliError::Parse("cut off".to_owned()),
+            CliError::RateLimit {
+                retry_after_secs: 1,
+            },
+        ] {
+            assert!(send_outcome_unknown(&err), "{err:?}");
+        }
+        for err in [api(1, 402), api(1, 406), api(1, 409), api(1, 200)] {
+            assert!(!send_outcome_unknown(&err), "{err:?}");
+        }
     }
 
     use super::{
-        CONVERSATION_TOO_LARGE_CODES, ChatCreateOptions, ChatScope, agent_chat_path,
-        answer_was_truncated, build_cancel_path, build_references, build_subjects,
+        CONVERSATION_TOO_LARGE_CODES, ChatCreateOptions, ChatScope, ListPage, NextPage,
+        agent_chat_path, answer_was_truncated, build_cancel_path, build_references, build_subjects,
         extract_answer_text, extract_clarification_question, is_terminal_turn_status,
-        message_detail, parse_cancel_response, turn_status,
+        message_detail, parse_cancel_response, send_outcome_unknown, turn_status,
     };
-    use crate::error::CliError;
+    use crate::error::{ApiError, CliError};
     use serde_json::{Value, json};
 
     #[test]
@@ -1948,6 +2203,18 @@ mod tests {
                 "input {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn two_versions_of_one_file_are_both_sent() {
+        let scope = ChatScope {
+            files_scope: Some("n1:v1,n1:v2,n1:v1".to_owned()),
+            ..ChatScope::default()
+        };
+        let refs: Value =
+            serde_json::from_str(&build_references(&scope).expect("some")).expect("json");
+        assert_eq!(refs.as_array().map(Vec::len), Some(2), "{refs}");
+        assert_eq!(refs[1]["file_details"]["version_id"], "v2");
     }
 
     #[test]

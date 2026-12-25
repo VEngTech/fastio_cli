@@ -932,7 +932,13 @@ pub async fn create_fileshare(
 ) -> Result<Value, CliError> {
     params.validate()?;
     let path = create_fileshare_path(workspace_id)?;
-    client.post_sensitive_form(&path, &params.to_form()).await
+    client
+        .post_no_replay(
+            &path,
+            &params.to_form(),
+            "List the workspace's File Shares before you retry.",
+        )
+        .await
 }
 
 /// List a workspace's File Shares (offset-paginated).
@@ -1863,10 +1869,9 @@ mod tests {
         use std::sync::atomic::Ordering;
         // The create form can carry a `password` field. A 3xx on the
         // redirect-FOLLOWING client would replay the WHOLE form body (password
-        // included) to the Location target. Routing through
-        // `post_sensitive_form` (no-redirect, fail-closed) must surface a TERMINAL
-        // CliError::Parse after EXACTLY ONE request, leaking neither the redirect
-        // URL nor the password value.
+        // included) to the Location target. The create must instead stop after
+        // EXACTLY ONE request and report an unknown outcome, leaking neither the
+        // redirect URL nor the password value.
         let (addr, count) =
             spawn_counting_redirect_server("307 Temporary Redirect", "http://example.invalid/leak")
                 .await;
@@ -1881,7 +1886,8 @@ mod tests {
             .expect_err("a 3xx on create must fail closed, not be followed");
 
         match &err {
-            CliError::Parse(msg) => {
+            CliError::OutcomeUnknown { .. } => {
+                let msg = err.to_string();
                 assert!(
                     !msg.contains("hunter2-SECRET"),
                     "the password must never appear in the error: {msg}"
@@ -1891,7 +1897,7 @@ mod tests {
                     "neither the Location URL nor the request URL may appear in the error: {msg}"
                 );
             }
-            other => panic!("expected a fail-closed CliError::Parse, got {other:?}"),
+            other => panic!("expected CliError::OutcomeUnknown, got {other:?}"),
         }
         assert_eq!(
             count.load(Ordering::SeqCst),

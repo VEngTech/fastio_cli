@@ -2,10 +2,16 @@
 ///
 /// Handles share CRUD, share file operations, and share member management.
 use anyhow::{Context, Result};
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 
 use super::CommandContext;
+use super::fileshare::password_from;
 use fastio_cli::api;
+
+/// Environment variable read for a share password that is not given on the
+/// command line.
+const PASSWORD_ENV: &str = "FASTIO_SHARE_PASSWORD";
 
 /// Arguments for creating a share (boxed into [`ShareCommand::Create`] because
 /// the full documented create surface is large).
@@ -172,8 +178,8 @@ pub enum ShareCommand {
     PasswordAuth {
         /// Share ID.
         share_id: String,
-        /// Password for the share.
-        password: String,
+        /// Password for the share; read from the environment when omitted.
+        password: Option<String>,
     },
     /// Authenticate as a guest to a share.
     GuestAuth {
@@ -317,7 +323,7 @@ pub enum ShareInvitationCommand {
         role: Option<String>,
         /// Notification preference.
         notify_options: Option<String>,
-        /// Membership expiration datetime.
+        /// Deadline to accept the invitation.
         expires: Option<String>,
     },
     /// Revoke (delete) a share invitation.
@@ -411,7 +417,7 @@ pub async fn execute(command: &ShareCommand, ctx: &CommandContext<'_>) -> Result
         }
         ShareCommand::PasswordAuth { share_id, password } => {
             validate_share_id(share_id)?;
-            password_auth(ctx, share_id, password).await
+            password_auth(ctx, share_id, password.as_deref()).await
         }
         ShareCommand::GuestAuth { share_id } => {
             validate_share_id(share_id)?;
@@ -438,47 +444,72 @@ async fn list(ctx: &CommandContext<'_>, limit: Option<u32>, offset: Option<u32>)
     Ok(())
 }
 
+/// The password to send. The environment variable counts only when `env_applies`,
+/// so a variable set for another share is not applied to an unrelated change.
+fn share_password(flag: Option<&str>, env_applies: bool) -> Option<SecretString> {
+    if flag.is_none() && !env_applies {
+        return None;
+    }
+    password_from(flag, PASSWORD_ENV)
+}
+
+/// Stop before sending when the settings would make the server drop the
+/// password.
+fn ensure_password_kept(request: &api::share::ShareAccessRequest<'_>) -> Result<()> {
+    match request.refusal() {
+        Some(message) => Err(anyhow::anyhow!(message)),
+        None => Ok(()),
+    }
+}
+
 /// Create a share.
 async fn create(ctx: &CommandContext<'_>, args: &ShareCreateArgs) -> Result<()> {
+    let password = share_password(
+        args.password.as_deref(),
+        api::share::is_public_access(args.access_options.as_deref()),
+    );
+    let params = api::share::CreateShareParams {
+        workspace_id: &args.workspace_id,
+        title: &args.name,
+        share_type: args.share_type.as_deref(),
+        description: args.description.as_deref(),
+        access_options: args.access_options.as_deref(),
+        invite: args.invite.as_deref(),
+        storage_mode: args.storage_mode.as_deref(),
+        folder_node_id: args.folder_node_id.as_deref(),
+        create_folder: args.create_folder,
+        folder_name: args.folder_name.as_deref(),
+        password: password.as_ref().map(ExposeSecret::expose_secret),
+        expires: args.expires.as_deref(),
+        notify: args.notify.as_deref(),
+        comments_enabled: args.comments_enabled,
+        download_security: args.download_security.as_deref(),
+        guest_chat_enabled: args.guest_chat_enabled,
+        display_type: args.display_type.as_deref(),
+        workspace_style: args.workspace_style.as_deref(),
+        anonymous_uploads_enabled: args.anonymous_uploads,
+        // Deep Indexing is required server-side; default to false (off).
+        deep_indexing: args.deep_indexing.unwrap_or(false),
+        accent_color: args.accent_color.as_deref(),
+        background_color1: args.background_color1.as_deref(),
+        background_color2: args.background_color2.as_deref(),
+        background_image: args.background_image,
+        link_1: args.link_1.as_deref(),
+        link_2: args.link_2.as_deref(),
+        link_3: args.link_3.as_deref(),
+        owner_defined: args.owner_defined.as_deref(),
+    };
+    let request = params.access_request();
+    ensure_password_kept(&request)?;
     let client = ctx.build_client()?;
-    let value = api::share::create_share(
-        &client,
-        &api::share::CreateShareParams {
-            workspace_id: &args.workspace_id,
-            title: &args.name,
-            share_type: args.share_type.as_deref(),
-            description: args.description.as_deref(),
-            access_options: args.access_options.as_deref(),
-            invite: args.invite.as_deref(),
-            storage_mode: args.storage_mode.as_deref(),
-            folder_node_id: args.folder_node_id.as_deref(),
-            create_folder: args.create_folder,
-            folder_name: args.folder_name.as_deref(),
-            password: args.password.as_deref(),
-            expires: args.expires.as_deref(),
-            notify: args.notify.as_deref(),
-            comments_enabled: args.comments_enabled,
-            download_security: args.download_security.as_deref(),
-            guest_chat_enabled: args.guest_chat_enabled,
-            display_type: args.display_type.as_deref(),
-            workspace_style: args.workspace_style.as_deref(),
-            anonymous_uploads_enabled: args.anonymous_uploads,
-            // Deep Indexing is required server-side; default to false (off).
-            deep_indexing: args.deep_indexing.unwrap_or(false),
-            accent_color: args.accent_color.as_deref(),
-            background_color1: args.background_color1.as_deref(),
-            background_color2: args.background_color2.as_deref(),
-            background_image: args.background_image,
-            link_1: args.link_1.as_deref(),
-            link_2: args.link_2.as_deref(),
-            link_3: args.link_3.as_deref(),
-            owner_defined: args.owner_defined.as_deref(),
-        },
-    )
-    .await
-    .context("failed to create share")?;
+    let value = api::share::create_share(&client, &params)
+        .await
+        .context("failed to create share")?;
     ctx.output.render(&value)?;
-    Ok(())
+    request
+        .verify(&client, api::share::created_share_id(&value))
+        .await
+        .map_err(anyhow::Error::msg)
 }
 
 /// Get share details.
@@ -523,48 +554,60 @@ fn update_has_any_field(a: &ShareUpdateArgs) -> bool {
 
 /// Update share settings.
 async fn update(ctx: &CommandContext<'_>, args: &ShareUpdateArgs) -> Result<()> {
+    let any_field = update_has_any_field(args);
+    let password = share_password(
+        args.password.as_deref(),
+        !any_field || api::share::is_public_access(args.access_options.as_deref()),
+    );
     anyhow::ensure!(
-        update_has_any_field(args),
+        any_field || password.is_some(),
         "at least one update field is required (e.g. --name, --title, --description, \
          --share-type, --access-options, --download-security, --comments-enabled, …)"
     );
+    anyhow::ensure!(
+        args.name.is_none() || args.title.is_none(),
+        "--name and --title both set the share's title; pass only one"
+    );
+    let params = api::share::UpdateShareParams {
+        share_id: &args.share_id,
+        name: args.name.as_deref(),
+        title: args.title.as_deref(),
+        description: args.description.as_deref(),
+        share_type: args.share_type.as_deref(),
+        access_options: args.access_options.as_deref(),
+        invite: args.invite.as_deref(),
+        password: password.as_ref().map(ExposeSecret::expose_secret),
+        expires: args.expires.as_deref(),
+        notify: args.notify.as_deref(),
+        download_enabled: args.download_enabled,
+        comments_enabled: args.comments_enabled,
+        download_security: args.download_security.as_deref(),
+        display_type: args.display_type.as_deref(),
+        workspace_style: args.workspace_style.as_deref(),
+        guest_chat_enabled: args.guest_chat_enabled,
+        deep_indexing: args.deep_indexing,
+        anonymous_uploads_enabled: args.anonymous_uploads,
+        accent_color: args.accent_color.as_deref(),
+        background_color1: args.background_color1.as_deref(),
+        background_color2: args.background_color2.as_deref(),
+        background_image: args.background_image,
+        link_1: args.link_1.as_deref(),
+        link_2: args.link_2.as_deref(),
+        link_3: args.link_3.as_deref(),
+        owner_defined: args.owner_defined.as_deref(),
+        share_link_node_id: args.share_link_node_id.as_deref(),
+    };
+    let request = params.access_request();
+    ensure_password_kept(&request)?;
     let client = ctx.build_client()?;
-    let value = api::share::update_share(
-        &client,
-        &api::share::UpdateShareParams {
-            share_id: &args.share_id,
-            name: args.name.as_deref(),
-            title: args.title.as_deref(),
-            description: args.description.as_deref(),
-            share_type: args.share_type.as_deref(),
-            access_options: args.access_options.as_deref(),
-            invite: args.invite.as_deref(),
-            password: args.password.as_deref(),
-            expires: args.expires.as_deref(),
-            notify: args.notify.as_deref(),
-            download_enabled: args.download_enabled,
-            comments_enabled: args.comments_enabled,
-            download_security: args.download_security.as_deref(),
-            display_type: args.display_type.as_deref(),
-            workspace_style: args.workspace_style.as_deref(),
-            guest_chat_enabled: args.guest_chat_enabled,
-            deep_indexing: args.deep_indexing,
-            anonymous_uploads_enabled: args.anonymous_uploads,
-            accent_color: args.accent_color.as_deref(),
-            background_color1: args.background_color1.as_deref(),
-            background_color2: args.background_color2.as_deref(),
-            background_image: args.background_image,
-            link_1: args.link_1.as_deref(),
-            link_2: args.link_2.as_deref(),
-            link_3: args.link_3.as_deref(),
-            owner_defined: args.owner_defined.as_deref(),
-            share_link_node_id: args.share_link_node_id.as_deref(),
-        },
-    )
-    .await
-    .context("failed to update share")?;
+    let value = api::share::update_share(&client, &params)
+        .await
+        .context("failed to update share")?;
     ctx.output.render(&value)?;
-    Ok(())
+    request
+        .verify(&client, Some(&args.share_id))
+        .await
+        .map_err(anyhow::Error::msg)
 }
 
 /// Delete a share.
@@ -836,9 +879,16 @@ async fn unarchive(ctx: &CommandContext<'_>, share_id: &str) -> Result<()> {
 }
 
 /// Authenticate to a password-protected share.
-async fn password_auth(ctx: &CommandContext<'_>, share_id: &str, password: &str) -> Result<()> {
+async fn password_auth(
+    ctx: &CommandContext<'_>,
+    share_id: &str,
+    password: Option<&str>,
+) -> Result<()> {
+    let password = password_from(password, PASSWORD_ENV).with_context(|| {
+        format!("a share password is required: set {PASSWORD_ENV}, or pass it as an argument")
+    })?;
     let client = ctx.build_client()?;
-    let value = api::share::password_auth_share(&client, share_id, password)
+    let value = api::share::password_auth_share(&client, share_id, password.expose_secret())
         .await
         .context("failed to authenticate to share")?;
     ctx.output.render(&value)?;

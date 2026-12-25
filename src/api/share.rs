@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::client::ApiClient;
 use crate::error::CliError;
+use crate::output::one_line;
 
 /// Insert an optional string form field when present.
 fn put_str(form: &mut HashMap<String, String>, key: &str, value: Option<&str>) {
@@ -51,6 +52,173 @@ pub async fn list_shares(
     } else {
         client.get_with_params("/shares/all/", &params).await
     }
+}
+
+/// The `access_options` value that makes a share public. A share password works
+/// only with this one.
+pub const ACCESS_ANYONE: &str = "Anyone with the link";
+
+/// Whether two `access_options` values are the same option (the server ignores
+/// case).
+fn same_access(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Whether `access` is [`ACCESS_ANYONE`].
+#[must_use]
+pub fn is_public_access(access: Option<&str>) -> bool {
+    access.is_some_and(|a| same_access(a, ACCESS_ANYONE))
+}
+
+/// The access settings one create or update call asks for.
+///
+/// Comments and file notifications need signed-in guests, which conflicts with
+/// a public link and its password. The server refuses such a change with a
+/// `406` (`password_would_be_removed`), or answers success after it applied a
+/// narrower access level and dropped the password. [`Self::refusal`] catches
+/// the combinations visible in the call, and [`Self::verify`] reads the share
+/// back to catch the rest.
+#[derive(Clone, Copy, Default)]
+pub struct ShareAccessRequest<'a> {
+    /// Requested access options.
+    pub access_options: Option<&'a str>,
+    /// Requested password; `"null"` or `""` clears it on an update.
+    pub password: Option<&'a str>,
+    /// Requested comments setting.
+    pub comments_enabled: Option<bool>,
+    /// Requested notification preference.
+    pub notify: Option<&'a str>,
+    /// Requested downloads switch, the older form of `download_security`.
+    pub download_enabled: Option<bool>,
+    /// Requested download security level.
+    pub download_security: Option<&'a str>,
+}
+
+impl<'a> ShareAccessRequest<'a> {
+    /// Whether the call sets a password.
+    fn sets_password(&self) -> bool {
+        self.password.is_some_and(|p| !p.is_empty() && p != "null")
+    }
+
+    /// The access level the share must end up with, or `None` when the call
+    /// asks for neither an access level nor a password.
+    fn expected_access(&self) -> Option<&'a str> {
+        self.access_options
+            .filter(|a| !a.trim().is_empty())
+            .or_else(|| self.sets_password().then_some(ACCESS_ANYONE))
+    }
+
+    /// Why the call must not be sent, when it combines settings under which
+    /// the server would refuse or drop the password, or two download settings
+    /// that contradict each other.
+    #[must_use]
+    pub fn refusal(&self) -> Option<&'static str> {
+        match (self.download_enabled, self.download_security) {
+            (Some(false), Some(level)) if level != "high" => {
+                return Some(
+                    "turning downloads off (download_enabled=false) means download security \
+                     \"high\", which contradicts the level given. Set download security only. \
+                     Nothing was sent.",
+                );
+            }
+            (Some(true), Some("medium" | "high")) => {
+                return Some(
+                    "turning downloads on (download_enabled=true) contradicts download security \
+                     \"high\", which turns them off, and \"medium\", which keeps guests from \
+                     downloading. Set download security only. Nothing was sent.",
+                );
+            }
+            _ => {}
+        }
+        if !is_public_access(self.access_options) || !self.sets_password() {
+            return None;
+        }
+        if self.comments_enabled == Some(true) {
+            return Some(
+                "a password with access \"Anyone with the link\" cannot be combined with comments \
+                 enabled, which need a registered account: the server refuses this or drops the password. \
+                 Turn comments off, or choose another access option without a password. Nothing \
+                 was sent.",
+            );
+        }
+        if self.notify.is_some_and(|n| n != "never") {
+            return Some(
+                "a password with access \"Anyone with the link\" cannot be combined with file \
+                 notifications, which need a registered account: the server refuses this or \
+                 drops the password. Set notify to never, or choose another access option without a \
+                 password. Nothing was sent.",
+            );
+        }
+        None
+    }
+
+    /// Read the share back and check that it has the access level asked for.
+    ///
+    /// `share_id` is `None` when a create response did not name the share.
+    /// Does nothing when the call set neither an access level nor a password.
+    /// The error is the full message for the user.
+    pub async fn verify(&self, client: &ApiClient, share_id: Option<&str>) -> Result<(), String> {
+        let Some(expected) = self.expected_access() else {
+            return Ok(());
+        };
+        let Some(share_id) = share_id else {
+            return Err(unverified_message(
+                "the share",
+                "the response did not include its ID",
+            ));
+        };
+        let subject = format!("share {}", one_line(share_id));
+        // The shorter response forms leave out `access_options`.
+        let full = HashMap::from([("output".to_owned(), "full".to_owned())]);
+        let details = client
+            .get_with_params::<Value>(&share_details_path(share_id), &full)
+            .await
+            .map_err(|e| unverified_message(&subject, &e.to_string()))?;
+        let Some(actual) = share_field(&details, "access_options") else {
+            return Err(unverified_message(
+                &subject,
+                "its details do not show the access level",
+            ));
+        };
+        if same_access(actual, expected) {
+            return Ok(());
+        }
+        let password = if self.sets_password() {
+            "The password may not be set."
+        } else {
+            "A password it had may have been removed."
+        };
+        Err(format!(
+            "{subject} exists, but its access is now \"{}\", not \"{}\" as requested. {password} \
+             Comments, file notifications, or a change of share type can cause this. Check the \
+             share's settings before you give anyone the link.",
+            one_line(actual),
+            one_line(expected),
+        ))
+    }
+}
+
+/// The message for a change that was sent but could not be checked.
+fn unverified_message(subject: &str, cause: &str) -> String {
+    format!(
+        "the change to {subject} was sent, but its access could not be verified: {cause}. Check \
+         the share's access and password before you give anyone the link."
+    )
+}
+
+/// A string field of a share response, nested under `share` or at the top.
+fn share_field<'a>(response: &'a Value, key: &str) -> Option<&'a str> {
+    response
+        .get("share")
+        .and_then(|s| s.get(key))
+        .or_else(|| response.get(key))
+        .and_then(Value::as_str)
+}
+
+/// The share ID in a [`create_share`] response.
+#[must_use]
+pub fn created_share_id(response: &Value) -> Option<&str> {
+    share_field(response, "id")
 }
 
 /// Parameters for creating a new share.
@@ -120,6 +288,21 @@ pub struct CreateShareParams<'a> {
     pub owner_defined: Option<&'a str>,
 }
 
+impl<'a> CreateShareParams<'a> {
+    /// The access settings to check before and after sending.
+    #[must_use]
+    pub fn access_request(&self) -> ShareAccessRequest<'a> {
+        ShareAccessRequest {
+            access_options: self.access_options,
+            password: self.password,
+            comments_enabled: self.comments_enabled,
+            notify: self.notify,
+            download_enabled: None,
+            download_security: self.download_security,
+        }
+    }
+}
+
 /// Build the form body for [`create_share`] (pure; unit-tested).
 fn build_create_share_form(params: &CreateShareParams<'_>) -> HashMap<String, String> {
     let mut form = HashMap::new();
@@ -173,15 +356,25 @@ pub async fn create_share(
         "/workspace/{}/create/share/",
         urlencoding::encode(params.workspace_id),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(
+            &path,
+            &form,
+            "List the workspace's shares before you retry.",
+        )
+        .await
 }
 
 /// Get share details.
 ///
 /// `GET /share/{share_id}/details/`
 pub async fn get_share_details(client: &ApiClient, share_id: &str) -> Result<Value, CliError> {
-    let path = format!("/share/{}/details/", urlencoding::encode(share_id),);
-    client.get(&path).await
+    client.get(&share_details_path(share_id)).await
+}
+
+/// Path of the share details endpoint.
+fn share_details_path(share_id: &str) -> String {
+    format!("/share/{}/details/", urlencoding::encode(share_id))
 }
 
 /// Parameters for updating share settings.
@@ -192,7 +385,7 @@ pub async fn get_share_details(client: &ApiClient, share_id: &str) -> Result<Val
 pub struct UpdateShareParams<'a> {
     /// Share ID.
     pub share_id: &'a str,
-    /// New share display name.
+    /// Alias for `title`, used when `title` is `None`.
     pub name: Option<&'a str>,
     /// New display title (2-80 chars), or `"null"` to clear.
     pub title: Option<&'a str>,
@@ -247,11 +440,25 @@ pub struct UpdateShareParams<'a> {
     pub share_link_node_id: Option<&'a str>,
 }
 
+impl<'a> UpdateShareParams<'a> {
+    /// The access settings to check before and after sending.
+    #[must_use]
+    pub fn access_request(&self) -> ShareAccessRequest<'a> {
+        ShareAccessRequest {
+            access_options: self.access_options,
+            password: self.password,
+            comments_enabled: self.comments_enabled,
+            notify: self.notify,
+            download_enabled: self.download_enabled,
+            download_security: self.download_security,
+        }
+    }
+}
+
 /// Build the form body for [`update_share`] (pure; unit-tested).
 fn build_update_share_form(params: &UpdateShareParams<'_>) -> HashMap<String, String> {
     let mut form = HashMap::new();
-    put_str(&mut form, "name", params.name);
-    put_str(&mut form, "title", params.title);
+    put_str(&mut form, "title", params.title.or(params.name));
     put_str(&mut form, "description", params.description);
     put_str(&mut form, "share_type", params.share_type);
     put_str(&mut form, "access_options", params.access_options);
@@ -259,9 +466,17 @@ fn build_update_share_form(params: &UpdateShareParams<'_>) -> HashMap<String, St
     put_str(&mut form, "password", params.password);
     put_str(&mut form, "expires", params.expires);
     put_str(&mut form, "notify", params.notify);
-    put_bool(&mut form, "download_enabled", params.download_enabled);
     put_bool(&mut form, "comments_enabled", params.comments_enabled);
-    put_str(&mut form, "download_security", params.download_security);
+    // `download_enabled` is sent as the level it stands for, so that `false`
+    // turns downloads off instead of only restricting them.
+    let level_for_enabled = params
+        .download_enabled
+        .map(|enabled| if enabled { "off" } else { "high" });
+    put_str(
+        &mut form,
+        "download_security",
+        params.download_security.or(level_for_enabled),
+    );
     put_str(&mut form, "display_type", params.display_type);
     put_str(&mut form, "workspace_style", params.workspace_style);
     put_bool(&mut form, "guest_chat_enabled", params.guest_chat_enabled);
@@ -405,8 +620,9 @@ pub struct AddShareMemberParams<'a> {
     pub share_id: &'a str,
     /// Email address (invite) or 19-digit user ID (add existing user).
     pub email_or_user_id: &'a str,
-    /// Permission level: `admin`, `member`, `guest`, `view` (default `member`).
-    /// Cannot be `owner` (use transfer ownership).
+    /// Permission level: `admin`, `member`, `guest`, `view`. Cannot be `owner`
+    /// (use transfer ownership). When omitted, a current member keeps their
+    /// role and a new one becomes `member`.
     pub permissions: Option<&'a str>,
     /// Notification preference (existing-user add).
     pub notify_options: Option<&'a str>,
@@ -423,14 +639,12 @@ pub struct AddShareMemberParams<'a> {
 /// Build the form body for [`add_share_member`] (pure; unit-tested).
 fn build_add_share_member_form(params: &AddShareMemberParams<'_>) -> HashMap<String, String> {
     let mut form = HashMap::new();
-    // `permissions` defaults to `member` server-side; send it explicitly.
-    form.insert(
-        "permissions".to_owned(),
-        params.permissions.unwrap_or("member").to_owned(),
-    );
+    put_str(&mut form, "permissions", params.permissions);
     put_str(&mut form, "notify_options", params.notify_options);
     put_str(&mut form, "expires", params.expires);
-    put_bool(&mut form, "force_notification", params.force_notification);
+    if params.force_notification == Some(true) {
+        form.insert("notification".to_owned(), "force".to_owned());
+    }
     put_str(&mut form, "message", params.message);
     put_str(&mut form, "invitation_expires", params.invitation_expires);
     form
@@ -449,7 +663,9 @@ pub async fn add_share_member(
         urlencoding::encode(params.share_id),
         urlencoding::encode(params.email_or_user_id),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(&path, &form, "Check the member and invitation lists before you retry: a repeated invitation is emailed again.")
+        .await
 }
 
 /// Get public details for a share (no auth required for some shares).
@@ -511,8 +727,9 @@ pub async fn available_shares(client: &ApiClient) -> Result<Value, CliError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AddShareMemberParams, CreateShareParams, UpdateShareParams, build_add_share_member_form,
-        build_create_share_form, build_update_share_form,
+        ACCESS_ANYONE, AddShareMemberParams, CreateShareParams, ShareAccessRequest,
+        UpdateShareParams, build_add_share_member_form, build_create_share_form,
+        build_update_share_form,
     };
 
     /// Helper: a `CreateShareParams` with only the required fields set.
@@ -734,7 +951,119 @@ mod tests {
     }
 
     #[test]
-    fn add_member_form_defaults_permissions_to_member() {
+    fn update_form_sends_download_enabled_as_a_security_level() {
+        for (enabled, level) in [(false, "high"), (true, "off")] {
+            let mut params = minimal_update("123");
+            params.download_enabled = Some(enabled);
+            let form = build_update_share_form(&params);
+            assert_eq!(
+                form.get("download_security").map(String::as_str),
+                Some(level)
+            );
+            assert!(!form.contains_key("download_enabled"));
+
+            params.download_security = Some("medium");
+            let form = build_update_share_form(&params);
+            assert_eq!(
+                form.get("download_security").map(String::as_str),
+                Some("medium")
+            );
+        }
+    }
+
+    #[test]
+    fn update_form_sends_name_as_title() {
+        let mut params = minimal_update("123");
+        params.name = Some("X");
+        let form = build_update_share_form(&params);
+        assert_eq!(form.get("title").map(String::as_str), Some("X"));
+        assert!(!form.contains_key("name"));
+    }
+
+    #[test]
+    fn public_access_with_a_password_refuses_comments_and_notifications() {
+        let base = ShareAccessRequest {
+            access_options: Some("anyone with the LINK"),
+            password: Some("hunter22"),
+            ..ShareAccessRequest::default()
+        };
+        assert!(base.refusal().is_none());
+        let comments = ShareAccessRequest {
+            comments_enabled: Some(true),
+            ..base
+        };
+        assert!(comments.refusal().is_some_and(|m| m.contains("comments")));
+        let notify = ShareAccessRequest {
+            notify: Some("notify_on_file_received"),
+            ..base
+        };
+        assert!(notify.refusal().is_some_and(|m| m.contains("notify")));
+        for allowed in [
+            ShareAccessRequest {
+                comments_enabled: Some(false),
+                notify: Some("never"),
+                ..base
+            },
+            ShareAccessRequest {
+                password: None,
+                ..comments
+            },
+            ShareAccessRequest {
+                password: Some("null"),
+                ..comments
+            },
+            ShareAccessRequest {
+                access_options: Some("Anyone with a registered account"),
+                ..comments
+            },
+        ] {
+            assert!(allowed.refusal().is_none());
+        }
+    }
+
+    #[test]
+    fn contradictory_download_settings_are_refused() {
+        for (enabled, level, refused) in [
+            (Some(false), Some("off"), true),
+            (Some(false), Some("medium"), true),
+            (Some(true), Some("high"), true),
+            (Some(false), Some("high"), false),
+            (Some(true), Some("medium"), true),
+            (Some(true), None, false),
+            (None, Some("medium"), false),
+            (Some(true), Some("off"), false),
+            (Some(false), None, false),
+            (None, Some("off"), false),
+        ] {
+            let mut params = minimal_update("123");
+            params.download_enabled = enabled;
+            params.download_security = level;
+            assert_eq!(
+                params.access_request().refusal().is_some(),
+                refused,
+                "{enabled:?} {level:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_password_alone_expects_public_access() {
+        let request = |access_options, password| ShareAccessRequest {
+            access_options,
+            password,
+            ..ShareAccessRequest::default()
+        };
+        assert_eq!(
+            request(None, Some("hunter22")).expected_access(),
+            Some(ACCESS_ANYONE)
+        );
+        assert_eq!(request(None, Some("")).expected_access(), None);
+        assert_eq!(request(None, None).expected_access(), None);
+        assert_eq!(request(Some("X"), Some("p")).expected_access(), Some("X"));
+    }
+
+    #[test]
+    fn add_member_form_omits_permissions_without_a_role() {
         let form = build_add_share_member_form(&AddShareMemberParams {
             share_id: "123",
             email_or_user_id: "user@example.com",
@@ -745,7 +1074,7 @@ mod tests {
             message: None,
             invitation_expires: None,
         });
-        assert_eq!(form.get("permissions").map(String::as_str), Some("member"));
+        assert!(form.is_empty(), "{form:?}");
     }
 
     #[test]
@@ -765,10 +1094,8 @@ mod tests {
             form.get("notify_options").map(String::as_str),
             Some("Notify me in app and via email")
         );
-        assert_eq!(
-            form.get("force_notification").map(String::as_str),
-            Some("true")
-        );
+        assert_eq!(form.get("notification").map(String::as_str), Some("force"));
+        assert!(!form.contains_key("force_notification"));
         assert_eq!(form.get("message").map(String::as_str), Some("Join us"));
         assert_eq!(
             form.get("invitation_expires").map(String::as_str),

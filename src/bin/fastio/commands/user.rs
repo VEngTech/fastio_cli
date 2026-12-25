@@ -2,10 +2,18 @@
 ///
 /// Handles user profile info, update, avatar management, and settings.
 use anyhow::{Context, Result};
-use serde_json::json;
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Value, json};
 
 use super::CommandContext;
+use super::fileshare::password_from;
 use fastio_cli::api;
+
+/// Environment variables read for secrets that are not given on the command
+/// line.
+const NEW_PASSWORD_ENV: &str = "FASTIO_NEW_PASSWORD";
+const CURRENT_PASSWORD_ENV: &str = "FASTIO_CURRENT_PASSWORD";
+const EMAIL_CHANGE_TOKEN_ENV: &str = "FASTIO_EMAIL_CHANGE_TOKEN";
 
 /// User subcommand variants.
 ///
@@ -103,7 +111,7 @@ pub enum UserEmailChangeCommand {
     /// Confirm a pending email-address change.
     Confirm {
         /// One-time confirmation token.
-        token: String,
+        token: Option<String>,
     },
 }
 
@@ -310,6 +318,15 @@ async fn user_invitations(cmd: &UserInvitationsCommand, ctx: &CommandContext<'_>
     Ok(())
 }
 
+/// The id in a reply of [`api::user::get_me`], which nests it under `user`. A
+/// top-level `id` or `profile_id` is accepted too.
+pub(crate) fn own_user_id(me: &Value) -> Option<&str> {
+    ["/user/id", "/id", "/profile_id"]
+        .iter()
+        .filter_map(|path| me.pointer(path)?.as_str())
+        .find(|id| !id.is_empty())
+}
+
 /// Handle user asset subcommands.
 async fn user_asset(cmd: &UserAssetCommand, ctx: &CommandContext<'_>) -> Result<()> {
     let client = ctx.build_client()?;
@@ -330,11 +347,7 @@ async fn user_asset(cmd: &UserAssetCommand, ctx: &CommandContext<'_>) -> Result<
             let me = api::user::get_me(&client)
                 .await
                 .context("failed to get current user")?;
-            let user_id = me
-                .get("id")
-                .or_else(|| me.get("profile_id"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("could not determine user ID"))?;
+            let user_id = own_user_id(&me).context("could not determine user ID")?;
             api::user::delete_user_asset(&client, user_id, asset_type)
                 .await
                 .context("failed to delete user asset")?;
@@ -348,11 +361,7 @@ async fn user_asset(cmd: &UserAssetCommand, ctx: &CommandContext<'_>) -> Result<
             let me = api::user::get_me(&client)
                 .await
                 .context("failed to get current user")?;
-            let user_id = me
-                .get("id")
-                .or_else(|| me.get("profile_id"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("could not determine user ID"))?;
+            let user_id = own_user_id(&me).context("could not determine user ID")?;
             let value = api::user::upload_user_asset(&client, user_id, asset_type, file)
                 .await
                 .context("failed to upload user asset")?;
@@ -368,6 +377,7 @@ async fn user_asset(cmd: &UserAssetCommand, ctx: &CommandContext<'_>) -> Result<
                 user_id,
                 asset_type,
                 std::path::Path::new(output.as_str()),
+                fastio_cli::client::ExistingFile::Replace,
             )
             .await
             .context("failed to read user asset")?;
@@ -407,17 +417,28 @@ struct UpdateArgs<'a> {
 /// Update user profile fields (name, phone, password).
 async fn update(ctx: &CommandContext<'_>, args: UpdateArgs<'_>) -> Result<()> {
     let effective_first = args.first_name.or(args.display_name);
+    let other_setting = effective_first.is_some()
+        || args.last_name.is_some()
+        || args.phone_country.is_some()
+        || args.phone_number.is_some();
+    // A variable left in the environment must not change the password along
+    // with an unrelated setting.
+    let password = if args.password.is_none() && other_setting {
+        None
+    } else {
+        password_from(args.password, NEW_PASSWORD_ENV)
+    };
+    let current_password = if password.is_some() {
+        password_from(args.current_password, CURRENT_PASSWORD_ENV)
+    } else {
+        args.current_password.map(SecretString::from)
+    };
 
-    if effective_first.is_none()
-        && args.last_name.is_none()
-        && args.phone_country.is_none()
-        && args.phone_number.is_none()
-        && args.password.is_none()
-    {
+    if !other_setting && password.is_none() {
         anyhow::bail!(
             "at least one update field is required \
              (--first-name, --last-name, --display-name, --phone-country, \
-             --phone-number, or --password)"
+             --phone-number, or --password / {NEW_PASSWORD_ENV})"
         );
     }
     // Phone country and number must be set together (server requires the pair).
@@ -433,8 +454,8 @@ async fn update(ctx: &CommandContext<'_>, args: UpdateArgs<'_>) -> Result<()> {
             last_name: args.last_name,
             phone_country: args.phone_country,
             phone_number: args.phone_number,
-            password: args.password,
-            current_password: args.current_password,
+            password: password.as_ref().map(ExposeSecret::expose_secret),
+            current_password: current_password.as_ref().map(ExposeSecret::expose_secret),
             ..Default::default()
         },
     )
@@ -455,11 +476,12 @@ async fn email_change(cmd: &UserEmailChangeCommand, ctx: &CommandContext<'_>) ->
             // Step 1: request the change via /user/update/. The server emails a
             // confirmation link to the new address; the change applies only
             // after `confirm`.
+            let current = password_from(current_password.as_deref(), CURRENT_PASSWORD_ENV);
             api::user::update_user(
                 &client,
                 &api::user::UserUpdate {
                     email_address: Some(new_email),
-                    current_password: current_password.as_deref(),
+                    current_password: current.as_ref().map(ExposeSecret::expose_secret),
                     ..Default::default()
                 },
             )
@@ -469,13 +491,20 @@ async fn email_change(cmd: &UserEmailChangeCommand, ctx: &CommandContext<'_>) ->
                 "status": "email_change_requested",
                 "new_email": new_email,
                 "message": "Confirmation link sent to the new address. \
-                            Confirm with: fastio user email-change confirm --token <token>",
+                            Confirm with `fastio user email-change confirm` and the link's \
+                            token in FASTIO_EMAIL_CHANGE_TOKEN (or --token <token>)",
             });
             ctx.output.render(&value)?;
         }
         UserEmailChangeCommand::Confirm { token } => {
             // Step 2: confirm with the one-time token from the link.
-            api::auth::email_change_confirm(&client, token)
+            // Without its own `--token`, clap fills in the sign-in token.
+            let sign_in = std::env::var("FASTIO_TOKEN").ok();
+            let flag = token.as_deref().filter(|t| Some(*t) != sign_in.as_deref());
+            let token = password_from(flag, EMAIL_CHANGE_TOKEN_ENV).with_context(|| {
+                format!("a confirmation token is required: set {EMAIL_CHANGE_TOKEN_ENV}, or pass --token")
+            })?;
+            api::auth::email_change_confirm(&client, token.expose_secret())
                 .await
                 .context("failed to confirm email change")?;
             let value = json!({
@@ -497,11 +526,7 @@ async fn avatar(cmd: &AvatarCommand, ctx: &CommandContext<'_>) -> Result<()> {
             let me = api::user::get_me(&client)
                 .await
                 .context("failed to get current user")?;
-            let user_id = me
-                .get("id")
-                .or_else(|| me.get("profile_id"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("could not determine user ID"))?;
+            let user_id = own_user_id(&me).context("could not determine user ID")?;
 
             let value = api::user::upload_user_asset(&client, user_id, "profile_pic", file)
                 .await
@@ -512,11 +537,7 @@ async fn avatar(cmd: &AvatarCommand, ctx: &CommandContext<'_>) -> Result<()> {
             let me = api::user::get_me(&client)
                 .await
                 .context("failed to get current user")?;
-            let user_id = me
-                .get("id")
-                .or_else(|| me.get("profile_id"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("could not determine user ID"))?;
+            let user_id = own_user_id(&me).context("could not determine user ID")?;
 
             api::user::delete_user_asset(&client, user_id, "profile_pic")
                 .await

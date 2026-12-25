@@ -11,8 +11,9 @@ use reqwest::header::{AUTHORIZATION, USER_AGENT};
 use reqwest::multipart;
 use serde_json::Value;
 
-use crate::client::ApiClient;
+use crate::client::{ApiClient, ExistingFile};
 use crate::error::CliError;
+use crate::request_path::request_url;
 
 /// User-Agent string for user asset requests.
 const USER_ASSET_USER_AGENT: &str = concat!("fastio-cli/", env!("CARGO_PKG_VERSION"));
@@ -132,17 +133,6 @@ pub async fn upload_entity_asset(
     asset_name: &str,
     file_path: &str,
 ) -> Result<Value, CliError> {
-    let token = client
-        .get_token()
-        .ok_or_else(|| CliError::Config("authentication required for asset upload".to_owned()))?
-        .to_owned();
-    let base = client.base_url();
-    let url = format!(
-        "{}{}",
-        base.trim_end_matches('/'),
-        crate::api::asset::asset_upload_path(entity_type, entity_id, asset_name),
-    );
-
     let path = Path::new(file_path);
     let file_name = path
         .file_name()
@@ -152,6 +142,34 @@ pub async fn upload_entity_asset(
     let file_bytes = tokio::fs::read(path)
         .await
         .map_err(|e| CliError::Config(format!("failed to read file {file_path}: {e}")))?;
+    upload_entity_asset_bytes(
+        client,
+        entity_type,
+        entity_id,
+        asset_name,
+        file_name,
+        file_bytes,
+    )
+    .await
+}
+
+/// [`upload_entity_asset`] for bytes the caller has already read.
+pub async fn upload_entity_asset_bytes(
+    client: &ApiClient,
+    entity_type: &str,
+    entity_id: &str,
+    asset_name: &str,
+    file_name: String,
+    file_bytes: Vec<u8>,
+) -> Result<Value, CliError> {
+    let token = client
+        .get_token()
+        .ok_or_else(|| CliError::Config("authentication required for asset upload".to_owned()))?
+        .to_owned();
+    let url = request_url(
+        client.base_url(),
+        &crate::api::asset::asset_upload_path(entity_type, entity_id, asset_name),
+    )?;
 
     let part = multipart::Part::bytes(file_bytes).file_name(file_name);
     let form = multipart::Form::new().part("file", part);
@@ -192,8 +210,12 @@ pub async fn upload_entity_asset(
     }
 
     // Unwrap the API response envelope per convention.
-    let result = body.get("result").and_then(|v| v.as_str());
-    if result == Some("yes") {
+    let result_ok = match body.get("result") {
+        Some(Value::String(s)) => s == "yes",
+        Some(Value::Bool(b)) => *b,
+        _ => false,
+    };
+    if result_ok {
         if let Some(inner) = body.get("response") {
             Ok(inner.clone())
         } else {
@@ -376,62 +398,33 @@ pub async fn autosync(client: &ApiClient, state: &str) -> Result<Value, CliError
 ///
 /// `GET /user/{user_id}/assets/{asset_name}/read/`
 ///
-/// Downloads the asset to the given output path. Returns the number of bytes written.
+/// Downloads the asset to the given output path; `existing` says what happens
+/// to a file already there. Returns the number of bytes written.
 pub async fn read_user_asset(
     client: &ApiClient,
     user_id: &str,
     asset_name: &str,
     output_path: &Path,
+    existing: ExistingFile,
 ) -> Result<u64, CliError> {
-    let token = client
-        .get_token()
-        .ok_or_else(|| CliError::Config("authentication required for asset read".to_owned()))?
-        .to_owned();
-    let base = client.base_url();
-    let url = format!(
-        "{}/user/{}/assets/{}/read/",
-        base.trim_end_matches('/'),
+    if client.get_token().is_none() {
+        return Err(CliError::Config(
+            "authentication required for asset read".to_owned(),
+        ));
+    }
+    let path = format!(
+        "/user/{}/assets/{}/read/",
         urlencoding::encode(user_id),
         urlencoding::encode(asset_name),
     );
-
-    let http_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(ASSET_CONNECT_TIMEOUT_SECS))
-        .build()
-        .map_err(CliError::Http)?;
-
-    let resp = http_client
-        .get(&url)
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .header(USER_AGENT, USER_ASSET_USER_AGENT)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(CliError::Api(crate::error::ApiError {
-            code: 0,
-            error_code: None,
-            message: format!("asset read failed with HTTP {status}: {body}"),
-            http_status: status,
-            // A refused read answers with the JSON error envelope; keep its
-            // enrichment so the reason-keyed hints can fire.
-            details: serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|v| v.get("error").and_then(ApiClient::extract_error_details)),
-        }));
+    match existing {
+        ExistingFile::Replace => client.download_file_stream(&path, output_path).await,
+        ExistingFile::Keep => {
+            client
+                .download_file_stream_with_password_no_clobber(&path, output_path, None)
+                .await
+        }
     }
-
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| CliError::Http(crate::error::without_request_url(e)))?;
-    tokio::fs::write(output_path, &bytes)
-        .await
-        .map_err(|e| CliError::Config(format!("failed to write file: {e}")))?;
-
-    Ok(bytes.len() as u64)
 }
 
 /// Get the user's support PIN and identity verification hash.
@@ -620,14 +613,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_entity_asset_accepts_a_boolean_result() {
+        let addr = spawn_one_shot("200 OK", br#"{"result":true}"#).await;
+        let dir = scratch("upbool");
+        let file = dir.join("logo.png");
+        std::fs::write(&file, b"png").expect("write scratch file");
+        let result = super::upload_entity_asset(
+            &client_for(&addr),
+            "workspace",
+            "1234567890123456789",
+            "logo",
+            file.to_str().expect("utf-8 path"),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
     async fn read_user_asset_keeps_sa_refusal_params() {
         let addr = spawn_one_shot("403 Forbidden", SA_DENIED).await;
         let dir = scratch("read403");
         let out = dir.join("asset.bin");
-        let err = super::read_user_asset(&client_for(&addr), "1234567890123456789", "photo", &out)
-            .await
-            .expect_err("a 403 must surface as an error");
+        let err = super::read_user_asset(
+            &client_for(&addr),
+            "1234567890123456789",
+            "photo",
+            &out,
+            crate::client::ExistingFile::Replace,
+        )
+        .await
+        .expect_err("a 403 must surface as an error");
         let _ = std::fs::remove_dir_all(&dir);
         assert_sa_hint(&err);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_user_asset_writes_into_a_pipe() {
+        use std::os::unix::fs::FileTypeExt as _;
+        let addr = spawn_one_shot("200 OK", b"bytes").await;
+        let dir = scratch("pipe");
+        let out = dir.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&out)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success());
+        let source = out.clone();
+        // Detached: when the pipe is never opened for writing, this read must
+        // not hold up the test.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::read(source));
+        });
+        super::read_user_asset(
+            &client_for(&addr),
+            "1234567890123456789",
+            "photo",
+            &out,
+            crate::client::ExistingFile::Replace,
+        )
+        .await
+        .expect("downloaded");
+        let is_pipe = std::fs::symlink_metadata(&out)
+            .expect("metadata")
+            .file_type()
+            .is_fifo();
+        let received = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(is_pipe, "the pipe stays a pipe");
+        assert_eq!(received.expect("read").expect("bytes"), b"bytes");
     }
 }

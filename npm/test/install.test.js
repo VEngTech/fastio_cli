@@ -5,6 +5,8 @@ const assert = require("node:assert");
 const crypto = require("crypto");
 
 const {
+  PLATFORM_MAP,
+  isMusl,
   parseChecksums,
   expectedHashFor,
   sha256Hex,
@@ -105,4 +107,21 @@ test("resolveRedirect refuses non-https locations", () => {
   assert.throws(() => resolveRedirect(from, "http://objects.example.com/asset"), /non-https/);
   assert.throws(() => resolveRedirect(from, "ftp://objects.example.com/asset"), /non-https/);
   assert.throws(() => resolveRedirect(from, "file:///etc/passwd"), /non-https/);
+});
+
+test("Windows on ARM installs the x64 build", () => {
+  assert.strictEqual(PLATFORM_MAP["win32-arm64"], PLATFORM_MAP["win32-x64"]);
+});
+
+test("isMusl reads Node's report, then looks for the musl loader", () => {
+  const report = (header) => () => ({ header });
+  const none = () => {
+    throw new Error("unavailable");
+  };
+  assert.strictEqual(isMusl("linux", report({ glibcVersionRuntime: "2.36" }), none), false);
+  assert.strictEqual(isMusl("linux", report({}), none), true);
+  assert.strictEqual(isMusl("linux", none, () => ["ld-musl-x86_64.so.1"]), true);
+  assert.strictEqual(isMusl("linux", none, () => ["x86_64-linux-gnu"]), false);
+  assert.strictEqual(isMusl("linux", none, none), false);
+  assert.strictEqual(isMusl("darwin", report({}), none), false);
 });

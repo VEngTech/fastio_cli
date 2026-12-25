@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::CommandContext;
+use super::upload::session::UploadClient;
 use super::{PollAction, classify_poll_error};
 use fastio_cli::api;
 use fastio_cli::api::ai::{ChatCreateOptions, ChatScope};
@@ -118,7 +119,7 @@ pub enum AiCommand {
         /// New name.
         name: String,
     },
-    /// Publish a private chat (make it public; one-way).
+    /// Publish a private chat (make it public).
     Publish {
         /// Profile type: `workspace` or `share`.
         profile_type: String,
@@ -544,6 +545,24 @@ fn folders_scope_from_legacy_folder_id(folder_id: &str) -> Result<String> {
     Ok(node.to_owned())
 }
 
+/// Refuse a scope flag with an entry that names no file or folder.
+fn check_scope_flags(
+    files_scope: Option<&str>,
+    folders_scope: Option<&str>,
+    files_attach: Option<&str>,
+) -> Result<(), CliError> {
+    for (flag, value) in [
+        ("--files-scope", files_scope),
+        ("--folders-scope", folders_scope),
+        ("--files-attach", files_attach),
+    ] {
+        if let Some(value) = value {
+            api::ai::check_scope_entries(flag, value)?;
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the effective [`ChatScope`] from the visible and legacy flags.
 ///
 /// Precedence: the preferred `--files-scope` / `--folders-scope` /
@@ -565,6 +584,9 @@ fn folders_scope_from_legacy_folder_id(folder_id: &str) -> Result<String> {
 fn resolve_chat_scope(quiet: bool, flags: &ChatFlags<'_>) -> Result<ChatScope> {
     let mut scope = ChatScope::default();
 
+    for entry in flags.node_ids.unwrap_or_default() {
+        api::ai::check_scope_entries("--node-ids", entry)?;
+    }
     let legacy_nodes = flags
         .node_ids
         .filter(|nodes| !nodes.is_empty() && nodes.iter().any(|n| !n.trim().is_empty()));
@@ -626,6 +648,11 @@ fn resolve_chat_scope(quiet: bool, flags: &ChatFlags<'_>) -> Result<ChatScope> {
         );
     }
 
+    check_scope_flags(
+        scope.files_scope.as_deref(),
+        scope.folders_scope.as_deref(),
+        scope.files_attach.as_deref(),
+    )?;
     Ok(scope)
 }
 
@@ -651,20 +678,22 @@ async fn chat(
     let local_files = check_local_attachments(flags.attach_local)?;
     check_turn_file_count(&scope, local_files.len())?;
 
-    let client = ctx.build_client()?;
+    let mut client = ctx.build_client()?;
 
     if !local_files.is_empty() {
-        let claimed = attach_local_files(ctx, &client, workspace, &local_files).await?;
+        let mut uploader = UploadClient::from_client(ctx, client);
+        let claimed = attach_local_files(ctx, &mut uploader, workspace, &local_files).await?;
         scope.uploads.extend(claimed);
+        // The uploads can outlast the access token: go on with the current one.
+        uploader.renew().await;
+        client = uploader.into_api();
     }
     let sent_uploads = !scope.uploads.is_empty();
 
     // Minted HERE, not inside the API layer, so a failure can quote it back. A
     // key the caller never sees cannot be re-sent, and re-sending it is the
     // entire point — see `api::ai::new_idempotency_key`.
-    let idempotency_key = turn
-        .idempotency_key
-        .map_or_else(api::ai::new_idempotency_key, str::to_owned);
+    let idempotency_key = turn.key();
 
     // Step 1: Create chat or send message to existing chat
     let (chat_id, initial_response) = if let Some(cid) = existing_chat_id {
@@ -712,14 +741,14 @@ async fn chat(
                 }
             };
         let cid =
-            extract_chat_id(&resp).ok_or_else(|| anyhow::anyhow!("no chat_id in response"))?;
+            extract_chat_id(&resp).ok_or_else(|| missing_id_error("chat_id", &idempotency_key))?;
         (cid, resp)
     };
 
     // Step 2: Extract message_id from the response (probes `turn.turn_id` first,
     // then the legacy fallbacks — handles both string and numeric IDs).
     let message_id = extract_message_id(&initial_response)
-        .ok_or_else(|| anyhow::anyhow!("no message_id in response"))?;
+        .ok_or_else(|| missing_id_error("message_id", &idempotency_key))?;
 
     // Step 3: Wait for the AI response using the SAME bounded activity-poll
     // path as `ask` — long-poll activity and confirm via a single message-
@@ -739,34 +768,16 @@ async fn chat(
             Ok(())
         }
         WaitOutcome::TimedOut => {
-            let result = serde_json::json!({
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "state": "processing",
-                "message": format!(
-                    "Timed out after ~{ASK_MAX_WAIT_SECS}s waiting for the answer. \
-                     The AI may still be processing — re-check with \
-                     `fastio ripley message --workspace {workspace} {chat_id} {message_id}`."
-                ),
-            });
-            ctx.output.render(&result)?;
-            Ok(())
+            finish_timed_out(ctx.output, "workspace", workspace, &chat_id, &message_id)
         }
-        // Render the structured body first so machine consumers still get it,
-        // then exit NON-ZERO: the turn ended without an answer, and a shell
-        // `ask && next` must not run `next`.
-        WaitOutcome::TurnFailed(msg) => {
-            let result = render_answer(&chat_id, &message_id, &msg, None);
-            ctx.output.render(&result)?;
-            let state = result
-                .get("state")
-                .and_then(|v| v.as_str())
-                .unwrap_or("failed");
-            anyhow::bail!(
-                "the AI turn ended as `{state}` without producing an answer \
-                 (chat_id={chat_id}, message_id={message_id})"
-            )
-        }
+        WaitOutcome::TurnFailed(msg) => finish_failed_turn(
+            ctx.output,
+            "workspace",
+            workspace,
+            &chat_id,
+            &message_id,
+            &msg,
+        ),
         WaitOutcome::AuthExpired => anyhow::bail!(
             "authentication expired while waiting for the answer. The chat was created \
              (chat_id={chat_id}, message_id={message_id}); re-authenticate \
@@ -889,11 +900,11 @@ async fn workspace_org_id(
 /// is safe; once a send is attempted, nothing is removed automatically.
 async fn attach_local_files(
     ctx: &CommandContext<'_>,
-    client: &fastio_cli::client::ApiClient,
+    client: &mut UploadClient<'_>,
     workspace: &str,
     files: &[LocalAttachment],
 ) -> Result<Vec<String>> {
-    let org_id = workspace_org_id(client, workspace).await?;
+    let org_id = workspace_org_id(client.api(), workspace).await?;
     let mut ids = Vec::with_capacity(files.len());
     for file in files {
         match attach_local_file(ctx, client, workspace, &org_id, file).await {
@@ -904,8 +915,10 @@ async fn attach_local_files(
                 ids.push(id);
             }
             Err(err) => {
+                client.renew().await;
+                let api_client = client.api();
                 let unremoved = remove_drafts(&ids, |id| async move {
-                    api::ai::remove_attachment(client, workspace, &id)
+                    api::ai::remove_attachment(api_client, workspace, &id)
                         .await
                         .map(|_| ())
                 })
@@ -920,7 +933,7 @@ async fn attach_local_files(
 /// Upload one file with no destination and claim it; the attachment id.
 async fn attach_local_file(
     ctx: &CommandContext<'_>,
-    client: &fastio_cli::client::ApiClient,
+    client: &mut UploadClient<'_>,
     workspace: &str,
     org_id: &str,
     file: &LocalAttachment,
@@ -929,8 +942,10 @@ async fn attach_local_file(
         super::upload::upload_unplaced(ctx, client, org_id, &file.path, &file.filename, file.size)
             .await
             .with_context(|| format!("failed to attach {}", file.filename))?;
-    let claimed = api::ai::claim_attachment(client, workspace, &upload_id)
+    client.renew().await;
+    let claimed = api::ai::claim_attachment(client.api(), workspace, &upload_id)
         .await
+        .map_err(|e| client.explain_refusal(e))
         .with_context(|| format!("failed to attach {}", file.filename))?;
     api::ai::claimed_attachment_id(&claimed).ok_or_else(|| {
         anyhow::anyhow!(
@@ -1131,46 +1146,29 @@ async fn history(
     );
     let client = ctx.build_client()?;
 
-    if let Some(cid) = chat_id {
-        let mut value = api::ai::list_messages(&client, workspace, cid, offset)
+    let page = if let Some(cid) = chat_id {
+        api::ai::list_messages(&client, "workspace", workspace, cid, limit, offset)
             .await
-            .context("failed to list chat messages")?;
-        // This endpoint declares no `limit` — the published API docs say it
-        // "returns all messages" — so a `?limit=` query parameter is swallowed
-        // server-side. Applying the limit to the returned items keeps the flag
-        // honest instead of leaving it a no-op that looks like it works.
-        truncate_message_items(&mut value, limit);
-        ctx.output.render(&value)?;
+            .context("failed to list chat messages")?
     } else {
         let options = api::ai::ListChatsOptions::paged(limit, offset);
-        let value = api::ai::list_chats(&client, workspace, &options)
+        api::ai::list_chats(&client, "workspace", workspace, &options)
             .await
-            .context("failed to list chats")?;
-        ctx.output.render(&value)?;
-    }
-    Ok(())
+            .context("failed to list chats")?
+    };
+    render_page(ctx, &page)
 }
 
-/// Cap `messages.items` to `limit`, keeping `messages.count` truthful.
-///
-/// `count` is documented in the published API docs as "Number of turn items
-/// returned in `items`", so trimming `items` without trimming `count` would
-/// emit a self-contradicting envelope — the exact kind of quiet inconsistency a
-/// consumer paginating on `count` would trip over.
-fn truncate_message_items(value: &mut Value, limit: Option<u32>) {
-    let Some(limit) = limit.map(|l| l as usize) else {
-        return;
-    };
-    let Some(messages) = value.get_mut("messages").and_then(Value::as_object_mut) else {
-        return;
-    };
-    if let Some(items) = messages.get_mut("items").and_then(Value::as_array_mut)
-        && items.len() > limit
+/// Render a page of chats or messages. The response does not say whether more
+/// follow, so a stderr line does, in every output format.
+fn render_page(ctx: &CommandContext<'_>, page: &api::ai::ListPage) -> Result<()> {
+    ctx.output.render(&page.body)?;
+    if !ctx.output.quiet
+        && let Some(notice) = page.notice("--offset ")
     {
-        items.truncate(limit);
-        let n = items.len();
-        messages.insert("count".to_owned(), Value::from(n));
+        eprintln!("{notice}");
     }
+    Ok(())
 }
 
 /// Cancel an in-progress chat message.
@@ -1204,7 +1202,10 @@ const ASK_MAX_WAIT_SECS: u64 = 300;
 /// Per-iteration long-poll `wait` hint passed to the activity endpoint, in
 /// seconds. The server caps this at 95s; we use a smaller value so each
 /// iteration returns promptly and the overall budget is checked frequently.
-const ASK_POLL_WAIT_SECS: u32 = 20;
+///
+/// A private chat, the default, does not wake a poll of its workspace or share,
+/// so this is also how late its answer can be noticed.
+const ASK_POLL_WAIT_SECS: u32 = 5;
 
 /// Ask Ripley a question: create a chat, then (unless `--no-wait`) wait for
 /// the answer via the existing activity-poll loop and a message-details fetch.
@@ -1230,6 +1231,11 @@ async fn ask(
         "{profile_type} ID must not be empty"
     );
     anyhow::ensure!(!question.trim().is_empty(), "question must not be empty");
+    check_scope_flags(
+        scope.files_scope.as_deref(),
+        scope.folders_scope.as_deref(),
+        scope.files_attach.as_deref(),
+    )?;
     // `personality` is dead on /ai/agent; kept in the signature for compat but
     // never sent.
     let _ = personality;
@@ -1268,9 +1274,7 @@ async fn ask(
     // Third turn-creating path (the context-aware one that serves both workspace
     // and share), and it needs the replay guard for the same reason as the other
     // two: without it a retry bills a second turn.
-    let idempotency_key = turn
-        .idempotency_key
-        .map_or_else(api::ai::new_idempotency_key, str::to_owned);
+    let idempotency_key = turn.key();
     if !idempotency_key.is_empty() {
         form.insert("idempotency_key".to_owned(), idempotency_key.clone());
     }
@@ -1289,18 +1293,19 @@ async fn ask(
     };
 
     let chat_id =
-        extract_chat_id(&resp).ok_or_else(|| anyhow::anyhow!("no chat_id in response"))?;
-    let message_id =
-        extract_message_id(&resp).ok_or_else(|| anyhow::anyhow!("no message_id in response"))?;
+        extract_chat_id(&resp).ok_or_else(|| missing_id_error("chat_id", &idempotency_key))?;
+    let message_id = extract_message_id(&resp)
+        .ok_or_else(|| missing_id_error("message_id", &idempotency_key))?;
 
     if no_wait {
-        let result = serde_json::json!({
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "state": "processing",
-        });
-        ctx.output.render(&result)?;
-        return Ok(());
+        return finish_without_wait(
+            ctx.output,
+            profile_type,
+            profile_id,
+            &chat_id,
+            &message_id,
+            &resp,
+        );
     }
 
     if !ctx.output.quiet {
@@ -1316,33 +1321,16 @@ async fn ask(
             Ok(())
         }
         WaitOutcome::TimedOut => {
-            let result = serde_json::json!({
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "state": "processing",
-                "message": format!(
-                    "Timed out after ~{ASK_MAX_WAIT_SECS}s waiting for the answer. \
-                     The AI may still be processing — re-check with \
-                     `fastio ripley message --{profile_type} {profile_id} {chat_id} {message_id}`."
-                ),
-            });
-            ctx.output.render(&result)?;
-            Ok(())
+            finish_timed_out(ctx.output, profile_type, profile_id, &chat_id, &message_id)
         }
-        // Render the structured body first so machine consumers still get it,
-        // then exit NON-ZERO — see the workspace arm above.
-        WaitOutcome::TurnFailed(msg) => {
-            let result = render_answer(&chat_id, &message_id, &msg, None);
-            ctx.output.render(&result)?;
-            let state = result
-                .get("state")
-                .and_then(|v| v.as_str())
-                .unwrap_or("failed");
-            anyhow::bail!(
-                "the AI turn ended as `{state}` without producing an answer \
-                 (chat_id={chat_id}, message_id={message_id})"
-            )
-        }
+        WaitOutcome::TurnFailed(msg) => finish_failed_turn(
+            ctx.output,
+            profile_type,
+            profile_id,
+            &chat_id,
+            &message_id,
+            &msg,
+        ),
         WaitOutcome::AuthExpired => {
             anyhow::bail!(
                 "authentication expired while waiting for the answer. The chat was created \
@@ -1357,6 +1345,93 @@ async fn ask(
              `fastio ripley message --{profile_type} {profile_id} {chat_id} {message_id}`"
         ))),
     }
+}
+
+/// Render the turn of an `ask --no-wait` from the create reply. A repeated
+/// idempotency key returns the original turn, which may have ended already.
+fn finish_without_wait(
+    output: &fastio_cli::output::OutputConfig,
+    profile_type: &str,
+    profile_id: &str,
+    chat_id: &str,
+    message_id: &str,
+    create_reply: &Value,
+) -> Result<()> {
+    let ended = api::ai::ended_turn_status(create_reply);
+    if ended.as_deref().is_some_and(api::ai::is_failed_state) {
+        return finish_failed_turn(
+            output,
+            profile_type,
+            profile_id,
+            chat_id,
+            message_id,
+            create_reply,
+        );
+    }
+    let mut result = serde_json::json!({
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "state": ended.as_deref().unwrap_or("processing"),
+    });
+    if ended.is_some() {
+        result["message"] = Value::String(format!(
+            "This turn had already ended. Read it with \
+             `fastio ripley message --{profile_type} {profile_id} {chat_id} {message_id}`."
+        ));
+    }
+    output.render(&result)?;
+    Ok(())
+}
+
+/// Render a turn that ended without an answer, then fail. The body comes first,
+/// so machine consumers still get it.
+fn finish_failed_turn(
+    output: &fastio_cli::output::OutputConfig,
+    profile_type: &str,
+    profile_id: &str,
+    chat_id: &str,
+    message_id: &str,
+    msg: &Value,
+) -> Result<()> {
+    let mut result = render_answer(chat_id, message_id, msg, None);
+    if let Some(text) = result.get("message").and_then(Value::as_str) {
+        result["message"] = Value::String(format!(
+            "{text} Inspect it with \
+             `fastio ripley message --{profile_type} {profile_id} {chat_id} {message_id}`."
+        ));
+    }
+    output.render(&result)?;
+    let state = result
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("failed");
+    anyhow::bail!(
+        "the AI turn ended as `{state}` without producing an answer \
+         (chat_id={chat_id}, message_id={message_id})"
+    )
+}
+
+/// Render a turn that is still running after the wait budget, then fail: there
+/// is no answer, so a shell `ask && next` must not run `next`.
+fn finish_timed_out(
+    output: &fastio_cli::output::OutputConfig,
+    profile_type: &str,
+    profile_id: &str,
+    chat_id: &str,
+    message_id: &str,
+) -> Result<()> {
+    let message = format!(
+        "Timed out after ~{ASK_MAX_WAIT_SECS}s waiting for the answer. \
+         The AI may still be processing — re-check with \
+         `fastio ripley message --{profile_type} {profile_id} {chat_id} {message_id}`."
+    );
+    output.render(&serde_json::json!({
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "state": "processing",
+        "message": message,
+    }))?;
+    anyhow::bail!(message)
 }
 
 /// Outcome of the bounded `ask` wait loop.
@@ -1609,6 +1684,13 @@ struct TurnFlags<'a> {
     effort: Option<&'a str>,
 }
 
+impl TurnFlags<'_> {
+    /// The key to send: the caller's, or a new one when it is absent or blank.
+    fn key(&self) -> String {
+        api::ai::idempotency_key_or_new(self.idempotency_key)
+    }
+}
+
 /// The CLI command that sends a `Continue` follow-up in this chat, when the
 /// CLI has one for the context.
 ///
@@ -1685,7 +1767,6 @@ fn render_answer(
             text.push_str(" Server reported: ");
             text.push_str(d);
         }
-        text.push_str(" Inspect it with `fastio ripley message <chat_id> <message_id>`.");
         result["message"] = serde_json::Value::String(text);
     }
     // `result.truncated` means the answer is incomplete; the published API docs
@@ -1770,25 +1851,10 @@ async fn messages(
     offset: Option<u32>,
 ) -> Result<()> {
     let client = ctx.build_client()?;
-    // The offset is a path segment here, not a query parameter, per the
-    // published API docs (the Share variant of the endpoint explicitly defers to
-    // the workspace one). Sent as `?offset=` it is swallowed by an endpoint that
-    // declares no query parameters at all, so `--offset 50` would re-read page
-    // 1, and paging through a long chat would loop on the first page forever
-    // with no error to show for it.
-    let mut sub = format!("agent/{}/messages/list/", urlencoding::encode(chat_id));
-    if let Some(o) = offset.filter(|o| *o > 0) {
-        sub.push_str(&o.to_string());
-    }
-    let mut value = api::ai::ai_api(&client, profile_type, profile_id, &sub, "GET", None, None)
+    let page = api::ai::list_messages(&client, profile_type, profile_id, chat_id, limit, offset)
         .await
         .context("failed to list chat messages")?;
-    // Likewise there is no server-side `limit` — the published API docs say the
-    // endpoint "returns all messages" — so a `?limit=` does nothing. Apply it
-    // here rather than leave the flag an inert no-op.
-    truncate_message_items(&mut value, limit);
-    ctx.output.render(&value)?;
-    Ok(())
+    render_page(ctx, &page)
 }
 
 /// Show a single message's details (context-aware).
@@ -1823,31 +1889,13 @@ async fn list_chats(
     offset: Option<u32>,
 ) -> Result<()> {
     let client = ctx.build_client()?;
-    let mut params = std::collections::HashMap::new();
-    if let Some(l) = limit {
-        params.insert("limit".to_owned(), l.to_string());
-    }
-    if let Some(o) = offset {
-        params.insert("offset".to_owned(), o.to_string());
-    }
-    if let Some(k) = kind {
-        params.insert("kind".to_owned(), k.to_owned());
-    }
-    let sub = if deleted {
-        "agent/list/deleted"
-    } else {
-        "agent/list/"
-    };
-    let p = if params.is_empty() {
-        None
-    } else {
-        Some(&params)
-    };
-    let value = api::ai::ai_api(&client, profile_type, profile_id, sub, "GET", None, p)
+    let mut options = api::ai::ListChatsOptions::paged(limit, offset);
+    options.kind = kind.map(str::to_owned);
+    options.deleted = deleted;
+    let page = api::ai::list_chats(&client, profile_type, profile_id, &options)
         .await
         .context("failed to list chats")?;
-    ctx.output.render(&value)?;
-    Ok(())
+    render_page(ctx, &page)
 }
 
 /// List recent AI token-usage transactions (workspace-only).
@@ -1914,14 +1962,14 @@ const HINT_PUBLISH_DISABLED: &str = "Publishing chats publicly is currently disa
 const HINT_CONVERSATION_TOO_LARGE: &str = "This conversation is too large to continue — start a new chat \
      (`fastio ripley ask …`) to keep going. Retrying the same chat will not help.";
 
-/// Map a publish-chat error. A 403 means publishing is disabled platform-wide
+/// Map a publish-chat error. One code means publishing is disabled platform-wide
 /// per the published API contract: reframe it with a clear headline and
 /// override the misleading generic-403 hint. Every other error keeps the
 /// operation label and its generic suggestion.
 fn map_publish_error(err: CliError) -> anyhow::Error {
     const CTX: &str = "failed to publish chat";
     if let CliError::Api(api) = err {
-        if api.http_status == 403 {
+        if api::ai::PUBLISH_DISABLED_CODES.contains(&api.code) {
             return anyhow::Error::from(CliError::MappedApi {
                 api,
                 hint: Some(HINT_PUBLISH_DISABLED),
@@ -1951,10 +1999,66 @@ fn map_chat_send_error(
         && let CliError::Api(api) = &err
         && fastio_cli::api::ai::chat_attachment_hint(api.code).is_some()
     {
+        let note = repeat_note(&err, idempotency_key);
         return anyhow::Error::from(fastio_cli::api::ai::map_chat_attachment_error(err))
-            .context(ctx);
+            .context(format!("{ctx}{note}"));
     }
     map_ai_send_error(err, ctx, idempotency_key)
+}
+
+/// The option that sends `idempotency_key` again, ready to paste into a shell.
+/// The `=` form also carries a key that starts with `-`. A key with
+/// characters that a terminal hides is not repeated.
+fn key_option(idempotency_key: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.:/+@%,".contains(c);
+    if idempotency_key.chars().all(plain) {
+        return format!("--idempotency-key={idempotency_key}");
+    }
+    if idempotency_key
+        .chars()
+        .any(fastio_cli::output::is_hidden_char)
+    {
+        return "--idempotency-key=<the same value as before>".to_owned();
+    }
+    format!(
+        "--idempotency-key='{}'",
+        idempotency_key.replace('\'', r"'\''")
+    )
+}
+
+/// How to repeat a send without creating a second turn.
+fn retry_with_key(idempotency_key: &str) -> String {
+    let option = key_option(idempotency_key);
+    format!(
+        "run the same command again with `{option}`: a turn that was \
+         already created is returned instead of a second one being created and billed"
+    )
+}
+
+/// What a failed send whose last answer was a refusal says about its key, or
+/// nothing when no request went out. The send is repeated automatically, and
+/// an earlier attempt may have been accepted.
+fn repeat_note(err: &CliError, idempotency_key: &str) -> String {
+    if idempotency_key.is_empty() || !api::ai::send_was_attempted(err) {
+        return String::new();
+    }
+    let option = key_option(idempotency_key);
+    format!(
+        " (to send this same request again, use `{option}`: if an \
+         earlier attempt was accepted, its turn is returned instead of a second one being created \
+         and billed)"
+    )
+}
+
+/// The error for a successful send whose answer lacks an id.
+fn missing_id_error(id: &str, idempotency_key: &str) -> anyhow::Error {
+    if idempotency_key.is_empty() {
+        return anyhow::anyhow!("no {id} in response");
+    }
+    anyhow::anyhow!(
+        "no {id} in response, but the question may have been accepted. To retry, {}",
+        retry_with_key(idempotency_key)
+    )
 }
 
 /// Map an AI chat send/create error. A 409 (a conversation-too-large
@@ -1962,8 +2066,16 @@ fn map_chat_send_error(
 /// documented 409 cause for these endpoints) means the thread exceeded the size
 /// cap. That is PERMANENT, so reframe with a clear "start a new chat" headline
 /// and override the misleading generic-409 "wait and retry". Every other error
-/// keeps the operation label and its generic suggestion.
+/// keeps the operation label and its generic suggestion. Each one names the key
+/// once a request went out.
 fn map_ai_send_error(err: CliError, ctx: &'static str, idempotency_key: &str) -> anyhow::Error {
+    if !idempotency_key.is_empty() && api::ai::send_outcome_unknown(&err) {
+        return anyhow::Error::from(err).context(format!(
+            "{ctx}, but the question may have been accepted. To retry, {}",
+            retry_with_key(idempotency_key)
+        ));
+    }
+    let note = repeat_note(&err, idempotency_key);
     if let CliError::Api(api) = err {
         // A retryable 409 `SEQUENCE_FAILURE` is the case the key exists for, so
         // the recovery advice has to carry the key itself. Telling someone to
@@ -1972,9 +2084,11 @@ fn map_ai_send_error(err: CliError, ctx: &'static str, idempotency_key: &str) ->
         // while the retry they actually performed billed a second turn.
         if api.http_status == 409
             && !fastio_cli::api::ai::CONVERSATION_TOO_LARGE_CODES.contains(&api.code)
+            && !idempotency_key.is_empty()
         {
+            let option = key_option(idempotency_key);
             return anyhow::Error::from(CliError::Api(api)).context(format!(
-                "{ctx}: retry the SAME request with `--idempotency-key {idempotency_key}` — \
+                "{ctx}: retry the SAME request with `{option}` — \
                  that replays the turn instead of creating (and billing) a second one. \
                  Do NOT start a new chat."
             ));
@@ -1993,12 +2107,12 @@ fn map_ai_send_error(err: CliError, ctx: &'static str, idempotency_key: &str) ->
             })
             .context(format!(
                 "{ctx}: this conversation is too large to continue (409) — start a new chat to \
-                 keep going"
+                 keep going{note}"
             ));
         }
-        return anyhow::Error::from(CliError::Api(api)).context(ctx);
+        return anyhow::Error::from(CliError::Api(api)).context(format!("{ctx}{note}"));
     }
-    anyhow::Error::from(err).context(ctx)
+    anyhow::Error::from(err).context(format!("{ctx}{note}"))
 }
 
 #[cfg(test)]
@@ -2012,6 +2126,26 @@ mod field_selected_tests {
         assert!(!field_selected(Some(&only_id), "url"));
         let with_url = vec!["attachment_id".to_owned(), " url".to_owned()];
         assert!(field_selected(Some(&with_url), "url"));
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::finish_timed_out;
+    use fastio_cli::output::OutputConfig;
+
+    #[test]
+    fn a_timed_out_turn_is_an_error_that_names_the_recheck_command() {
+        let output = OutputConfig::from_flags(Some("json"), None, true, true);
+        for kind in ["workspace", "share"] {
+            let err = finish_timed_out(&output, kind, "7", "c1", "m1")
+                .expect_err("no answer is a failure")
+                .to_string();
+            assert!(
+                err.contains(&format!("`fastio ripley message --{kind} 7 c1 m1`")),
+                "{err}"
+            );
+        }
     }
 }
 
@@ -2137,40 +2271,6 @@ mod phase2_tests {
         let resp = json!({"result": true});
         assert!(extract_chat_id(&resp).is_none());
         assert!(extract_message_id(&resp).is_none());
-    }
-
-    /// `--limit` is applied client-side, and `count` must follow `items`.
-    ///
-    /// The endpoint declares no `limit` — the published API docs say it
-    /// "returns all messages" — so sending the flag as a query parameter would
-    /// be ignored. `count` is documented as the number of items returned, so
-    /// trimming one without the other would emit a self-contradicting envelope.
-    #[test]
-    fn message_limit_trims_items_and_count_together() {
-        use super::truncate_message_items;
-        let mut v = json!({
-            "messages": {"count": 3, "items": [{"seq": 1}, {"seq": 2}, {"seq": 3}]}
-        });
-        truncate_message_items(&mut v, Some(2));
-        assert_eq!(v["messages"]["items"].as_array().map(Vec::len), Some(2));
-        assert_eq!(v["messages"]["count"], json!(2), "count must follow items");
-
-        // A limit at or above the item count changes nothing at all.
-        let mut v2 = json!({"messages": {"count": 3, "items": [{"seq": 1}]}});
-        truncate_message_items(&mut v2, Some(9));
-        assert_eq!(
-            v2["messages"]["count"],
-            json!(3),
-            "a limit larger than the page must not rewrite the server's count"
-        );
-
-        // No limit, and a shape without `messages`, are both no-ops.
-        let mut v3 = json!({"messages": {"count": 1, "items": [{"seq": 1}]}});
-        truncate_message_items(&mut v3, None);
-        assert_eq!(v3["messages"]["items"].as_array().map(Vec::len), Some(1));
-        let mut v4 = json!({"unexpected": true});
-        truncate_message_items(&mut v4, Some(1));
-        assert_eq!(v4, json!({"unexpected": true}));
     }
 
     /// Pins the citation probe order, which the test below cannot.
@@ -2447,10 +2547,10 @@ mod phase8_tests {
 
     #[test]
     fn publish_403_maps_to_disabled_message_and_hint() {
-        // A 403 on publish means publishing is disabled platform-wide — the
+        // This code on publish means publishing is disabled platform-wide — the
         // headline must say so and the rendered hint must be OUR override, not
         // the generic-403 "check that your account has the required role".
-        let err = map_publish_error(api_err(0, 403));
+        let err = map_publish_error(api_err(135_600, 403));
         let (headline, hint) = render_mapped(&err);
         assert!(
             headline.to_lowercase().contains("disabled"),
@@ -2602,19 +2702,19 @@ mod legacy_flag_tests {
     }
 
     #[test]
-    fn whitespace_node_ids_produce_no_files_scope() {
-        // `--node-ids ""` / whitespace entries are filtered; nothing valid
-        // remains so this resolves to an empty (no-op) scope, not `:`/`:10`.
-        let nodes = vec![String::new(), "   ".to_owned()];
-        let scope = resolve_chat_scope(
-            true,
-            &ChatFlags {
-                node_ids: Some(&nodes),
-                ..flags()
-            },
-        )
-        .expect("all-whitespace node ids are treated as unset");
-        assert!(scope.files_scope.is_none());
+    fn node_ids_without_an_id_are_refused() {
+        // The question would otherwise be asked without the file.
+        for bad in ["", "   ", ":v1"] {
+            let nodes = vec!["n1".to_owned(), bad.to_owned()];
+            let scope = resolve_chat_scope(
+                true,
+                &ChatFlags {
+                    node_ids: Some(&nodes),
+                    ..flags()
+                },
+            );
+            assert!(scope.is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -2958,6 +3058,53 @@ mod attachment_tests {
         assert!(err.to_string().contains("--attachment"), "{err}");
     }
 
+    /// An access token that ran out during an upload is renewed, and the claim
+    /// that follows uses the new one.
+    #[tokio::test]
+    async fn an_attachment_is_claimed_with_the_renewed_token() {
+        use crate::commands::upload::tests::{
+            Scratch, context, count, ok, quiet_output, refusal, routed_server, write_sign_in,
+        };
+        if crate::commands::credential_given(None) {
+            return; // the environment overrides the stored sign-in
+        }
+        let dir = Scratch::new("claim");
+        write_sign_in(&dir.0, "old", Some("refresh"), 86_400);
+        let config = dir.0.clone();
+        let (base, log) = routed_server(move |r| {
+            if r.line.contains("/details/") && r.line.contains("/upload/") {
+                if r.bearer == "old" {
+                    // Another process renewed it; the old one has run out.
+                    write_sign_in(&config, "new", Some("refresh"), 86_400);
+                    return refusal(401, 10_011);
+                }
+                ok(r#"{"result":true,"session":{"status":"complete"}}"#)
+            } else if r.line == "POST /upload/" {
+                ok(r#"{"result":true,"id":"sess"}"#)
+            } else if r.bearer == "old" {
+                refusal(401, 10_011)
+            } else {
+                ok(r#"{"result":true,"attachment":{"id":"att-1"}}"#)
+            }
+        })
+        .await;
+        let output = quiet_output();
+        let ctx = context(&output, &base, None, &dir.0);
+        let mut client =
+            super::UploadClient::from_client(&ctx, ctx.build_client().expect("client"));
+        let file = super::LocalAttachment {
+            path: dir.file("a.txt", 3),
+            filename: "a.txt".to_owned(),
+            size: 3,
+        };
+        let id = super::attach_local_file(&ctx, &mut client, "7", "1", &file)
+            .await
+            .expect("claimed with the current token");
+        assert_eq!(id, "att-1");
+        assert_eq!(count(&log, "POST /upload/"), 1);
+        assert_eq!(client.bearer(), "new");
+    }
+
     #[tokio::test]
     async fn partial_failure_removes_claimed_drafts_and_keeps_the_original_error() {
         let ids = vec!["at1".to_owned(), "at2".to_owned(), "at3".to_owned()];
@@ -3015,14 +3162,41 @@ mod attachment_tests {
     }
 
     #[test]
-    fn attachment_409_on_send_is_not_answered_with_idempotency_advice() {
+    fn a_key_is_printed_so_that_a_shell_passes_it_unchanged() {
+        for (key, option) in [
+            ("a-B_1.2:3", "--idempotency-key=a-B_1.2:3"),
+            ("batch$TAG", "--idempotency-key='batch$TAG'"),
+            (" x", "--idempotency-key=' x'"),
+            ("it's", r"--idempotency-key='it'\''s'"),
+            ("é⚡", "--idempotency-key='é⚡'"),
+            ("a\x7f1", "--idempotency-key=<the same value as before>"),
+            ("a\r1", "--idempotency-key=<the same value as before>"),
+        ] {
+            assert_eq!(super::key_option(key), option);
+        }
+    }
+
+    #[test]
+    fn a_refused_send_names_its_key_once_a_request_went_out() {
+        let expired = CliError::Api(ApiError::new(105_291, None, "denied".to_owned(), 401));
+        let rendered = format!("{:#}", super::map_ai_send_error(expired, "failed", "KEY"));
+        assert!(rendered.contains("--idempotency-key=KEY"), "{rendered}");
+
+        let local = CliError::Auth("signed out".to_owned());
+        let rendered = format!("{:#}", super::map_ai_send_error(local, "failed", "KEY"));
+        assert!(!rendered.contains("--idempotency-key"), "{rendered}");
+    }
+
+    #[test]
+    fn attachment_409_on_send_is_not_answered_with_retry_advice() {
         let err = CliError::Api(ApiError::new(193_858, None, "conflict".to_owned(), 409));
         let rendered = format!("{:#}", map_chat_send_error(err, "failed", "KEY", true));
-        assert!(!rendered.contains("--idempotency-key"), "{rendered}");
+        assert!(!rendered.contains("retry the SAME request"), "{rendered}");
+        assert!(rendered.contains("--idempotency-key=KEY"), "{rendered}");
 
         // Without attachments on the turn the existing 409 advice stands.
         let err = CliError::Api(ApiError::new(193_858, None, "conflict".to_owned(), 409));
         let rendered = format!("{:#}", map_chat_send_error(err, "failed", "KEY", false));
-        assert!(rendered.contains("--idempotency-key KEY"), "{rendered}");
+        assert!(rendered.contains("--idempotency-key=KEY"), "{rendered}");
     }
 }

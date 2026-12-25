@@ -7,8 +7,7 @@ use serde_json::json;
 use super::CommandContext;
 use fastio_cli::api;
 
-/// Entity types valid on the `/user/invitations/`-backed state updates
-/// (`accept` by id, `decline`, `delete`).
+/// Entity types valid on the invitation delete route.
 const VALID_ENTITY_TYPES: &[&str] = &["workspace", "share"];
 
 /// Entity types valid on the KEY-based join route,
@@ -19,9 +18,8 @@ const VALID_ENTITY_TYPES: &[&str] = &["workspace", "share"];
 /// the URL path … optionally followed by `accept` or `decline`" — with a curl
 /// example that spells it out.
 ///
-/// Kept as a SEPARATE list rather than widening the one above, because the two
-/// routes genuinely differ: `/user/invitations/` state updates are documented
-/// for workspace and share only.
+/// Kept as a SEPARATE list rather than widening the one above, because
+/// `delete` covers workspace and share invitations only.
 const JOIN_ENTITY_TYPES: &[&str] = &["workspace", "share", "org"];
 
 /// Validate an entity type for the key-based join route.
@@ -63,19 +61,11 @@ pub enum InvitationCommand {
     Accept {
         /// Invitation ID. Omit to accept every pending invitation.
         invitation_id: Option<String>,
-        /// Entity type (workspace or share); required with an id.
-        entity_type: Option<String>,
-        /// Entity ID; required with an id.
-        entity_id: Option<String>,
     },
     /// Decline an invitation.
     Decline {
         /// Invitation ID.
         invitation_id: String,
-        /// Entity type (workspace or share).
-        entity_type: String,
-        /// Entity ID.
-        entity_id: String,
     },
     /// Accept or decline an invitation using the KEY from an invite email.
     Join {
@@ -103,24 +93,8 @@ pub enum InvitationCommand {
 pub async fn execute(command: &InvitationCommand, ctx: &CommandContext<'_>) -> Result<()> {
     match command {
         InvitationCommand::List { limit, offset } => list(ctx, *limit, *offset).await,
-        InvitationCommand::Accept {
-            invitation_id,
-            entity_type,
-            entity_id,
-        } => {
-            accept(
-                ctx,
-                invitation_id.as_deref(),
-                entity_type.as_deref(),
-                entity_id.as_deref(),
-            )
-            .await
-        }
-        InvitationCommand::Decline {
-            invitation_id,
-            entity_type,
-            entity_id,
-        } => decline(ctx, invitation_id, entity_type, entity_id).await,
+        InvitationCommand::Accept { invitation_id } => accept(ctx, invitation_id.as_deref()).await,
+        InvitationCommand::Decline { invitation_id } => decline(ctx, invitation_id).await,
         InvitationCommand::Join {
             entity_type,
             entity_id,
@@ -147,43 +121,15 @@ async fn list(ctx: &CommandContext<'_>, limit: Option<u32>, offset: Option<u32>)
 
 /// Accept ONE invitation, or every pending invitation when no id is given.
 ///
-/// Passing an id updates that ONE invitation and nothing else. It uses the same
-/// mechanism as `decline` directly below, which sets `state` on one specific
-/// invitation through `POST /{entity}/{id}/members/invitation/{invitation_id}/`;
-/// `"accepted"` is a documented value of that same `state` parameter. Omitting
-/// the id accepts every pending invitation instead.
-async fn accept(
-    ctx: &CommandContext<'_>,
-    invitation_id: Option<&str>,
-    entity_type: Option<&str>,
-    entity_id: Option<&str>,
-) -> Result<()> {
+/// Passing an id accepts that ONE invitation and nothing else. Omitting the id
+/// accepts every pending invitation instead.
+async fn accept(ctx: &CommandContext<'_>, invitation_id: Option<&str>) -> Result<()> {
     let client = ctx.build_client()?;
 
     if let Some(id) = invitation_id {
-        // clap enforces the pairing; this is the belt-and-braces for any
-        // non-clap caller, and it must never silently widen to accept-all.
-        let (Some(entity_type), Some(entity_id)) = (entity_type, entity_id) else {
-            anyhow::bail!(
-                "accepting a single invitation needs --entity-type and --entity-id \
-                 (from `fastio invitation list`). Run `fastio invitation accept` with \
-                 no arguments to accept ALL pending invitations."
-            );
-        };
-        validate_entity_type(entity_type)?;
-
-        let value = api::invitation::update_invitation(
-            &client,
-            entity_type,
-            entity_id,
-            id,
-            &api::invitation::UpdateInvitationParams {
-                new_state: Some("accepted"),
-                ..Default::default()
-            },
-        )
-        .await
-        .context("failed to accept invitation")?;
+        let value = api::invitation::accept_user_invitation(&client, id)
+            .await
+            .context("failed to accept invitation")?;
         ctx.output.render(&value)?;
         return Ok(());
     }
@@ -203,9 +149,8 @@ async fn accept(
 /// Accept or decline a keyed invitation.
 ///
 /// This is the **invitation-key** route an invite email links to
-/// (`POST /{entity_type}/{entity_id}/members/join/{key}/{action}/`), and it is
-/// the only way to act on a SINGLE invitation — the `/user/invitations/`
-/// surface `accept` uses has no per-id accept at all.
+/// (`POST /{entity_type}/{entity_id}/members/join/{key}/{action}/`). With an
+/// invitation id instead of a key, use `accept` or `decline`.
 async fn join(
     ctx: &CommandContext<'_>,
     entity_type: &str,
@@ -224,28 +169,12 @@ async fn join(
     Ok(())
 }
 
-/// Decline an invitation by updating its state.
-async fn decline(
-    ctx: &CommandContext<'_>,
-    invitation_id: &str,
-    entity_type: &str,
-    entity_id: &str,
-) -> Result<()> {
-    validate_entity_type(entity_type)?;
-
+/// Decline one invitation addressed to the signed-in user.
+async fn decline(ctx: &CommandContext<'_>, invitation_id: &str) -> Result<()> {
     let client = ctx.build_client()?;
-    let value = api::invitation::update_invitation(
-        &client,
-        entity_type,
-        entity_id,
-        invitation_id,
-        &api::invitation::UpdateInvitationParams {
-            new_state: Some("declined"),
-            ..Default::default()
-        },
-    )
-    .await
-    .context("failed to decline invitation")?;
+    let value = api::invitation::decline_user_invitation(&client, invitation_id)
+        .await
+        .context("failed to decline invitation")?;
     ctx.output.render(&value)?;
     Ok(())
 }
@@ -277,22 +206,19 @@ mod tests {
     /// The two entity-type lists are deliberately DIFFERENT, and the
     /// difference is exactly `org`.
     ///
-    /// The key-based join route is documented for organizations; the
-    /// `/user/invitations/` state updates that `decline` / `delete` use are
-    /// documented for workspace and share only. Widening the wrong list would
-    /// add a route the platform does not serve.
+    /// The key-based join route is documented for organizations; `delete`
+    /// covers workspace and share invitations only.
     #[test]
-    fn join_accepts_org_but_the_state_update_routes_do_not() {
+    fn join_accepts_org_but_delete_does_not() {
         use super::{validate_entity_type, validate_join_entity_type};
 
         for t in ["workspace", "share"] {
-            validate_entity_type(t).unwrap_or_else(|e| panic!("{t} on state update: {e}"));
+            validate_entity_type(t).unwrap_or_else(|e| panic!("{t} on delete: {e}"));
             validate_join_entity_type(t).unwrap_or_else(|e| panic!("{t} on join: {e}"));
         }
 
         validate_join_entity_type("org").expect("org IS valid on the key-based join route");
-        let err = validate_entity_type("org")
-            .expect_err("org is NOT documented on the /user/invitations/ state updates");
+        let err = validate_entity_type("org").expect_err("org is NOT valid on the delete route");
         assert!(
             err.to_string().contains("workspace, share"),
             "the error must name what IS accepted there: {err}"

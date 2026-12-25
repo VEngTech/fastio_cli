@@ -45,11 +45,15 @@ fn validate_card_key(card_key: &str) -> Result<(), CliError> {
 /// "dismissed_recent_count": N }`. `limit` (1–200, default 50) and `offset`
 /// (default 0) page the feed; an omitted value uses the server default. The
 /// `workspace_id` is URL-encoded.
+///
+/// Reading the feed can start an AI refresh of it, billed to the organization.
+/// `refresh: Some(false)` prevents that; `None` keeps the server default.
 pub async fn get_dashboard(
     client: &ApiClient,
     workspace_id: &str,
     limit: Option<u32>,
     offset: Option<u32>,
+    refresh: Option<bool>,
 ) -> Result<Value, CliError> {
     let path = format!(
         "/workspace/{}/dashboard/",
@@ -61,6 +65,9 @@ pub async fn get_dashboard(
     }
     if let Some(o) = offset {
         params.insert("offset".to_owned(), o.to_string());
+    }
+    if let Some(r) = refresh {
+        params.insert("refresh".to_owned(), r.to_string());
     }
     if params.is_empty() {
         client.get(&path).await

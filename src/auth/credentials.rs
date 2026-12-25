@@ -9,7 +9,9 @@
 /// written with restrictive permissions (0600 on Unix).
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::{File, TryLockError};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -125,6 +127,15 @@ impl StoredCredentials {
     pub fn expose_api_key(&self) -> Option<&str> {
         self.api_key.as_ref().map(ExposeSecret::expose_secret)
     }
+
+    /// Whether both came from the same sign-in. Renewing an access token keeps
+    /// the refresh token, so that identifies a login when there is one.
+    #[must_use]
+    pub fn same_login(&self, other: &Self) -> bool {
+        self.expose_api_key() == other.expose_api_key()
+            && self.expose_refresh_token() == other.expose_refresh_token()
+            && (self.refresh_token.is_some() || self.expose_token() == other.expose_token())
+    }
 }
 
 /// On-disk credentials file mapping profile names to credentials.
@@ -171,28 +182,179 @@ impl CredentialsFile {
         self.profiles.get(profile)
     }
 
-    /// Store credentials for a profile and persist to disk.
+    /// Store credentials for a profile and persist to disk. Only this profile
+    /// changes: the others are taken from the file as it is now, and `self` is
+    /// updated to match.
     pub fn set(
         &mut self,
         profile: &str,
         creds: StoredCredentials,
         dir: &Path,
     ) -> Result<(), CliError> {
-        self.profiles.insert(profile.to_owned(), creds);
-        self.save(dir)
+        *self = Self::update(dir, |file| {
+            file.profiles.insert(profile.to_owned(), creds);
+            Some(file.clone())
+        })?
+        .unwrap_or_default();
+        Ok(())
     }
 
-    /// Remove credentials for a profile and persist.
+    /// Remove credentials for a profile and persist. Other profiles are kept
+    /// as described for [`Self::set`].
     pub fn remove(&mut self, profile: &str, dir: &Path) -> Result<(), CliError> {
-        self.profiles.remove(profile);
-        self.save(dir)
+        *self = Self::update(dir, |file| {
+            file.profiles.remove(profile);
+            Some(file.clone())
+        })?
+        .unwrap_or_default();
+        Ok(())
+    }
+
+    /// Remove the credentials of a profile only if they still belong to the
+    /// same login as `expected` ([`StoredCredentials::same_login`]). Returns
+    /// whether they were removed.
+    pub fn remove_login(
+        dir: &Path,
+        profile: &str,
+        expected: &StoredCredentials,
+    ) -> Result<bool, CliError> {
+        let removed = Self::update(dir, |file| {
+            file.get(profile)
+                .is_some_and(|stored| stored.same_login(expected))
+                .then(|| file.profiles.remove(profile))
+        })?;
+        Ok(removed.is_some())
+    }
+
+    /// Change the credentials on disk while no other process can: load, apply
+    /// `change`, and save when it returns a value. Never call this while
+    /// waiting on the network.
+    pub fn update<T>(
+        dir: &Path,
+        change: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Result<Option<T>, CliError> {
+        crate::config::ensure_config_dir(dir)?;
+        let _lock = lock_exclusive(&dir.join("credentials.lock"))?;
+        let mut file = Self::load(dir)?;
+        let result = change(&mut file);
+        if result.is_some() {
+            file.save(dir)?;
+        }
+        Ok(result)
+    }
+}
+
+/// Longest wait for another process to finish changing the credentials.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Lock `path`, creating it if needed. The lock ends when the file is dropped.
+/// Where the file system cannot lock, the file is used unlocked: a sign-in that
+/// cannot be stored would be worse than the small chance of a lost change.
+fn lock_exclusive(path: &Path) -> Result<File, CliError> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(CliError::Config(format!(
+                    "another process is changing the stored credentials ({} is locked); try again",
+                    path.display()
+                )));
+            }
+            Err(TryLockError::Error(e)) => {
+                tracing::debug!(error = %e, "the credentials file cannot be locked");
+                return Ok(file);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::StoredCredentials;
+    use super::{CredentialsFile, StoredCredentials};
     use secrecy::SecretString;
+
+    fn login(token: &str, refresh: Option<&str>) -> StoredCredentials {
+        StoredCredentials {
+            token: Some(SecretString::from(token)),
+            refresh_token: refresh.map(SecretString::from),
+            ..Default::default()
+        }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fastio-creds-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Writing one profile from an outdated copy neither restores nor drops
+    /// another.
+    #[test]
+    fn a_write_keeps_what_others_changed_meanwhile() {
+        let dir = scratch("stale");
+        let mut first = CredentialsFile::default();
+        first.set("a", login("a1", None), &dir).expect("set a");
+        first.set("b", login("b1", None), &dir).expect("set b");
+
+        let mut other = CredentialsFile::load(&dir).expect("load");
+        other.remove("b", &dir).expect("remove b");
+        other.set("c", login("c1", None), &dir).expect("set c");
+        first
+            .set("a", login("a2", None), &dir)
+            .expect("set a again");
+
+        let file = CredentialsFile::load(&dir).expect("reload");
+        assert_eq!(file.get("a").and_then(|c| c.expose_token()), Some("a2"));
+        assert!(file.get("b").is_none(), "a removed profile stays removed");
+        assert!(file.get("c").is_some(), "a new profile is kept");
+        assert!(first.get("c").is_some(), "the copy follows the file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_writers_lose_nothing() {
+        let dir = scratch("parallel");
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let dir = &dir;
+                scope.spawn(move || {
+                    CredentialsFile::default()
+                        .set(&format!("p{n}"), login("t", None), dir)
+                        .expect("set");
+                });
+            }
+        });
+        let file = CredentialsFile::load(&dir).expect("load");
+        assert_eq!(file.profiles.len(), 16);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_same_login_is_removed() {
+        let dir = scratch("same-login");
+        let old = login("t1", Some("r1"));
+        let mut file = CredentialsFile::default();
+        file.set("work", login("t2", Some("r2")), &dir)
+            .expect("set");
+        assert!(!CredentialsFile::remove_login(&dir, "work", &old).expect("other login"));
+        assert!(!CredentialsFile::remove_login(&dir, "none", &old).expect("no profile"));
+
+        file.set("work", login("renewed", Some("r1")), &dir)
+            .expect("set");
+        assert!(CredentialsFile::remove_login(&dir, "work", &old).expect("same login"));
+        let file = CredentialsFile::load(&dir).expect("load");
+        assert!(file.get("work").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A credentials file written before `scopes` existed must still load.
     #[test]

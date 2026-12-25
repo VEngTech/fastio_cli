@@ -11,9 +11,10 @@
 //!     render it. Any other `1605` (invalid node id, version mismatch) is a
 //!     real error and is surfaced — never masked by the fallback.
 //!
-//! Rendering is TTY-gated by [`fastio_cli::output::view`]: piped output,
-//! `--raw`, and `--no-color` all produce verbatim markdown (no ANSI), so
-//! scripts and LLM consumers get faithful bytes and never a pager.
+//! Rendering is TTY-gated by [`fastio_cli::output::view`]: piped output is the
+//! verbatim markdown, so scripts and LLM consumers get faithful bytes and never
+//! a pager. On a terminal, `--raw` and `--no-color` print the source without
+//! styling, minus control characters.
 
 use anyhow::{Context, Result};
 use serde_json::Value;

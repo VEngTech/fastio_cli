@@ -44,6 +44,13 @@ pub struct CommentListFilters<'a> {
     pub threads: bool,
 }
 
+/// Set the page size, and ask for the total with it: without a total the
+/// response does not show that the page left comments out.
+fn apply_limit(query: &mut HashMap<String, String>, limit: u32) {
+    query.insert("limit".to_owned(), limit.to_string());
+    query.insert("include_total".to_owned(), "true".to_owned());
+}
+
 /// Add the set [`CommentListFilters`] to a list query. Unset fields add
 /// nothing.
 fn apply_list_filters(query: &mut HashMap<String, String>, filters: &CommentListFilters<'_>) {
@@ -95,7 +102,7 @@ pub async fn list_comments(
         query.insert("sort".to_owned(), v.to_owned());
     }
     if let Some(l) = params.limit {
-        query.insert("limit".to_owned(), l.to_string());
+        apply_limit(&mut query, l);
     }
     if let Some(o) = params.offset {
         query.insert("offset".to_owned(), o.to_string());
@@ -246,7 +253,13 @@ pub async fn add_comment(
         urlencoding::encode(params.entity_id),
         urlencoding::encode(&crate::opaque_id::canonicalize(params.node_id)),
     );
-    client.post_json(&path, &body).await
+    client
+        .post_json_no_replay(
+            &path,
+            &body,
+            Some("List the file's comments before you retry."),
+        )
+        .await
 }
 
 /// Edit an existing comment by ID.
@@ -299,7 +312,7 @@ pub async fn list_all_comments(
         params.insert("sort".to_owned(), v.to_owned());
     }
     if let Some(l) = limit {
-        params.insert("limit".to_owned(), l.to_string());
+        apply_limit(&mut params, l);
     }
     if let Some(o) = offset {
         params.insert("offset".to_owned(), o.to_string());
@@ -346,7 +359,66 @@ pub async fn bulk_delete_comments(
     comment_ids: &[String],
 ) -> Result<Value, CliError> {
     let body = serde_json::json!({ "comment_ids": comment_ids });
-    client.post_json("/comments/bulk/delete/", &body).await
+    client
+        .post_json_no_replay(
+            "/comments/bulk/delete/",
+            &body,
+            Some(
+                "List the comments before you retry: one that is already deleted is reported as \
+                 a failure.",
+            ),
+        )
+        .await
+}
+
+/// What a [`bulk_delete_comments`] response says was not deleted, with each id
+/// and its reason, or `None` when every comment was deleted. The server
+/// answers 200 either way.
+#[must_use]
+pub fn bulk_delete_failure(response: &Value) -> Option<String> {
+    let failures: Vec<String> = response
+        .get("results")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, r)| r.get("success").and_then(Value::as_bool) != Some(true))
+        .map(|(id, r)| {
+            let reason = r
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("no reason given");
+            format!("{id} ({reason})")
+        })
+        .collect();
+    let count = |key: &str| response.get(key).and_then(Value::as_u64);
+    let failed = count("failed_count")
+        .unwrap_or(0)
+        .max(failures.len() as u64);
+    if failed == 0 && response.get("success").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let mut message = match count("total_count") {
+        Some(total) => format!("{failed} of {total} comments were not deleted"),
+        None => format!("{failed} comments were not deleted"),
+    };
+    if !failures.is_empty() {
+        message.push_str(": ");
+        message.push_str(&failures.join("; "));
+    }
+    Some(message)
+}
+
+/// The ids of replies that a [`delete_comment`] or [`bulk_delete_comments`]
+/// response lists as left in place.
+#[must_use]
+pub fn skipped_replies(response: &Value) -> Vec<&str> {
+    response
+        .get("skipped")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
 }
 
 // ─── Comment Attachments ──────────────────────────────────────────────────────
@@ -1400,7 +1472,13 @@ pub async fn add_suggestion(
         urlencoding::encode(params.entity_id),
         urlencoding::encode(&crate::opaque_id::canonicalize(params.node_id)),
     );
-    client.post_json_no_replay(&path, &body).await
+    client
+        .post_json_no_replay(
+            &path,
+            &body,
+            Some("List the note's suggestions before you retry."),
+        )
+        .await
 }
 
 /// Whether a create meant as a suggestion came back as something else.
@@ -1461,6 +1539,7 @@ pub async fn withdraw_suggestion(client: &ApiClient, comment_id: &str) -> Result
         .post_json_no_replay(
             &comment_action_path(comment_id, "suggestion/withdraw"),
             &serde_json::json!({}),
+            None,
         )
         .await
         .map_err(map_new_route_error)
@@ -1475,6 +1554,7 @@ pub async fn reject_suggestion(client: &ApiClient, comment_id: &str) -> Result<V
         .post_json_no_replay(
             &comment_action_path(comment_id, "suggestion/reject"),
             &serde_json::json!({}),
+            None,
         )
         .await
         .map_err(map_new_route_error)
@@ -1514,6 +1594,7 @@ pub async fn accept_suggestion_once(
         .post_json_no_replay(
             &comment_action_path(comment_id, "suggestion/accept"),
             &serde_json::json!({ "mode": "headless" }),
+            None,
         )
         .await
         .map_err(map_new_route_error)

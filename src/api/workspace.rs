@@ -134,7 +134,9 @@ pub async fn create_workspace(
         "/org/{}/create/workspace/",
         urlencoding::encode(params.org_id),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(&path, &form, super::CHECK_WORKSPACES_BEFORE_RETRY)
+        .await
 }
 
 /// Get workspace details.
@@ -183,17 +185,6 @@ pub async fn delete_workspace(
 // `workspace search` command and the MCP `workspace search` action now forward
 // to `api::search::unified_search_workspace` (`/search/`, grouped buckets) so
 // they share the same API/shape/semantics. See `api/search.rs`.
-
-/// Get workspace limits/usage.
-///
-/// `GET /workspace/{workspace_id}/limits/`
-pub async fn get_workspace_limits(
-    client: &ApiClient,
-    workspace_id: &str,
-) -> Result<Value, CliError> {
-    let path = format!("/workspace/{}/limits/", urlencoding::encode(workspace_id),);
-    client.get(&path).await
-}
 
 /// List workspace members.
 ///
@@ -338,7 +329,11 @@ pub async fn create_note(
     form.insert("name".to_owned(), name.to_owned());
     form.insert("content".to_owned(), content.to_owned());
     client
-        .post(&note_path(workspace_id, parent_id, "createnote"), &form)
+        .post_no_replay(
+            &note_path(workspace_id, parent_id, "createnote"),
+            &form,
+            "Check the parent folder for the note before you retry.",
+        )
         .await
 }
 
@@ -383,6 +378,9 @@ fn build_update_note_form(
 /// the note's current version matches, otherwise the server returns
 /// `409 Conflict` (code `1660`) with the current state under
 /// `error.params.current`.
+///
+/// The request is never sent again once it may have arrived: a repeat would
+/// make another version, or fail against the version the first one made.
 pub async fn update_note(
     client: &ApiClient,
     workspace_id: &str,
@@ -393,7 +391,11 @@ pub async fn update_note(
 ) -> Result<Value, CliError> {
     let form = build_update_note_form(name, content, if_version_id);
     client
-        .post(&note_path(workspace_id, node_id, "updatenote"), &form)
+        .post_no_replay(
+            &note_path(workspace_id, node_id, "updatenote"),
+            &form,
+            "Read the note's current content and version before you retry.",
+        )
         .await
 }
 

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::super::CommandContext;
 use super::super::confirm::confirm_destructive;
+use super::super::download::render_saved;
 use super::{validate_opaque_id, validate_workspace_id};
 use crate::cli::MetadataFilterCommands;
 use fastio_cli::api::metadata::{
@@ -34,13 +35,6 @@ pub async fn execute(cmd: &MetadataFilterCommands, ctx: &CommandContext<'_>) -> 
                 .await
                 .context("failed to list saved filters")?;
             ctx.output.render(&value)?;
-            // JSON and markdown keep `has_more` / `cursor` in the body; the
-            // table/CSV renderers drop them, so say where the next page is.
-            if matches!(ctx.output.format, OutputFormat::Table | OutputFormat::Csv)
-                && let Some(line) = list_paging_footer(&value)
-            {
-                print_footer(ctx, &[line]);
-            }
             Ok(())
         }
         MetadataFilterCommands::Get {
@@ -241,15 +235,15 @@ pub async fn execute(cmd: &MetadataFilterCommands, ctx: &CommandContext<'_>) -> 
                     summary.rows, summary.total
                 );
             }
-            ctx.output.render(&json!({
+            let record = json!({
                 "path": to.display().to_string(),
                 "format": format.as_str(),
                 "rows": summary.rows,
                 "total": summary.total,
                 "capped": summary.capped,
                 "bytes": summary.bytes,
-            }))?;
-            Ok(())
+            });
+            render_saved(ctx, to, &record)
         }
     }
 }
@@ -405,19 +399,6 @@ fn print_footer(ctx: &CommandContext<'_>, lines: &[(&str, String)]) {
     }
 }
 
-/// The stderr paging line for a `filters list` page, only when another page
-/// follows. The end of the list is `has_more: false`, never a short page.
-fn list_paging_footer(value: &Value) -> Option<(&'static str, String)> {
-    if value.get("has_more").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    let text = match value.get("cursor").and_then(Value::as_str) {
-        Some(cursor) if !cursor.is_empty() => format!("true; next page: --cursor {cursor}"),
-        _ => "true (no cursor returned)".to_owned(),
-    };
-    Some(("has_more", text))
-}
-
 /// A response value as plain text: strings unquoted, `null`/absent as `?`.
 fn text(value: &Value, key: &str) -> String {
     match value.get(key) {
@@ -494,7 +475,7 @@ fn groups_footer(value: &Value) -> Vec<(&'static str, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FilterEdits, list_paging_footer, read_projection, rows_footer};
+    use super::{FilterEdits, read_projection, rows_footer};
     use fastio_cli::api::metadata::FilterParams;
     use serde_json::json;
 
@@ -577,22 +558,6 @@ mod tests {
         let all = joined(&rows_footer(&last));
         assert!(all.contains("end of report"), "{all}");
         assert!(all.contains("capped"), "{all}");
-    }
-
-    #[test]
-    fn list_footer_gives_the_next_cursor_only_while_more_pages_follow() {
-        let page = json!({"count": 1, "items": [{"id": "f1"}], "cursor": "c2", "has_more": true});
-        let (label, text) = list_paging_footer(&page).expect("a footer while has_more");
-        assert_eq!(label, "has_more");
-        assert_eq!(text, "true; next page: --cursor c2");
-
-        let no_cursor = json!({"items": [], "cursor": null, "has_more": true});
-        let (_, text) = list_paging_footer(&no_cursor).expect("a footer while has_more");
-        assert!(text.contains("no cursor returned"), "{text}");
-
-        let last = json!({"items": [{"id": "f1"}], "cursor": null, "has_more": false});
-        assert!(list_paging_footer(&last).is_none());
-        assert!(list_paging_footer(&json!({"items": []})).is_none());
     }
 
     #[test]

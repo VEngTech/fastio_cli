@@ -20,9 +20,10 @@ use serde_json::{Map, Value, json};
 use secrecy::{ExposeSecret as _, SecretString};
 
 use fastio_cli::api;
-use fastio_cli::auth::credentials::{CredentialsFile, StoredCredentials};
+use fastio_cli::auth::credentials::CredentialsFile;
 use fastio_cli::auth::{loopback, pkce};
 
+use super::local_files::LocalFiles;
 use super::{LoginResult, McpState, PendingLogin};
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -161,6 +162,15 @@ fn optional_str_strict<'a>(
     }
 }
 
+/// Refuse a value of the wrong JSON type for any of these string arguments,
+/// which [`optional_str`] would read as absent.
+fn check_str_types(args: &Map<String, Value>, keys: &[&str]) -> Result<(), CallToolResult> {
+    for key in keys {
+        optional_str_strict(args, key)?;
+    }
+    Ok(())
+}
+
 /// Extract an optional **ID** parameter, accepting a string OR a JSON number.
 ///
 /// Reading a scoping id with a plain [`optional_str`] treats an LLM that emits
@@ -246,6 +256,26 @@ fn optional_u32_strict(
     }
 }
 
+/// The `limit` and `offset` arguments, read with [`optional_u32_strict`].
+fn page_args(args: &Map<String, Value>) -> Result<(Option<u32>, Option<u32>), CallToolResult> {
+    Ok((
+        optional_u32_strict(args, "limit")?,
+        optional_u32_strict(args, "offset")?,
+    ))
+}
+
+/// [`success_json`], or an error result carrying the same body when `failure`
+/// says the requested work was not (all) done.
+fn json_unless_failed(value: &Value, failure: Option<String>) -> CallToolResult {
+    let Some(failure) = failure else {
+        return success_json(value);
+    };
+    let mut result = success_json(value);
+    result.content.insert(0, ContentBlock::text(failure));
+    result.is_error = Some(true);
+    result
+}
+
 /// Did the caller actually SUPPLY a retired offset-pagination argument?
 ///
 /// Present-and-`null` is how an MCP client spells an unset optional — the
@@ -326,16 +356,25 @@ fn optional_u64(args: &Map<String, Value>, key: &str) -> Option<u64> {
     })
 }
 
+/// Strict variant of [`optional_u64`]: a present value that is not a whole
+/// number, as a JSON number or a decimal string, is an error.
+fn optional_u64_strict(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<u64>, CallToolResult> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => optional_u64(args, key)
+            .map(Some)
+            .ok_or_else(|| error_text(&format!("{key} must be a non-negative integer"))),
+    }
+}
+
 /// Require authentication before proceeding. Returns an error result if not authed.
 async fn require_auth(state: &McpState) -> Result<(), CallToolResult> {
-    if state.is_authenticated().await {
-        Ok(())
-    } else {
-        Err(CallToolResult::error(vec![ContentBlock::text(
-            "Not authenticated. Use the auth tool with action=\"login-start\" to sign in \
-             through the browser (then action=\"login-status\"), or action=\"set-api-key\" \
-             with an API key. Running `fastio auth login` in a terminal also works.",
-        )]))
+    match state.auth_problem().await {
+        None => Ok(()),
+        Some(problem) => Err(error_text(&problem)),
     }
 }
 
@@ -437,8 +476,18 @@ fn ai_spend_confirmed(args: &Map<String, Value>) -> bool {
 /// empty/malformed (blank, whitespace, `[]`, an empty array, or a value that
 /// is not a JSON array of key names) — which must NOT degrade into a
 /// destructive delete-all.
-const EMPTY_KEYS_REJECTION: &str = "keys is present but empty; omit keys entirely to delete all, \
-     or supply a non-empty JSON array of key names";
+const EMPTY_KEYS_REJECTION: &str = "keys is present but empty or not a JSON array of key names \
+     encoded as a string, such as [\"vendor\"]. Nothing was deleted.";
+
+/// Error message returned when `metadata-delete` names no `keys` and does not
+/// carry `confirm_delete_all=true`.
+const DELETE_ALL_METADATA_REJECTION: &str = "metadata-delete without keys deletes EVERY metadata \
+     value on the file, both the ones people set and the extracted ones. Name the keys to delete, \
+     or pass confirm_delete_all=true to delete them all. Nothing was deleted.";
+
+/// Error message returned when `metadata-delete` carries both.
+const DELETE_KEYS_CONFLICT: &str =
+    "send either keys or confirm_delete_all=true, not both. Nothing was deleted.";
 
 /// Error message returned when `fields` is present on an extract action but
 /// blank/whitespace (which must NOT silently widen scope to the full schema).
@@ -478,9 +527,9 @@ fn resolve_extract_fields(args: &Map<String, Value>) -> Result<Option<&str>, &'s
 /// ABSENT from PRESENT-but-empty/malformed.
 ///
 /// Per the published API docs, `keys` is a JSON-encoded array of key
-/// names to delete, and an OMITTED `keys` deliberately deletes ALL metadata
-/// keys for the node. An absent `keys` therefore resolves to `Ok(None)`
-/// (delete-all, allowed).
+/// names to delete, and an OMITTED `keys` deletes ALL metadata keys for the
+/// node. An absent (or `null`) `keys` therefore resolves to `Ok(None)`, and only
+/// with `confirm_delete_all=true`; without it, it is refused.
 ///
 /// A PRESENT `keys`, however, signals intent to delete a SPECIFIC subset, so it
 /// must NOT silently degrade into a destructive delete-all. Because the server
@@ -491,8 +540,11 @@ fn resolve_extract_fields(args: &Map<String, Value>) -> Result<Option<&str>, &'s
 /// or any value that does not parse as a JSON array of strings. Only a present,
 /// non-empty JSON array of key names resolves to `Ok(Some(raw))`.
 fn resolve_delete_keys(args: &Map<String, Value>) -> Result<Option<&str>, &'static str> {
+    let delete_all = optional_bool(args, "confirm_delete_all") == Some(true);
     match args.get("keys") {
-        None => Ok(None),
+        None | Some(Value::Null) if delete_all => Ok(None),
+        None | Some(Value::Null) => Err(DELETE_ALL_METADATA_REJECTION),
+        Some(_) if delete_all => Err(DELETE_KEYS_CONFLICT),
         Some(v) => {
             let raw = v.as_str().unwrap_or_default();
             if raw.trim().is_empty() {
@@ -504,7 +556,10 @@ fn resolve_delete_keys(args: &Map<String, Value>) -> Result<Option<&str>, &'stat
             // treat it like omission → delete-all), so it is rejected here.
             match serde_json::from_str::<Value>(raw) {
                 Ok(Value::Array(items))
-                    if !items.is_empty() && items.iter().all(Value::is_string) =>
+                    if !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|k| k.as_str().is_some_and(|k| !k.trim().is_empty())) =>
                 {
                     Ok(Some(raw))
                 }
@@ -518,9 +573,10 @@ fn resolve_delete_keys(args: &Map<String, Value>) -> Result<Option<&str>, &'stat
 
 /// Build the published JSON Schema for one tool parameter.
 ///
-/// Every parameter on this surface is a **string** by convention — structured
-/// values travel as JSON-encoded text (e.g. `node_ids`). `filters` is the one
-/// exception: its handler ([`search_filters_arg`]) accepts a real JSON array as
+/// A parameter is a **string** unless its handler also reads a native JSON type
+/// — structured values travel as JSON-encoded text (e.g. `node_ids`). Numbers,
+/// booleans and lists are published in both forms ([`native_type`]). `filters`
+/// too: its handler ([`search_filters_arg`]) accepts a real JSON array as
 /// well as an encoded string, because a predicate array is the natural way to
 /// write it, and its own description tells callers to send an array.
 ///
@@ -606,64 +662,102 @@ fn property_schema(name: &str, desc: &str) -> Value {
             ],
         });
     }
+    if let Some(native) = native_type(name) {
+        return json!({
+            "description": desc,
+            "oneOf": [native, { "type": "string" }],
+        });
+    }
     json!({
         "type": "string",
         "description": desc,
     })
 }
 
-/// The published input schema of one tool: [`action_schema`], plus the
-/// `watch` and `webhook` tools' paging parameters as integer OR string. Their
-/// handlers read them strictly (`optional_u32_strict`, native number or
-/// numeric string); `limit` / `offset` stay string-only for every other tool,
-/// whose readers are not all the same. The `webhook` tool also publishes
-/// `relation` as array-or-string and `failing` as boolean-or-string, the forms
-/// its handler accepts.
-/// The role tools publish their larger page size and `user_ids` as
-/// array-or-string.
+/// The native JSON type a parameter is read in besides a string, for the names
+/// that every tool reads the same way. [`tool_schema`] has the rest.
+fn native_type(name: &str) -> Option<Value> {
+    Some(match name {
+        // `optional_u32`, `optional_u32_strict`
+        "limit" | "offset" | "page" | "page_size" | "files_limit" | "files_offset"
+        | "metadata_limit" | "metadata_offset" | "comments_limit" | "comments_offset"
+        | "chunk_from" | "chunk_to" | "chunk_num" | "max_bytes" | "duration" | "occurrence"
+        | "background_image" | "sync_interval" | "width" | "height" | "crop_width"
+        | "crop_height" | "crop_x" | "crop_y" | "rotate" => {
+            json!({"type": "integer", "minimum": 0, "maximum": u32::MAX})
+        }
+        // `optional_u64`, `optional_u64_strict`
+        "filesize" | "max_size" | "poll_interval" | "if_state_version" => {
+            json!({"type": "integer", "minimum": 0})
+        }
+        // `optional_bool`, `optional_bool_strict`
+        "account_settings"
+        | "acknowledged"
+        | "admin"
+        | "all"
+        | "anonymous_uploads_enabled"
+        | "archived"
+        | "case_sensitive"
+        | "clear_expires"
+        | "clear_password"
+        | "comments_enabled"
+        | "confirm_ai_spend"
+        | "confirm_cancel"
+        | "confirm_delete"
+        | "confirm_delete_all"
+        | "confirm_purge"
+        | "confirm_revoke"
+        | "confirm_subscribe"
+        | "confirm_transfer"
+        | "create_folder"
+        | "deep_indexing"
+        | "details"
+        | "download_enabled"
+        | "failing"
+        | "for_me"
+        | "force"
+        | "force_notification"
+        | "guest_chat_enabled"
+        | "include_deleted"
+        | "include_resolved"
+        | "include_suggestions"
+        | "metadata_extraction"
+        | "no_wait"
+        | "read_only"
+        | "refresh"
+        | "reopen"
+        | "updated" => json!({"type": "boolean"}),
+        // `string_list_arg` and the like
+        "comment_ids" | "target_ids" | "user_ids" | "relation" | "scopes" | "ids" => {
+            json!({"type": "array", "items": {"type": "string"}})
+        }
+        // `json_object_arg`
+        "reference" | "properties" => json!({"type": "object"}),
+        _ => return None,
+    })
+}
+
+/// The published input schema of one tool: [`action_schema`], plus what is
+/// particular to a tool: the page size limits that `watch`, `webhook` and the
+/// role tools enforce, the paper size of `workspace`, the ID lists of `auth` and `ripley`, whose names are read
+/// only as a string elsewhere, and the `expires` seconds of `fileshare`, a date
+/// elsewhere.
 fn tool_schema(def: &ToolDef) -> Arc<Map<String, Value>> {
     let schema = action_schema(def.actions, def.params);
-    let paging = || {
-        [
-            (
-                "limit",
-                json!({"type": "integer", "minimum": 1, "maximum": api::watch::LIST_MAX_LIMIT}),
-            ),
-            (
-                "offset",
-                json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
-            ),
-        ]
-    };
+    let limit = |max: u32| json!({"type": "integer", "minimum": 1, "maximum": max});
+    let ids = || json!({"type": "array", "items": {"type": "string"}});
     let overrides: Vec<(&str, Value)> = match def.name {
-        "watch" => paging().into(),
-        "webhook" => {
-            let mut overrides: Vec<(&str, Value)> = paging().into();
-            overrides.push((
-                "relation",
-                json!({"type": "array", "items": {"type": "string"}}),
-            ));
-            overrides.push(("failing", json!({"type": "boolean"})));
-            overrides
-        }
-        "role" => vec![
-            (
-                "limit",
-                json!({"type": "integer", "minimum": 1, "maximum": api::role::PAGE_MAX_LIMIT}),
-            ),
-            (
-                "offset",
-                json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
-            ),
-            (
-                "user_ids",
-                json!({"type": "array", "items": {"type": "string"}}),
-            ),
+        "watch" | "webhook" => vec![("limit", limit(api::watch::LIST_MAX_LIMIT))],
+        "role" => vec![("limit", limit(api::role::PAGE_MAX_LIMIT))],
+        "auth" => vec![("org", ids()), ("workspace", ids()), ("share", ids())],
+        "ripley" => vec![
+            ("files_scope", ids()),
+            ("folders_scope", ids()),
+            ("files_attach", ids()),
         ],
-        "role_manage" => vec![(
-            "user_ids",
-            json!({"type": "array", "items": {"type": "string"}}),
-        )],
+        "fileshare" => vec![("expires", json!({"type": "integer", "minimum": 0}))],
+        // The paper size of a note export, not the length of a page of results.
+        "workspace" => vec![("page_size", Value::Null)],
         _ => return schema,
     };
     let mut schema = Arc::unwrap_or_clone(schema);
@@ -671,6 +765,10 @@ fn tool_schema(def: &ToolDef) -> Arc<Map<String, Value>> {
         for (name, native) in overrides {
             if let Some(prop) = props.get_mut(name) {
                 let description = prop.get("description").cloned().unwrap_or(Value::Null);
+                if native.is_null() {
+                    *prop = json!({"type": "string", "description": description});
+                    continue;
+                }
                 *prop = json!({
                     "description": description,
                     "oneOf": [native, { "type": "string" }],
@@ -757,14 +855,12 @@ pub fn known_tool_names() -> impl Iterator<Item = &'static str> {
 const TOOL_DEFS: &[ToolDef] = &[
     ToolDef {
         name: "auth",
-        description: "Authentication: browser sign-in (login-start, then login-status), sign out, check status, manage API keys, 2FA, OAuth sessions, email/password management, token introspection. NOTE: 'email-check' is DEPRECATED and is NOT an availability check — it does no account lookup and returns success for ANY well-formed address, so a true result says nothing about whether the email is registered. Accounts are created on the website (https://fast.io), not through this tool; sign in with 'login-start'. NOTE: 'signout' is LOCAL-ONLY — it clears this MCP session's in-memory token and the locally stored credential but does NOT revoke the server-side session or API key (run `fastio auth signout` in a terminal to revoke a revocable server session; use 'api-key-delete' to revoke an API key). NOTE: 'login-start' returns a login_url for the USER to open in a browser and sign in; it takes no parameters (access is chosen on the consent page). Then poll 'login-status' until it reports authenticated, denied, expired, or failed. Neither action ever returns a token. For unattended use, 'set-api-key' with an API key instead.",
+        description: "Authentication: browser sign-in (login-start, then login-status), sign out, check status, manage API keys, 2FA, OAuth sessions, email/password management, token introspection. NOTE: 'email-check' is DEPRECATED and is NOT an availability check — it does no account lookup and returns success for ANY well-formed address, so a true result says nothing about whether the email is registered. Accounts are created on the website (https://fast.io), not through this tool; sign in with 'login-start'. NOTE: 'signout' clears this MCP session's token, revokes the stored refresh token and removes the stored credential; a credential given by a flag or the environment leaves the stored one alone. Another login that was stored in the profile meanwhile is kept, and the next call uses it. 'signout' does NOT revoke API keys (use 'api-key-delete') or end other sessions: to end every browser session on the website, the user runs `fastio auth invalidate-all` in a terminal, which needs a sign-in made with `fastio auth login --account-settings`. A 'warning' in the result says what could not be done. NOTE: API keys are created only in a terminal, with `fastio auth api-key create`. NOTE: 'login-start' returns a login_url for the USER to open in a browser and sign in; it takes no parameters (access is chosen on the consent page). Then poll 'login-status' until it reports authenticated, denied, expired, or failed. Neither action ever returns a token. To use an API key instead, the user starts this server with the FASTIO_API_KEY environment variable set.",
         actions: &[
             "login-start",
             "login-status",
             "signout",
             "status",
-            "set-api-key",
-            "api-key-create",
             "api-key-list",
             "api-key-delete",
             "api-key-get",
@@ -796,60 +892,55 @@ const TOOL_DEFS: &[ToolDef] = &[
                 "Email address (email-check, password-reset-request)",
                 false,
             ),
-            ("api_key", "API key value (set-api-key)", false),
-            (
-                "name",
-                "API key name (api-key-create, api-key-update)",
-                false,
-            ),
+            ("name", "API key name (api-key-update)", false),
             (
                 "scopes",
-                "JSON array string of entity scopes, e.g. [\"org:123:rwa\",\"userdetails:*:rw\"] (api-key-create, api-key-update, oauth-narrow). Each entry is <type>:<id-or-*>:<access-mode>, where the access mode is r, rw or rwa. Supply it as that JSON array encoded as a string. Mutually exclusive with the structured selectors below (org, workspace, share, all, admin, read_only, account_settings) when any of them is set — supply one form or the other, never both. A boolean sent as false is an explicit no, not a selector, and is ignored. On api-key-update and oauth-narrow the resulting set REPLACES the credential's existing scopes wholesale, so read the current set first (api-key-get for a key, oauth-details for a session) and re-state every scope it should keep.",
+                "JSON array of entity scopes, e.g. [\"org:123:rwa\",\"userdetails:*:rw\"] (api-key-update, oauth-narrow). Each entry is <type>:<id-or-*>:<access-mode>, where the access mode is r, rw or rwa. Supply it as that JSON array, or as the array encoded as a string. Mutually exclusive with the structured selectors below (org, workspace, share, all, admin, read_only, account_settings) when any of them is set — supply one form or the other, never both. A boolean sent as false is an explicit no, not a selector, and is ignored. On api-key-update and oauth-narrow the resulting set REPLACES the credential's existing scopes wholesale, so read the current set first (api-key-get for a key, oauth-details for a session) and re-state every scope it should keep. An empty value is refused; leave the argument out to keep the current scopes.",
                 false,
             ),
             (
                 "org",
-                "Organization ID(s) to scope the credential to, as one ID or several separated by commas (api-key-create, api-key-update, oauth-narrow). Each becomes org:<id>:<access-mode>.",
+                "Organization ID(s) to scope the credential to, as one ID or several separated by commas (api-key-update, oauth-narrow). Each becomes org:<id>:<access-mode>.",
                 false,
             ),
             (
                 "workspace",
-                "Workspace ID(s) to scope the credential to, as one ID or several separated by commas (api-key-create, api-key-update, oauth-narrow). Each becomes workspace:<id>:<access-mode>.",
+                "Workspace ID(s) to scope the credential to, as one ID or several separated by commas (api-key-update, oauth-narrow). Each becomes workspace:<id>:<access-mode>.",
                 false,
             ),
             (
                 "share",
-                "Share ID(s) to scope the credential to, as one ID or several separated by commas (api-key-create, api-key-update, oauth-narrow). Each becomes share:<id>:<access-mode>.",
+                "Share ID(s) to scope the credential to, as one ID or several separated by commas (api-key-update, oauth-narrow). Each becomes share:<id>:<access-mode>.",
                 false,
             ),
             (
                 "all",
-                "\"true\" to scope to the whole account (user:*:<access-mode>) instead of named IDs (api-key-create, api-key-update, oauth-narrow). Cannot be combined with org, workspace or share.",
+                "\"true\" to scope to the whole account (user:*:<access-mode>) instead of named IDs (api-key-update, oauth-narrow). Cannot be combined with org, workspace or share.",
                 false,
             ),
             (
                 "admin",
-                "\"true\" to request the admin (rwa) access mode for the selected entities (api-key-create, api-key-update, oauth-narrow). This is an access-mode CEILING on those entities: it confers no membership and nothing the issuing credential does not already hold. These three actions send an EXACT request: the server REJECTS a scope set wider than the issuing credential (containment) instead of silently narrowing it. That is a different rule from `fastio auth login --admin`, which requests a ceiling the consent page MAY narrow. Mutually exclusive with read_only, and needs at least one of org/workspace/share/all. Default without it is rw.",
+                "\"true\" to request the admin (rwa) access mode for the selected entities (api-key-update, oauth-narrow). This is an access-mode CEILING on those entities: it confers no membership and nothing the issuing credential does not already hold. These two actions send an EXACT request: the server REJECTS a scope set wider than the issuing credential (containment) instead of silently narrowing it. That is a different rule from `fastio auth login --admin`, which requests a ceiling the consent page MAY narrow. Mutually exclusive with read_only, and needs at least one of org/workspace/share/all. Default without it is rw.",
                 false,
             ),
             (
                 "read_only",
-                "\"true\" to request the read-only (r) access mode for the selected entities (api-key-create, api-key-update, oauth-narrow). Mutually exclusive with admin, and needs at least one of org/workspace/share/all.",
+                "\"true\" to request the read-only (r) access mode for the selected entities (api-key-update, oauth-narrow). Mutually exclusive with admin, and needs at least one of org/workspace/share/all.",
                 false,
             ),
             (
                 "account_settings",
-                "\"true\" to include the account-settings scope userdetails:*:rw, which is always rw regardless of the access mode chosen for the other entities (api-key-create, api-key-update, oauth-narrow).",
+                "\"true\" to include the account-settings scope userdetails:*:rw, which is always rw regardless of the access mode chosen for the other entities (api-key-update, oauth-narrow).",
                 false,
             ),
             (
                 "agent_name",
-                "Agent/app name (api-key-create, api-key-update, oauth-rename)",
+                "Agent/app name (api-key-update, oauth-rename)",
                 false,
             ),
             (
                 "expires",
-                "Expiration datetime, strtotime-compatible e.g. \"2026-12-31 23:59:59 UTC\" (api-key-create, api-key-update)",
+                "Expiration datetime as a string, strtotime-compatible e.g. \"2026-12-31 23:59:59 UTC\", or the string \"null\" to remove the expiration so the key never expires (api-key-update). Leave it out to keep the current one; a blank or non-string value is refused.",
                 false,
             ),
             (
@@ -882,7 +973,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "current_session_id",
-                "Session ID to keep active when revoking all others (oauth-revoke-all)",
+                "Session ID to keep active when revoking all others (oauth-revoke-all). Without it every session is revoked, including the one in use. An ID that is not in oauth-list is refused and nothing is revoked.",
                 false,
             ),
         ],
@@ -935,8 +1026,16 @@ const TOOL_DEFS: &[ToolDef] = &[
                 "Asset type name (asset-delete, asset-upload, asset-read)",
                 false,
             ),
-            ("file", "File path for upload (asset-upload)", false),
-            ("output", "Output file path (asset-read)", false),
+            (
+                "file",
+                "PNG, JPEG, GIF or WebP image to upload (asset-upload); it must be a regular file inside the working directory or an allowed directory (see output) and not hidden",
+                false,
+            ),
+            (
+                "output",
+                "Output file path (asset-read); it must be inside an allowed directory (.fastio/downloads, ~/Downloads, the temp directory, or one listed in FASTIO_MCP_FILE_DIRS), not hidden, and not exist yet",
+                false,
+            ),
             (
                 "state",
                 "Autosync state: enable or disable (autosync)",
@@ -957,7 +1056,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "org",
-        description: "Organizations: list, create, view, update, delete orgs; billing, members, invitations, ownership transfer, discovery, assets, workspaces, shares. DESTRUCTIVE/FLOW billing actions: 'billing-subscribe' (starts a paid subscription — returns a setup_intent + onboarding URL the user completes; the one-time client_secret and public_key are stripped from the result), 'billing-cancel' (schedules cancel at period end — REQUIRES confirm_cancel=true), 'billing-reactivate' (owner-only; reverses a scheduled cancel). 'billing-payment-method' only reads the card or Link account the next charge uses, and whether it can be replaced (can_replace, reason). Replacing it needs a payment form in a browser, so send the person to the web app; when reason is payment_due, use payment_recovery from 'billing-details' instead.",
+        description: "Organizations: list, create, view, update, delete orgs; billing, members, invitations, ownership transfer, discovery, assets, workspaces, shares (those you can reach). DESTRUCTIVE/FLOW billing actions: 'billing-subscribe' (starts a paid subscription, or changes the plan of an organization that already pays, which can charge the card at once — REQUIRES confirm_subscribe=true. When payment_required is true in the result, the plan is not active, or not changed, until the person completes payment at onboarding_url or payment_url; payment_notice says which. The one-time client_secret and public_key are removed), 'billing-cancel' (schedules cancel at period end; a past-due subscription ends immediately — REQUIRES confirm_cancel=true), 'billing-reactivate' (owner-only; reverses a scheduled cancel). 'transfer' gives the organization to another person, and you cannot take it back yourself — REQUIRES confirm_transfer=true. 'members-invite' requires role. 'billing-payment-method' only reads the card or Link account the next charge uses, and whether it can be replaced (can_replace, reason). Replacing it needs a payment form in a browser, so send the person to the web app; when reason is payment_due, use payment_recovery from 'billing-details' instead.",
         actions: &[
             "list",
             "create",
@@ -1026,8 +1125,22 @@ const TOOL_DEFS: &[ToolDef] = &[
                 "REQUIRED to proceed (true/false) for billing-cancel; the action is rejected unless confirm_cancel=true (mirrors the CLI --yes gate).",
                 false,
             ),
+            (
+                "confirm_subscribe",
+                "REQUIRED to proceed (true/false) for billing-subscribe; the action is rejected unless confirm_subscribe=true. It can charge the card at once: get the person's agreement to the plan first.",
+                false,
+            ),
+            (
+                "confirm_transfer",
+                "REQUIRED to proceed (true/false) for transfer; the action is rejected unless confirm_transfer=true.",
+                false,
+            ),
             ("email", "Member email (invite)", false),
-            ("role", "Member role", false),
+            (
+                "role",
+                "Member role: admin or member (members-invite and members-update-role, required for both)",
+                false,
+            ),
             ("member_id", "Member ID", false),
             ("new_owner_id", "New owner user ID (transfer)", false),
             (
@@ -1116,7 +1229,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "workspace",
-        description: "Workspaces: list, create, view, update, delete, archive/unarchive, members, shares, notes, metadata, import/export. SIDE EFFECTS — these metadata actions SPEND AI CREDITS: 'metadata-extract', 'metadata-extract-and-wait'. 'metadata-extract-and-wait' enqueues a single-file extraction and polls workspace jobs-status to a terminal state before returning. 'export-note' renders a note to pdf/docx/odt/html/txt/md on the server (a write: with destination=workspace, the default, it saves a new file, or a new note for md) and, once the server accepts the job, waits up to about 25 s; if it is still queued/running, or checking it failed, call 'export-status' with the returned export_id instead of calling export-note again. 'export-status' is a read: one status check, and with output_path it saves a finished download-destination export to that local path. A failed export comes back as an error result with its record and a hint, and is never re-submitted.",
+        description: "Workspaces: list, create, view, update, delete, archive/unarchive, members, shares, notes, metadata, import/export. For usage against the plan's allowance use the org tool's 'billing-usage'. SIDE EFFECTS — these metadata actions SPEND AI CREDITS: 'metadata-extract', 'metadata-extract-and-wait'. 'metadata-extract-and-wait' enqueues a single-file extraction and polls workspace jobs-status to a terminal state before returning. DESTRUCTIVE: 'metadata-delete' removes the metadata values named in keys from a file, or, with confirm_delete_all=true, all of them. 'export-note' renders a note to pdf/docx/odt/html/txt/md on the server (a write: with destination=workspace, the default, it saves a new file, or a new note for md) and, once the server accepts the job, waits up to about 25 s; if it is still queued/running, or checking it failed, call 'export-status' with the returned export_id instead of calling export-note again. 'export-status' is a read: one status check, and with output_path it saves a finished download-destination export to that local path. A failed export comes back as an error result with its record and a hint, and is never re-submitted.",
         actions: &[
             "list",
             "create",
@@ -1125,7 +1238,6 @@ const TOOL_DEFS: &[ToolDef] = &[
             "delete",
             "jobs-status",
             "search",
-            "limits",
             "archive",
             "unarchive",
             "members",
@@ -1285,7 +1397,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "output_path",
-                "export-status: local file path to save a finished download-destination export to",
+                "export-status: local file path to save a finished download-destination export to; it must be inside an allowed directory (.fastio/downloads, ~/Downloads, the temp directory, or one listed in FASTIO_MCP_FILE_DIRS), not hidden, and not exist yet",
                 false,
             ),
             (
@@ -1312,7 +1424,12 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "keys",
-                "JSON array of keys to delete (metadata-delete)",
+                "Metadata keys to delete, as a JSON array encoded as a string, e.g. [\"vendor\"] (metadata-delete). Required unless confirm_delete_all=true.",
+                false,
+            ),
+            (
+                "confirm_delete_all",
+                "true to delete EVERY metadata value on the file, set by people or extracted, instead of named keys (metadata-delete). Without keys the action is rejected unless this is true. Deleted values are not restored; extracting them again spends AI credits.",
                 false,
             ),
             (
@@ -1349,13 +1466,11 @@ const TOOL_DEFS: &[ToolDef] = &[
                       at every depth below `folder` (default root). Never list folders to count. It waits up to \
                       25 seconds; while state is counting the numbers are progress, not an answer, so call it \
                       again. complete=false means the numbers are a minimum: say \"at least\". \
-                      'transfer': do NOT re-issue it after a 5xx. A lost acknowledgement is \
-                      indistinguishable from a failure here, so a repeat is a SECOND transfer, not \
-                      a retry — and (reported by the platform 2026-08-26, not measured here) the \
-                      endpoint has no idempotency, so repeating a FOLDER transfer is said to leave \
-                      a second copy of the whole tree beside the first ('X', 'X (1)', 'X (2)') \
-                      rather than replacing it. On a 5xx treat the outcome as UNKNOWN: read the \
-                      destination workspace and decide from what is actually there.",
+                      'transfer' COPIES a node into another workspace, under `parent` (default root); the \
+                      original stays. It is sent once and never repeated, because a repeat can leave a \
+                      second copy ('X', 'X (1)'). When the error says the outcome is unknown, look in the \
+                      destination folder before you call it again. \
+                      'purge' deletes a trashed node permanently and REQUIRES confirm_purge=true.",
         actions: &[
             "list",
             "info",
@@ -1557,6 +1672,16 @@ const TOOL_DEFS: &[ToolDef] = &[
                 false,
             ),
             ("to_workspace", "Target workspace ID (transfer)", false),
+            (
+                "parent",
+                "Destination folder ID in the target workspace (transfer); defaults to root",
+                false,
+            ),
+            (
+                "confirm_purge",
+                "REQUIRED to proceed (true/false) for purge; the action is rejected unless confirm_purge=true. A purged node cannot be recovered.",
+                false,
+            ),
             ("version_id", "Version ID (version-restore)", false),
             (
                 "duration",
@@ -1649,6 +1774,9 @@ const TOOL_DEFS: &[ToolDef] = &[
     ToolDef {
         name: "upload",
         description: "Upload files: text content, URL import, session management, chunk ops, web imports, limits. \
+                      text, stream and stream-send wait up to about 25 s for the file to be stored and return \
+                      upload_id with the result; 'still processing' means it was sent: check with status, do not \
+                      upload it again. \
                       UPLOADING INTO A CLOUD-SYNC GRAFT IS NOT THE SAME AS ORDINARY STORAGE — success here \
                       means the bytes reached Fastio, NOT the provider. Each file must additionally be \
                       written back, and write-backs serialise PER SOURCE, so several files form a QUEUE \
@@ -1717,12 +1845,20 @@ const TOOL_DEFS: &[ToolDef] = &[
                 "Upload key/ID (finalize, status, cancel, chunk-status, chunk-delete, stream-send)",
                 false,
             ),
-            ("filesize", "File size in bytes (create-session)", false),
-            ("chunk_num", "Chunk number (chunk-delete)", false),
+            (
+                "filesize",
+                "File size in bytes (required for create-session)",
+                false,
+            ),
+            (
+                "chunk_num",
+                "Chunk number, 1 or more (required for chunk-delete)",
+                false,
+            ),
             ("upload_id", "Upload ID (web-cancel, web-status)", false),
             (
                 "max_size",
-                "Max upload size in bytes (create-stream-session, stream)",
+                "Max upload size in bytes, as a whole number (create-stream-session, stream)",
                 false,
             ),
             (
@@ -1805,7 +1941,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "share",
-        description: "Shares (data rooms): list, create, view, update, delete, archive/unarchive, password-auth, guest-auth, discovery.",
+        description: "Shares (data rooms): list, create, view, update, delete, archive/unarchive, password-auth, guest-auth, discovery. After a create or update that sets access_options or password, the share is read back; the result is an ERROR when the access is not the one asked for (comments and file notifications need registered users, so on a share without a password they narrow 'Anyone with the link' to registered accounts, and a password cannot be combined with them). Every action accepts ONLY its own parameters, with the right types; anything else is refused before anything is sent.",
         actions: &[
             "list",
             "create",
@@ -1831,7 +1967,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ("workspace_id", "Workspace ID (create)", false),
             (
                 "name",
-                "Share display title (create) / display name (update)",
+                "Share display title (create); on update the same setting as title, so send only one",
                 false,
             ),
             ("title", "Display title (update); \"null\" to clear", false),
@@ -1841,7 +1977,11 @@ const TOOL_DEFS: &[ToolDef] = &[
                 false,
             ),
             ("description", "Description", false),
-            ("access_options", "Access options", false),
+            (
+                "access_options",
+                "Who can open the share: 'Only members of the Share or Workspace' (create default), 'Members of the Share, Workspace or Org', 'Anyone with a registered account', or 'Anyone with the link'",
+                false,
+            ),
             (
                 "invite",
                 "Who can manage invitations: owners, guests",
@@ -1865,7 +2005,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ("folder_name", "Name for the new backing folder", false),
             (
                 "password",
-                "Share password (Send + 'Anyone with the link')",
+                "Share password, a string (Send + 'Anyone with the link'; cannot be combined with comments_enabled=true or a notify value other than never)",
                 false,
             ),
             (
@@ -1880,7 +2020,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "download_enabled",
-                "Allow downloads (true/false, legacy — prefer download_security)",
+                "Allow downloads (true/false, legacy — prefer download_security). On create, false is sent as download_security=high and true as off; a contradicting download_security is refused",
                 false,
             ),
             (
@@ -1958,7 +2098,11 @@ const TOOL_DEFS: &[ToolDef] = &[
                 "Member email (invite) or 19-digit user ID (members-add)",
                 false,
             ),
-            ("role", "Member role: admin, member, guest, view", false),
+            (
+                "role",
+                "Member role: admin, member, guest, view (members-add). When omitted, a current member keeps their role and a new one becomes a member",
+                false,
+            ),
             (
                 "notify_options",
                 "Member notification preference (members-add)",
@@ -1989,7 +2133,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "ripley",
-        description: "Offload multi-step work to Ripley, Fast.io's AI agent: ask a question and get the answer (ask — creates a chat and waits), lower-level chat create/list/details/update/delete/publish/cancel, message send/list/details/read, transactions, and autotitle. Searching is NOT a Ripley action. (Formerly the `ai` tool; `ai` still works as a hidden alias.)",
+        description: "Offload multi-step work to Ripley, Fast.io's AI agent: ask a question and get the answer (ask — creates a chat and waits), lower-level chat create/list/details/update/delete/publish/cancel, message send/list/details/read, transactions, and autotitle. An ask whose turn ends failed, cancelled or lost is returned as an error with the chat and message ids. chat-list and message-list return at most 150 items per page; a warning in the result gives the next offset when more may exist. With kind=all, page without a limit until a page is empty, or list the kinds user and agent separately, which is exact. Searching is NOT a Ripley action. (Formerly the `ai` tool; `ai` still works as a hidden alias.)",
         actions: &[
             "ask",
             "chat-create",
@@ -2025,9 +2169,10 @@ const TOOL_DEFS: &[ToolDef] = &[
             (
                 "idempotency_key",
                 "Replay guard for a turn (ask, chat-create, message-send; max 64 chars). \
-                 One is generated for you, so you normally omit this. On a retryable 409 the \
-                 error hands you the key that was used — re-send that SAME key to replay the \
-                 turn instead of creating (and billing) a second one.",
+                 One is generated for you, so you normally omit this. When a send fails and \
+                 the turn may exist (no answer, a server error, a retryable 409), the error \
+                 gives the key that was used — re-send that SAME key to get the turn instead \
+                 of creating (and billing) a second one.",
                 false,
             ),
             (
@@ -2055,8 +2200,9 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "kind",
-                "user, agent, or all. Chat kind on chat-create/ask (workspace-only, ignored \
-                 for share with a warning); kind filter on chat-list (user|agent|all)",
+                "chat-create/ask: the kind of the new chat, user (default) or agent \
+                 (workspace-only, ignored for share with a warning). chat-list: the kind to \
+                 list, user (default), agent or all",
                 false,
             ),
             (
@@ -2066,23 +2212,23 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "files_scope",
-                "Comma-separated file nodeId[:versionId] pairs (chat-create, message-send, ask). \
+                "Array or comma-separated list of file nodeId[:versionId] pairs (chat-create, message-send, ask). \
                  Version is optional (auto-resolved). Becomes file items in the `references` array; \
                  may be combined with folders_scope/files_attach.",
                 false,
             ),
             (
                 "folders_scope",
-                "Comma-separated folder nodeId pairs (chat-create, message-send, ask). Any \
+                "Array or comma-separated list of folder nodeIds (chat-create, message-send, ask). Any \
                  :depth suffix is ignored. Becomes folder items in the `references` array; \
                  may be combined with files_scope/files_attach.",
                 false,
             ),
             (
                 "files_attach",
-                "Comma-separated file nodeId[:versionId] pairs (chat-create, message-send, ask). \
-                 Collapses to the same file items in the `references` array as files_scope; \
-                 may be combined with files_scope/folders_scope.",
+                "Array or comma-separated list of file nodeId[:versionId] pairs (chat-create, message-send, ask). \
+                 Pinned as the focus of this turn: sent in the `subjects` array, not in \
+                 `references`; may be combined with files_scope/folders_scope.",
                 false,
             ),
             (
@@ -2093,12 +2239,16 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "include_deleted",
-                "List deleted chats instead (chat-list)",
+                "List deleted chats instead (chat-list; at most 150, cannot be combined with offset)",
                 false,
             ),
             ("context", "Hint for autotitle", false),
-            ("limit", "Pagination limit (integer)", false),
-            ("offset", "Pagination offset (integer)", false),
+            (
+                "limit",
+                "Maximum items to return, from a page of at most 150 (chat-list, message-list)",
+                false,
+            ),
+            ("offset", "Items to skip (chat-list, message-list)", false),
         ],
     },
     ToolDef {
@@ -2109,7 +2259,9 @@ const TOOL_DEFS: &[ToolDef] = &[
                       the result are the access that is left. 'update' sets the DIRECT level only: when a role gives \
                       a higher level, permissions stays at it and a warning says so. permissions null means none; missing fields mean the \
                       server did not report it, NOT that there is none. expires is absent while a role gives \
-                      access (see direct_expires). email_address is null for service accounts and agents.",
+                      access (see direct_expires). email_address is null for service accounts and agents. \
+                      'transfer-ownership' gives the workspace or share to someone else, and you cannot take it back \
+                      yourself: it REQUIRES confirm_transfer=true.",
         actions: &[
             "list",
             "add",
@@ -2132,7 +2284,12 @@ const TOOL_DEFS: &[ToolDef] = &[
             ("email", "Member email (add)", false),
             (
                 "role",
-                "Member role: admin, member, guest, or view. On a workspace, guest can add and edit files and view (Viewer) is read-only",
+                "Member role: admin, member, guest, or view. On a workspace, guest can add and edit files and view (Viewer) is read-only. On add, omit it to keep a current member's role; a new one becomes a member",
+                false,
+            ),
+            (
+                "confirm_transfer",
+                "REQUIRED to proceed (true/false) for transfer-ownership; the action is rejected unless confirm_transfer=true.",
                 false,
             ),
             ("invitation_key", "Invitation key (join-invitation)", false),
@@ -2493,7 +2650,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "watch",
-        description: "Watches: get a change notification delivered when files are added, updated, deleted, moved or restored in a workspace or share. create (exactly one of workspace_id / share_id; optional events, folder_id, destination_id, session_id, debounce_seconds, max_wait_seconds, exclude_self — sent ONCE: if the result is unknown, list before creating again), list (exactly one of workspace_id / share_id / org_id; org_id also takes destination_id and state filters; limit up to 200, offset; returns total and has_more), details / pause / resume / delete (watch_id), destinations (org_id: the destinations you can deliver to — id, type, name, state, can_manage). Destinations are created and managed by a person with the `fastio destination` CLI command, never through this tool, and their URLs, secrets and keys are never returned here. Every action accepts ONLY the parameters listed for it; any other parameter is refused before anything is sent. To read changes without a destination, use the event tool's changes action (workspace_id / share_id with wait).",
+        description: "Watches: get a change notification delivered when files are added, updated, deleted, moved or restored in a workspace or share. create (exactly one of workspace_id / share_id; optional events, folder_id, destination_id, session_id, debounce_seconds, max_wait_seconds, exclude_self — sent ONCE: if the result is unknown, list before creating again), list (exactly one of workspace_id / share_id / org_id; org_id also takes destination_id and state filters; limit up to 200, offset; returns total and has_more), details / pause / resume (watch_id), delete (watch_id and confirm_delete=true: permanent), destinations (org_id: the destinations you can deliver to — id, type, name, state, can_manage). Destinations are created and managed by a person with the `fastio destination` CLI command, never through this tool, and their URLs, secrets and keys are never returned here. Every action accepts ONLY the parameters listed for it; any other parameter is refused before anything is sent. To read changes without a destination, use the event tool's changes action (workspace_id / share_id with wait).",
         actions: &[
             "create",
             "list",
@@ -2524,6 +2681,11 @@ const TOOL_DEFS: &[ToolDef] = &[
             (
                 "watch_id",
                 "Watch ID (ww…): details, pause, resume, delete",
+                false,
+            ),
+            (
+                "confirm_delete",
+                "REQUIRED to proceed (true) for delete; the action is rejected unless confirm_delete=true (mirrors the CLI --yes gate).",
                 false,
             ),
             (
@@ -2664,7 +2826,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "webhook_manage",
-        description: "Webhooks (manage): create and manage customer webhook endpoints that receive signed event deliveries for an org, workspace or share. Every action except describe needs exactly one of org_id / workspace_id / share_id: the scope. Actions: create (url: public HTTPS on port 443; events; optional description), update (webhook_id; any of url, events, description; a new url must be verified again), delete (webhook_id: permanent, and purges the endpoint's delivery log), verify (webhook_id; without code, sends a new verification request; with code, pastes back the challenge the receiver captured), rotate-secret (webhook_id: issues a new signing secret; the secret from before the FIRST rotation keeps verifying until the endpoint's secret_rotating_until, and rotating again inside that window revokes the secret just issued without starting a new 24 hours), test (webhook_id: sends one endpoint.test delivery and reports whether it arrived), pause / resume (webhook_id), resend (webhook_id, delivery_id: one manual re-delivery of an event delivery, reusing its webhook-id). An endpoint receives events only after it is verified: its receiver echoes the verification request's challenge, or you pass that challenge as code to verify. create and rotate-secret return the whsec_ signing secret ONCE, in that result only: store it immediately, it cannot be retrieved again. create, update, verify, rotate-secret, test and resend are sent once and never retried; when the outcome is unknown, check with the webhook tool (list / details / deliveries) before trying again. Whether webhooks are available here, and how many endpoints a scope may have, is shown by the webhook tool's limits action; the event names a scope offers by its events action. Managing endpoints needs an admin of the scope or of a scope above it. Every action accepts ONLY the parameters listed for it; any other parameter is refused before anything is sent. Recovery hints in errors name the equivalent `fastio webhook` command; the matching action of webhook / webhook_manage does the same.",
+        description: "Webhooks (manage): create and manage customer webhook endpoints that receive signed event deliveries for an org, workspace or share. Every action except describe needs exactly one of org_id / workspace_id / share_id: the scope. Actions: create (url: public HTTPS on port 443; events; optional description), update (webhook_id; any of url, events, description; a new url must be verified again), delete (webhook_id and confirm_delete=true: permanent, and purges the endpoint's delivery log), verify (webhook_id; without code, sends a new verification request; with code, pastes back the challenge the receiver captured), rotate-secret (webhook_id: issues a new signing secret; the secret from before the FIRST rotation keeps verifying until the endpoint's secret_rotating_until, and rotating again inside that window revokes the secret just issued without starting a new 24 hours), test (webhook_id: sends one endpoint.test delivery and reports whether it arrived), pause / resume (webhook_id), resend (webhook_id, delivery_id: one manual re-delivery of an event delivery, reusing its webhook-id). An endpoint receives events only after it is verified: its receiver echoes the verification request's challenge, or you pass that challenge as code to verify. create and rotate-secret return the whsec_ signing secret ONCE, in that result only: store it immediately, it cannot be retrieved again. create, update, verify, rotate-secret, test and resend are sent once and never retried; when the outcome is unknown, check with the webhook tool (list / details / deliveries) before trying again. Whether webhooks are available here, and how many endpoints a scope may have, is shown by the webhook tool's limits action; the event names a scope offers by its events action. Managing endpoints needs an admin of the scope or of a scope above it. Every action accepts ONLY the parameters listed for it; any other parameter is refused before anything is sent. Recovery hints in errors name the equivalent `fastio webhook` command; the matching action of webhook / webhook_manage does the same.",
         actions: &[
             "create",
             "update",
@@ -2697,6 +2859,11 @@ const TOOL_DEFS: &[ToolDef] = &[
             (
                 "webhook_id",
                 "Webhook endpoint ID (from the webhook tool's list): every action except create",
+                false,
+            ),
+            (
+                "confirm_delete",
+                "REQUIRED to proceed (true) for delete; the action is rejected unless confirm_delete=true (mirrors the CLI --yes gate).",
                 false,
             ),
             (
@@ -2891,7 +3058,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "dashboard",
-        description: "Per-workspace dashboard: the calling member's ranked, paginated feed of ACTIONABLE cards (@mentions, file activity, file versions, and synthesis). Actions: get (read the feed; paginate with limit 1-200 / offset), dismiss (hide a card from YOUR feed — permanently, or snooze it until a future time via snooze_until 'YYYY-MM-DD HH:MM:SS UTC'), undismiss (restore a card; idempotent). Dismiss / snooze / undismiss are PER-MEMBER and OUT-OF-BAND — they change only YOUR view and never advance, resolve, or modify the underlying card subject. card_key comes from a card's card_key field (URL-encoding is handled for you).",
+        description: "Per-workspace dashboard: the calling member's ranked, paginated feed of ACTIONABLE cards (@mentions, file activity, file versions, and synthesis). Actions: get (read the feed; paginate with limit 1-200 / offset; SIDE EFFECT: the read can start an AI refresh of the feed that spends the organization's AI credits, send refresh=false to prevent it), dismiss (hide a card from YOUR feed — permanently, or snooze it until a future time via snooze_until 'YYYY-MM-DD HH:MM:SS UTC'), undismiss (restore a card; idempotent). Dismiss / snooze / undismiss are PER-MEMBER and OUT-OF-BAND — they change only YOUR view and never advance, resolve, or modify the underlying card subject. card_key comes from a card's card_key field (URL-encoding is handled for you).",
         actions: &[
             "get",
             "dismiss",
@@ -2919,11 +3086,16 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             ("limit", "Cards per page, 1-200 (get)", false),
             ("offset", "Cards to skip for pagination (get)", false),
+            (
+                "refresh",
+                "Whether the read may start an AI refresh of the feed, which spends the organization's AI credits (get). Boolean, default true; false only reads what is stored.",
+                false,
+            ),
         ],
     },
     ToolDef {
         name: "invitation",
-        description: "Invitations: list user invitations, list-entity (a workspace/share's invitations by optional state), accept, decline, update (state/role/notification/expiration), delete.",
+        description: "Invitations: list user invitations, list-entity (a workspace/share's invitations by optional state), accept or decline an invitation addressed to you (only invitation_id is needed), and, for people who manage members, update (state/role/notification/expiration) and delete.",
         actions: &[
             "list",
             "list-entity",
@@ -2939,22 +3111,22 @@ const TOOL_DEFS: &[ToolDef] = &[
         params: &[
             (
                 "invitation_id",
-                "Invitation ID or email (accept/decline/update/delete)",
+                "Invitation ID (accept/decline/update/delete); update and delete also take the invited email",
                 false,
             ),
             (
                 "entity_type",
-                "Entity type: workspace or share (list-entity/accept/decline/update/delete)",
+                "Entity type: workspace or share (list-entity/update/delete; not needed for accept/decline)",
                 false,
             ),
             (
                 "entity_id",
-                "Entity ID (list-entity/accept/decline/update/delete)",
+                "Entity ID (list-entity/update/delete; not needed for accept/decline)",
                 false,
             ),
             (
                 "state",
-                "State filter (list-entity) or new state (update): pending, accepted, declined",
+                "State filter (list-entity): pending, accepted, declined. New state (update): pending only; the invited person uses accept or decline",
                 false,
             ),
             (
@@ -2969,14 +3141,14 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "expires",
-                "Updated membership expiration datetime (update)",
+                "New deadline to accept the invitation (update). It does not limit the membership the invitation grants",
                 false,
             ),
         ],
     },
     ToolDef {
         name: "preview",
-        description: "Previews: get preview URLs and image transform URLs for files. For transform, the response is {transform_name, token, read_url}; read_url is the /read/ URL carrying the token AND the image params (so they actually apply when fetched). Both read_url and token are secret-bearing read capabilities — do not log or share them.",
+        description: "Previews: get preview URLs and image transform URLs for files. For transform, the response is {transform_name, token, read_url}; read_url is the /read/ URL carrying the token AND the image params (so they actually apply when fetched). For a workspace file, fetching it also needs the Authorization header. Both read_url and token are secret-bearing read capabilities — do not log or share them.",
         actions: &[
             "get",
             "thumbnail",
@@ -3004,12 +3176,12 @@ const TOOL_DEFS: &[ToolDef] = &[
             ("height", "Target height in px (transform; integer)", false),
             (
                 "output_format",
-                "Output format (transform): png, jpg, or jpeg (NOT webp)",
+                "Output format (transform): png (default), jpg, or jpeg (NOT webp)",
                 false,
             ),
             (
                 "size",
-                "Size preset (transform): IconTiny, IconSmall, IconMedium, or Preview",
+                "Size preset (transform): IconTiny, IconSmall, IconMedium, or Preview. Not with width, height or a crop.",
                 false,
             ),
             (
@@ -3084,8 +3256,9 @@ const TOOL_DEFS: &[ToolDef] = &[
         description: "Cloud import: manage provider identities, sources, sync jobs, write-backs. \
                       Connect Google Drive, Dropbox, Box, OneDrive. \
                       SIDE EFFECTS — 'delete-source' does NOT require disconnecting first: it accepts a \
-                      HEALTHY, actively-synced source and deletes it in one call. The server refuses only \
-                      IN-FLIGHT states (syncing, discovering, disconnecting, pending), and that refusal is \
+                      HEALTHY, actively-synced source and deletes it in one call. For a source that keeps \
+                      syncing, the only statuses refused are IN-FLIGHT ones (syncing, discovering, \
+                      disconnecting, pending); a queued or running job refuses it too. That refusal is \
                       TRANSIENT — retry after the run, do not read it as a permission problem. Treat the \
                       rule as a denylist of in-flight states, not an allowlist of safe ones. A write-back \
                       still 'pending'/'uploading'/'conflict' NEVER REACHES THE PROVIDER once the source is \
@@ -3098,8 +3271,12 @@ const TOOL_DEFS: &[ToolDef] = &[
                       VISIBLE after its source is gone while being permanently inert — do NOT report that \
                       as a failed delete or as work that might still run (reported from the platform \
                       source, not measured here). \
-                      Prefer 'disconnect' (explicit keep/delete) when the intent is to stop \
-                      syncing rather than to destroy. \
+                      DISCONNECT FIRST: deleting a source that was not disconnected leaves its files in \
+                      the workspace still marked as imported, so those of a read_only import stay LOCKED \
+                      and 'disconnect' can no longer release them. Call 'disconnect' (see \
+                      disconnect_action), read 'source-details' until it shows 'disconnected', then \
+                      'delete-source'. A one-time import is refused until it is 'disconnected', which it \
+                      reaches by itself when it finishes; disconnecting it earlier stops the copying. \
                       TWO ASYNC ACTIONS — do not treat \
                       either as complete when it returns: (1) 'provision-identity' returns status \
                       'provisioning', NOT 'active', with identity_email set to a SYNTHETIC placeholder that is \
@@ -3242,14 +3419,18 @@ const TOOL_DEFS: &[ToolDef] = &[
                 "disconnect only. 'keep' leaves imported files in storage and STRIPS their import \
                  markers (they become ordinary files); 'delete' moves them to TRASH rather than \
                  erasing them — that is the MECHANISM only, NOT a promise the files can be \
-                 restored; do not report recoverability you have not checked. CHECK \
-                 'data_deleted' IN THE RESPONSE: a delete can FAIL while the \
-                 disconnect SUCCEEDS, so a 200 does not mean the files are gone. false = files \
-                 still present (the 'message' says so); null = 'keep', nothing to delete. Only an \
-                 EXPLICIT false means failure — an ABSENT field means the server did not report, \
-                 not that the delete failed, so do not raise a failure on a missing key. And read \
-                 it from THIS response: the action is stored in source properties, which no source \
-                 read returns, so nothing later can be asked what this call did.",
+                 restored; do not report recoverability you have not checked. On an \
+                 ongoing source 'keep' releases EVERY imported item in the folder, including items of another connected \
+                 folder, which then stops tracking them. 'delete' is REFUSED when the folder holds \
+                 anything this source did not import: nothing is trashed, so have that item moved out \
+                 and try again. The folder is checked once, before anything moves: a file added after \
+                 that can be trashed too, so have other changes to it stopped first. The disconnect may still be running when the call returns \
+                 ('disconnecting', 'stopping' or 'disconnect_pending'): read source-details until it \
+                 shows 'disconnected', and do not report files as released or trashed before that. If \
+                 it stays at 'disconnect_pending', 'error_message' says why; if it stays at \
+                 'disconnecting', send the same disconnect again. On a one-time import \
+                 whose finish was interrupted, the action recorded earlier is used instead of this \
+                 one: read 'action' in the answer.",
                 false,
             ),
             (
@@ -3499,7 +3680,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "output_path",
-                "Local destination FILE path for a download (defaults under .fastio/downloads/)",
+                "Local destination FILE path for a download (defaults to a free name under .fastio/downloads/); it must be inside an allowed directory (.fastio/downloads, ~/Downloads, the temp directory, or one listed in FASTIO_MCP_FILE_DIRS), not hidden, and not exist yet",
                 false,
             ),
             (
@@ -3551,7 +3732,7 @@ const TOOL_DEFS: &[ToolDef] = &[
     },
     ToolDef {
         name: "fileshare",
-        description: "File Shares: durable, link-shareable views of a SINGLE workspace file — the replacement for the retired QuickShare (use this tool's 'create' action). A File Share binds one file node and serves it via a stable link with optional password protection, an access option (named_people / anyone_with_link / …), an expiry, and per-user grants (view < download < edit). This tool exposes READ + DRIVE actions: create, list, info (details + effective_capability), update, grants-list, grants-add, versions, download (streams the bound file to the agent's local fs), preview (streams a derived preview asset), activity (single poll), describe. CONFIRM-GATED destructive actions: 'delete' REQUIRES confirm_delete=true (revokes the link + cascades grants; the bound file is untouched); 'grants-remove' REQUIRES confirm_revoke=true. CLI-BINARY-ONLY actions (NOT routable over MCP): 'upload' — the write-back that pushes a NEW VERSION of the bound file — needs the local file bytes and is destructive, so run `fastio fileshare upload …`; and 'ws-token' — the realtime WebSocket-token mint — is CLI-only because the token is a long-lived secret that must NOT be parked in an MCP transcript (run `fastio fileshare ws-token --token-file <path>`). The 'password' arg protects/authorizes a link (travels only in the x-ve-password header; NEVER logged or echoed in results/errors). info/download/versions/preview may be ANONYMOUS on a public (anyone_with_link) share. Binary downloads write to the agent's local filesystem and return a path + byte count (NOT base64). Call action='describe' for the authoritative per-action reference.",
+        description: "File Shares: durable, link-shareable views of a SINGLE workspace file — the replacement for the retired QuickShare (use this tool's 'create' action). A File Share binds one file node and serves it via a stable link with optional password protection, an access option (named_people / anyone_with_link / …), an expiry, and per-user grants (view < download < edit). This tool exposes READ + DRIVE actions: create, list, info (details + effective_capability), update, grants-list, grants-add, versions, download (streams the bound file to the agent's local fs), preview (streams a derived preview asset), activity (single poll), describe. CONFIRM-GATED destructive actions: 'delete' REQUIRES confirm_delete=true (revokes the link + cascades grants; the bound file is untouched); 'grants-remove' REQUIRES confirm_revoke=true. CLI-BINARY-ONLY actions (NOT routable over MCP): 'upload' — the write-back that pushes a NEW VERSION of the bound file — needs the local file bytes and is destructive, so run `fastio fileshare upload …`; and 'ws-token' — the realtime WebSocket-token mint — is CLI-only because the token is a secret that must NOT be parked in an MCP transcript (run `fastio fileshare ws-token <id> --token-file <path>`). The 'password' arg protects/authorizes a link (travels only in the x-ve-password header; NEVER logged or echoed in results/errors). info/download/versions/preview may be ANONYMOUS on a public (anyone_with_link) share. Binary downloads write to the agent's local filesystem and return a path + byte count (NOT base64). Call action='describe' for the authoritative per-action reference.",
         actions: &[
             "describe",
             "create",
@@ -3641,7 +3822,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "output_path",
-                "Local destination FILE path for download / preview (defaults under .fastio/downloads/).",
+                "Local destination FILE path for download / preview (defaults to a free name under .fastio/downloads/); it must be inside an allowed directory (.fastio/downloads, ~/Downloads, the temp directory, or one listed in FASTIO_MCP_FILE_DIRS), not hidden, and not exist yet.",
                 false,
             ),
             (
@@ -4080,8 +4261,6 @@ async fn handle_auth(
         "login-status" => Ok(handle_auth_login_status(state).await),
         "signout" => Ok(handle_auth_signout(state, args).await),
         "status" => handle_auth_status(state, args).await,
-        "set-api-key" => handle_auth_set_api_key(state, args).await,
-        "api-key-create" => handle_auth_api_key_create(state, args).await,
         "api-key-list" => handle_auth_api_key_list(state, args).await,
         "api-key-delete" => handle_auth_api_key_delete(state, args).await,
         "api-key-get" => handle_auth_api_key_get(state, args).await,
@@ -4106,14 +4285,26 @@ async fn handle_auth(
         // what replaced it instead of a bare "unknown action".
         "signin" => Ok(error_text(
             "Password sign-in was removed. Use action=\"login-start\" to sign in through the \
-             browser (then action=\"login-status\"), or action=\"set-api-key\" with an API key.",
+             browser (then action=\"login-status\").",
+        )),
+        // Text the model reads could otherwise move the session, and the
+        // stored profile, to someone else's account.
+        "set-api-key" => Ok(error_text(
+            "Setting an API key is not available through this tool. To use one, ask the user to \
+             restart this server with the FASTIO_API_KEY environment variable set.",
+        )),
+        // A new key would outlive the session, so only a person creates one.
+        "api-key-create" => Ok(error_text(
+            "Creating an API key is not available through this tool. Ask the user to run \
+             `fastio auth api-key create` in a terminal, and to restart this server with the new \
+             key in the FASTIO_API_KEY environment variable to use it here.",
         )),
         _ => Ok(error_text(&format!("Unknown auth action: {action}"))),
     }
 }
 
-/// The structured scope selectors shared by `api-key-create`, `api-key-update`
-/// and `oauth-narrow`, in the order they are named in error messages.
+/// The structured scope selectors shared by `api-key-update` and
+/// `oauth-narrow`, in the order they are named in error messages.
 ///
 /// One list so the conflict check, the "is this update empty" check and the
 /// user-facing messages can never drift apart.
@@ -4216,9 +4407,9 @@ fn auth_declared_params() -> impl Iterator<Item = &'static str> {
 /// The scope extractors read the keys they know and IGNORE everything else, so
 /// a misspelling — `read-only` for `read_only`, `--org` for `org`, `scope` for
 /// `scopes` — is silently dropped. Dropping a narrowing selector is not a
-/// no-op: `api-key-create` then mints a credential with the DEFAULT access
-/// (unscoped, or `rw` where `r` was asked for) and reports success, so the
-/// caller receives something BROADER than it requested with nothing to notice
+/// no-op: the credential keeps or gets the DEFAULT access (unscoped, or `rw`
+/// where `r` was asked for) and the call reports success, so the caller
+/// receives something BROADER than it requested with nothing to notice
 /// it by. Fail closed instead, and name the accepted spellings so the caller
 /// can correct the key rather than guess at it.
 fn reject_undeclared_auth_args(args: &Map<String, Value>) -> Result<(), CallToolResult> {
@@ -4371,6 +4562,8 @@ fn key_scope_spec_from_args(
 /// Read the RAW `scopes` param strictly.
 ///
 /// - absent or `null` → `Ok(None)`
+/// - an empty value (blank, `"null"`, `[]`) → an error: the API would read it
+///   as full access
 /// - a JSON string → passed through verbatim (already the encoded array)
 /// - a JSON array → serialized with `serde_json::to_string`, so the natural
 ///   spelling reaches the wire in the form the server expects
@@ -4378,19 +4571,19 @@ fn key_scope_spec_from_args(
 ///   would issue a credential with the DEFAULT (full) scope while the caller
 ///   believed it had restricted one.
 fn raw_scopes_arg(args: &Map<String, Value>) -> Result<Option<String>, CallToolResult> {
-    match args.get("scopes") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(v @ Value::Array(_)) => serde_json::to_string(v).map(Some).map_err(|e| {
-            error_text(&format!(
-                "scopes could not be encoded as a JSON array of strings: {e}"
-            ))
-        }),
-        Some(_) => Err(error_text(
-            "scopes must be a JSON array of entity scope strings, or that array encoded as a \
-             string (e.g. [\"org:123:rwa\",\"userdetails:*:rw\"])",
-        )),
-    }
+    let raw = match args.get("scopes") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => s.clone(),
+        Some(v @ Value::Array(_)) => v.to_string(),
+        Some(_) => {
+            return Err(error_text(
+                "scopes must be a JSON array of entity scope strings, or that array encoded as a \
+                 string (e.g. [\"org:123:rwa\",\"userdetails:*:rw\"])",
+            ));
+        }
+    };
+    api::auth::check_raw_scopes(&raw).map_err(|e| mcp_scope_error(&e))?;
+    Ok(Some(raw))
 }
 
 /// Resolve the `scopes` form value for a key/session scope change.
@@ -4446,8 +4639,7 @@ fn resolve_scopes_from_args(args: &Map<String, Value>) -> Result<Option<String>,
 
     // A SUPPLIED entity selector that parsed to nothing (`""`, `" , "`, `[]`)
     // is a blank id, not "no scoping requested". Letting it fall through would
-    // omit `scopes` entirely: `api-key-create` would mint a full-access key and
-    // report success, and `api-key-update` would leave the key's scopes
+    // omit `scopes` entirely: `api-key-update` would leave the key's scopes
     // untouched while the caller believed it had narrowed them.
     for (key, ids) in entity_lists {
         if ids.is_empty() && arg_supplied(args, key) {
@@ -4462,26 +4654,6 @@ fn resolve_scopes_from_args(args: &Map<String, Value>) -> Result<Option<String>,
     // flag spellings inside it as MCP parameter names, so a refusal never tells
     // an MCP caller to pass a flag it has no way to send.
     api::auth::resolve_key_scopes(&spec).map_err(|e| mcp_scope_error(&e))
-}
-
-/// Render an `api-key-create` response as the FULL key object.
-///
-/// `POST /user/auth/key/` returns no `response` sub-object, so the client's
-/// envelope unwrap hands the whole envelope through and the flattened `extra`
-/// carries the envelope's own `result` marker alongside the real fields
-/// (`id`, `memo`, `scopes`, `agent_name`, `created`, `expires`, `admin`,
-/// `legacy`). `result` is transport bookkeeping, not a property of the key, so
-/// it is filtered out rather than shown.
-fn api_key_create_payload(resp: &api::types::ApiKeyCreateResponse) -> Value {
-    let mut out = Map::new();
-    out.insert("api_key".to_owned(), Value::String(resp.api_key.clone()));
-    for (key, value) in &resp.extra {
-        if key == "result" {
-            continue;
-        }
-        out.insert(key.clone(), value.clone());
-    }
-    Value::Object(out)
 }
 
 /// Refusal for a `login-start` while another browser login is still running.
@@ -4517,9 +4689,9 @@ async fn handle_auth_login_start(
              scopes, an access mode, or an app label. For an access-mode ceiling (admin rwa, \
              read-only), the account-settings scope, or an agent name, run `fastio auth login` \
              in a terminal with --admin, --read-only, --account-settings, or --agent-name. For \
-             a scoped credential instead, use action=api-key-create with scopes, or with \
-             org/workspace/share/all — admin and read_only are optional there, and the default \
-             without either is read-write — and/or account_settings."
+             a scoped credential instead, ask the user to run `fastio auth api-key create` in a \
+             terminal, then to restart this server with the new key in the FASTIO_API_KEY \
+             environment variable."
         ));
     }
     if let Err(e) = reject_undeclared_auth_args(args) {
@@ -4555,12 +4727,12 @@ async fn handle_auth_login_start(
             error_text(&message)
         }
         // The task dropped the sender without answering: it was cancelled (by
-        // signout or set-api-key) before it authorized.
+        // signout) before it authorized.
         Err(_) => {
             release_login_slot(state, task_id).await;
             error_text(
                 "the login stopped before it produced a sign-in URL (it was cancelled by \
-                 signout or set-api-key); call action=login-start again",
+                 signout); call action=login-start again",
             )
         }
     }
@@ -4702,7 +4874,7 @@ async fn run_browser_login(
     };
 
     let creds = crate::commands::auth::pkce_credentials(&token_resp);
-    state.set_token(token_resp.access_token.clone()).await;
+    state.sign_in(token_resp.access_token.clone(), &creds).await;
     let warning = CredentialsFile::load(state.config_dir())
         .and_then(|mut file| file.set(state.profile_name(), creds, state.config_dir()))
         .err()
@@ -4781,58 +4953,141 @@ async fn handle_auth_login_status(state: &McpState) -> CallToolResult {
     success_json(&value)
 }
 
-/// Sign out of the LOCAL MCP session only.
+/// How long sign-out waits for the server to revoke the refresh token.
+const REVOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Sign out of this MCP session.
 ///
-/// The MCP server holds a single ambiguous bearer token (resolved at startup
-/// from `--token` / env / stored creds, or set live via `login-start` / `set-api-key`)
-/// that is most commonly an **API key** — the documented MCP auth path
-/// (`FASTIO_MCP_API_KEY` → `set-api-key`). The server-side sign-out
-/// (`POST /user/auth/sign-out/`) is the WRONG operation for that model: per
-/// the published API docs it does NOT revoke API keys (so it would not touch
-/// the dominant MCP credential) yet it invalidates EVERY revocable browser JWT
-/// for the user (a broad, surprising side effect an agent calling "signout"
-/// would not expect).
-/// So this action is deliberately local-only: it clears this session's in-memory
-/// token (genuinely de-authenticating the live MCP session) and removes the
-/// locally stored credential of the profile the server was started with — the
-/// same profile `login-start` and `set-api-key` save to. Server-side revocation has dedicated
-/// paths — `fastio auth signout` (revocable session) and `api-key-delete`.
+/// Clears the in-memory token, revokes the refresh token of the session's
+/// browser sign-in, and removes that credential from the profile. Other sessions
+/// and API keys are not affected.
+///
+/// The stored credential is left alone when it is not the one the session used:
+/// one given by a flag or the environment was, or another login has been stored
+/// since. The latter is what the next call signs in with.
 async fn handle_auth_signout(state: &McpState, _args: &Map<String, Value>) -> CallToolResult {
     // A browser login still in flight would otherwise sign the session back in
     // after this sign-out; stop it first.
     state.cancel_pending_login().await;
-    // Genuinely de-authenticate the live MCP session (the previous behavior left
-    // the in-memory token in place, so the session stayed authenticated).
-    state.clear_token().await;
-    let dir = state.config_dir();
-    if let Ok(mut creds_file) = CredentialsFile::load(dir)
-        && let Err(e) = creds_file.remove(state.profile_name(), dir)
-    {
-        tracing::warn!("failed to clear stored credentials: {e}");
+    let client = state.client().read().await.detached();
+    let ended = state.end_session().await;
+
+    let profile = state.profile_name();
+    let mut out = Map::new();
+    out.insert("status".to_owned(), json!("local_session_cleared"));
+    let mut warnings: Vec<String> = Vec::new();
+
+    let owned = match &ended.stored {
+        Ok(Some(stored)) if ended.owns_stored => Some(stored),
+        _ => None,
+    };
+    let refresh_token = owned
+        .and_then(|stored| stored.refresh_token.as_ref())
+        .or(ended.refresh_token.as_ref());
+    if let Some(refresh_token) = refresh_token {
+        let revoked = revoke_refresh_token(&client, refresh_token.expose_secret()).await;
+        out.insert("refresh_token_revoked".to_owned(), json!(revoked.is_ok()));
+        if let Err(e) = revoked {
+            warnings.push(format!("the refresh token could not be revoked: {e}"));
+        }
     }
-    success_json(&json!({
-        "status": "local_session_cleared",
-        "note": format!(
-            "Cleared this MCP session's in-memory token and removed the locally \
-             stored '{}' credential. This does NOT revoke the server-side \
-             session or API key. To revoke a revocable server session, run \
-             `fastio auth signout` in a terminal; to revoke an API key, use \
-             action=api-key-delete.",
-            state.profile_name()
+
+    match &ended.stored {
+        Err(e) => warnings.push(format!(
+            "the stored credentials could not be read, so a stored '{profile}' credential may \
+             remain: {e}"
+        )),
+        Ok(None) => {
+            out.insert("stored_credential".to_owned(), json!("none"));
+        }
+        Ok(Some(stored)) if ended.owns_stored => {
+            match CredentialsFile::remove_login(state.config_dir(), profile, stored) {
+                Ok(true) => {
+                    state.accept_stored_logins().await;
+                    out.insert("stored_credential".to_owned(), json!("removed"));
+                }
+                // Someone else changed the profile during the sign-out.
+                Ok(false) => match CredentialsFile::load(state.config_dir()) {
+                    Ok(file) if file.get(profile).is_none() => {
+                        out.insert("stored_credential".to_owned(), json!("removed"));
+                    }
+                    _ => {
+                        out.insert("stored_credential".to_owned(), json!("kept"));
+                        out.insert(
+                            "note".to_owned(),
+                            json!(format!(
+                                "Another login was stored in profile '{profile}' during the \
+                                 sign-out. It was kept, and the next call uses it."
+                            )),
+                        );
+                    }
+                },
+                Err(e) => warnings.push(format!(
+                    "the stored '{profile}' credential could not be removed and can still be \
+                     used: {e}"
+                )),
+            }
+        }
+        Ok(Some(_)) => {
+            let note = if ended.used_given {
+                format!(
+                    "This session used a credential given by a flag or the environment, so the \
+                     stored '{profile}' credential was left alone."
+                )
+            } else {
+                format!(
+                    "Profile '{profile}' holds another login than this session used. It was kept, \
+                     and the next call uses it."
+                )
+            };
+            out.insert("stored_credential".to_owned(), json!("kept"));
+            out.insert("note".to_owned(), json!(note));
+        }
+    }
+    out.insert(
+        "next".to_owned(),
+        json!(
+            "Other sessions and API keys stay valid. To end every browser session, run `fastio \
+             auth invalidate-all` in a terminal; it needs a sign-in made with `fastio auth login \
+             --account-settings`. Use action=api-key-delete to revoke an API key."
         ),
-    }))
+    );
+    let failed = !warnings.is_empty();
+    if failed {
+        out.insert("warning".to_owned(), json!(warnings.join("; ")));
+    }
+    let mut result = success_json(&Value::Object(out));
+    if failed {
+        result.is_error = Some(true);
+    }
+    result
+}
+
+/// Revoke `refresh_token` on the server, waiting at most [`REVOKE_TIMEOUT`].
+async fn revoke_refresh_token(
+    client: &fastio_cli::client::ApiClient,
+    refresh_token: &str,
+) -> Result<(), String> {
+    match tokio::time::timeout(
+        REVOKE_TIMEOUT,
+        api::auth::oauth_revoke_token(client, refresh_token),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("the server did not answer in time".to_owned()),
+    }
 }
 
 async fn handle_auth_status(
     state: &McpState,
     _args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
-    let authenticated = state.is_authenticated().await;
-    if !authenticated {
+    if let Some(problem) = state.auth_problem().await {
         return Ok(success_json(&json!({
             "authenticated": false,
-            "hint": "Use action=login-start to sign in through the browser, or action=set-api-key \
-                     with an API key. Running `fastio auth login` in a terminal also works."
+            "hint": problem,
         })));
     }
     let client = state.client().read().await;
@@ -4841,68 +5096,6 @@ async fn handle_auth_status(
             "authenticated": true,
             "user_id": resp.id,
         }))),
-        Err(e) => Ok(cli_err_to_result(&e)),
-    }
-}
-
-async fn handle_auth_set_api_key(
-    state: &McpState,
-    args: &Map<String, Value>,
-) -> Result<CallToolResult, McpError> {
-    let key = match required_str(args, "api_key") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    // A browser login still in flight would otherwise replace this key when it
-    // completes; stop it first.
-    state.cancel_pending_login().await;
-    state.set_token(key.to_owned()).await;
-    let dir = state.config_dir();
-    if let Ok(mut creds_file) = CredentialsFile::load(dir)
-        && let Err(e) = creds_file.set(
-            state.profile_name(),
-            StoredCredentials {
-                api_key: Some(SecretString::from(key.to_owned())),
-                auth_method: Some("api_key".to_owned()),
-                ..StoredCredentials::default()
-            },
-            dir,
-        )
-    {
-        tracing::warn!("failed to persist credentials: {e}");
-    }
-    Ok(success_json(&json!({ "status": "api_key_set" })))
-}
-
-async fn handle_auth_api_key_create(
-    state: &McpState,
-    args: &Map<String, Value>,
-) -> Result<CallToolResult, McpError> {
-    if let Err(e) = require_auth(state).await {
-        return Ok(e);
-    }
-    let scopes = match resolve_scopes_from_args(args) {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    };
-    let client = state.client().read().await;
-    match api::auth::api_key_create(
-        &client,
-        optional_str(args, "name"),
-        scopes.as_deref(),
-        optional_str(args, "agent_name"),
-        optional_str(args, "expires"),
-    )
-    .await
-    {
-        // The whole key object, not just the secret: the caller needs the id to
-        // update or delete it later, and `scopes` to read back what was
-        // issued. `api-key-create` (like `api-key-update` and `oauth-narrow`)
-        // sends an EXACT request: the server REJECTS a scope set wider than the
-        // issuing credential — containment, never a silent narrowing. Only
-        // `fastio auth login --admin` asks for a CEILING that the consent page
-        // may narrow.
-        Ok(resp) => Ok(success_json(&api_key_create_payload(&resp))),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -4971,6 +5164,9 @@ async fn handle_auth_api_key_update(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
+    if let Err(e) = check_str_types(args, &["name", "agent_name", "expires"]) {
+        return Ok(e);
+    }
     let name = optional_str(args, "name");
     // Resolved, not read raw: an update carrying only `org` + `admin` supplies a
     // real `scopes` value, so the emptiness guard has to see the RESOLVED field
@@ -5236,13 +5432,9 @@ async fn handle_auth_oauth_narrow(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    // A BLANK raw `scopes` is the same request as none at all: a whitespace
-    // string forwarded verbatim would narrow the session to an empty grant (or
-    // be rejected by the server as malformed) instead of saying what is wrong.
-    // The CLI's `auth oauth narrow` folds the two cases together the same way.
     let scopes = match resolve_scopes_from_args(args) {
-        Ok(Some(v)) if !v.trim().is_empty() => v,
-        Ok(_) => {
+        Ok(Some(v)) => v,
+        Ok(None) => {
             return Ok(error_text(
                 "oauth-narrow needs the scopes to narrow to: supply `scopes` (a JSON array of \
                  entity scope strings), or org/workspace/share/all (optionally with admin or \
@@ -5268,9 +5460,26 @@ async fn handle_auth_oauth_revoke_all(
     if let Err(e) = require_auth(state).await {
         return Ok(e);
     }
+    // An argument that names the session to keep under another key would end it.
+    if let Err(e) = reject_undeclared_action_args(
+        "auth",
+        "oauth-revoke-all",
+        Some(&["current_session_id"]),
+        "oauth-revoke-all",
+        args,
+    ) {
+        return Ok(e);
+    }
+    let keep = match optional_str_strict(args, "current_session_id") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     let client = state.client().read().await;
-    match api::auth::oauth_revoke_all(&client, optional_str(args, "current_session_id")).await {
-        Ok(_) => Ok(success_json(&json!({ "status": "all_revoked" }))),
+    match api::auth::oauth_revoke_all(&client, keep).await {
+        Ok(_) => Ok(success_json(&json!({
+            "status": "all_revoked",
+            "excluded_session": keep,
+        }))),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -5547,14 +5756,9 @@ async fn handle_user_asset_delete(
         Ok(v) => v,
         Err(e) => return Ok(cli_err_to_result(&e)),
     };
-    let user_id = me
-        .get("id")
-        .or_else(|| me.get("profile_id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if user_id.is_empty() {
+    let Some(user_id) = crate::commands::user::own_user_id(&me) else {
         return Ok(error_text("Could not determine user ID"));
-    }
+    };
     match api::user::delete_user_asset(&client, user_id, asset_type).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
@@ -5565,7 +5769,6 @@ async fn handle_user_asset_upload(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
     let asset_type = match required_str(args, "asset_type") {
         Ok(v) => v,
         Err(e) => return Ok(e),
@@ -5574,19 +5777,30 @@ async fn handle_user_asset_upload(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
+    // Checked before any request, so a refused file sends nothing.
+    let image = match LocalFiles::from_env().read_image(file) {
+        Ok(v) => v,
+        Err(e) => return Ok(error_text(&format!("file: {e}"))),
+    };
+    // Detached, so a slow upload does not hold up other calls.
+    let client = state.client().read().await.detached();
     let me = match api::user::get_me(&client).await {
         Ok(v) => v,
         Err(e) => return Ok(cli_err_to_result(&e)),
     };
-    let user_id = me
-        .get("id")
-        .or_else(|| me.get("profile_id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if user_id.is_empty() {
+    let Some(user_id) = crate::commands::user::own_user_id(&me) else {
         return Ok(error_text("Could not determine user ID"));
-    }
-    match api::user::upload_user_asset(&client, user_id, asset_type, file).await {
+    };
+    match api::user::upload_entity_asset_bytes(
+        &client,
+        "user",
+        user_id,
+        asset_type,
+        image.file_name,
+        image.bytes,
+    )
+    .await
+    {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -5596,7 +5810,6 @@ async fn handle_user_asset_read(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
     let user_id = match required_str(args, "user_id") {
         Ok(v) => v,
         Err(e) => return Ok(e),
@@ -5609,17 +5822,30 @@ async fn handle_user_asset_read(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::user::read_user_asset(&client, user_id, asset_type, std::path::Path::new(output))
-        .await
+    let path = match LocalFiles::from_env().output_path(output) {
+        Ok(v) => v,
+        Err(e) => return Ok(error_text(&format!("output: {e}"))),
+    };
+    // Detached, so a slow download does not hold up other calls.
+    let client = state.client().read().await.detached();
+    let bytes = match api::user::read_user_asset(
+        &client,
+        user_id,
+        asset_type,
+        &path,
+        fastio_cli::client::ExistingFile::Keep,
+    )
+    .await
     {
-        Ok(bytes) => Ok(success_json(&json!({
-            "status": "downloaded",
-            "asset_type": asset_type,
-            "output": output,
-            "bytes": bytes,
-        }))),
-        Err(e) => Ok(cli_err_to_result(&e)),
-    }
+        Ok(v) => v,
+        Err(e) => return Ok(cli_err_to_result(&e)),
+    };
+    Ok(success_json(&json!({
+        "status": "downloaded",
+        "asset_type": asset_type,
+        "output": path.display().to_string(),
+        "bytes": bytes,
+    })))
 }
 
 async fn handle_user_autosync(
@@ -5742,6 +5968,9 @@ async fn handle_org_create(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    if let Err(e) = check_str_types(args, &["description", "industry", "billing_email"]) {
+        return Ok(e);
+    }
     let client = state.client().read().await;
     let domain = match required_str(args, "domain") {
         Ok(v) => v,
@@ -5786,6 +6015,21 @@ async fn handle_org_update(
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
     if let Err(e) = reject_retired_args(args, RETIRED_ORG_UPDATE_ARGS) {
+        return Ok(e);
+    }
+    if let Err(e) = check_str_types(
+        args,
+        &[
+            "name",
+            "domain",
+            "description",
+            "industry",
+            "billing_email",
+            "perm_member_manage",
+            "perm_authorized_domains",
+            "owner_defined",
+        ],
+    ) {
         return Ok(e);
     }
     let client = state.client().read().await;
@@ -5918,6 +6162,17 @@ async fn handle_org_billing_meters(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
+    if let Err(e) = check_str_types(args, &["start_time", "end_time"]) {
+        return Ok(e);
+    }
+    // A dropped filter would return the whole organization's figures.
+    let (workspace_id, share_id) = match (
+        optional_id(args, "workspace_id"),
+        optional_id(args, "share_id"),
+    ) {
+        (Ok(workspace), Ok(share)) => (workspace, share),
+        (Err(e), _) | (_, Err(e)) => return Ok(e),
+    };
     match api::org::get_billing_meters(
         &client,
         &api::org::BillingMetersParams {
@@ -5925,8 +6180,8 @@ async fn handle_org_billing_meters(
             meter,
             start_time: optional_str(args, "start_time"),
             end_time: optional_str(args, "end_time"),
-            workspace_id: optional_str(args, "workspace_id"),
-            share_id: optional_str(args, "share_id"),
+            workspace_id: workspace_id.as_deref(),
+            share_id: share_id.as_deref(),
         },
     )
     .await
@@ -5971,7 +6226,11 @@ async fn handle_org_members_invite(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::org::invite_org_member(&client, org_id, email, optional_str(args, "role")).await {
+    let role = match required_str(args, "role") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    match api::org::invite_org_member(&client, org_id, email, role).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -6019,10 +6278,17 @@ async fn handle_org_members_update_role(
     }
 }
 
+/// Rejection message for an ownership transfer without `confirm_transfer=true`.
+const TRANSFER_REJECTION: &str = "this makes someone else the owner, and you cannot take \
+     ownership back yourself; pass confirm_transfer=true to proceed.";
+
 async fn handle_org_transfer(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    if optional_bool(args, "confirm_transfer") != Some(true) {
+        return Ok(error_text(TRANSFER_REJECTION));
+    }
     let client = state.client().read().await;
     let org_id = match required_str(args, "org_id") {
         Ok(v) => v,
@@ -6040,10 +6306,14 @@ async fn handle_org_transfer(
 
 async fn handle_org_discover(
     state: &McpState,
-    _args: &Map<String, Value>,
+    args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     let client = state.client().read().await;
-    match api::org::discover_orgs(&client, None, None).await {
+    match api::org::discover_orgs(&client, limit, offset).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -6076,8 +6346,9 @@ async fn handle_org_billing_cancel(
 /// Error message returned when `billing-cancel` is invoked without an explicit
 /// `confirm_cancel=true`. Mirrors the CLI `--yes` confirmation.
 const BILLING_CANCEL_REJECTION: &str = "billing-cancel schedules the subscription to end at the close of the current billing \
-     period; pass confirm_cancel=true to proceed (reverse it with billing-reactivate before \
-     it executes).";
+     period; a past-due subscription ends immediately and cannot be reactivated. Pass \
+     confirm_cancel=true to proceed (reverse a scheduled cancellation with billing-reactivate \
+     before it executes).";
 
 async fn handle_org_billing_reactivate(
     state: &McpState,
@@ -6117,66 +6388,55 @@ async fn handle_org_billing_members(
     }
 }
 
+/// Rejection message for `billing-subscribe` without `confirm_subscribe=true`.
+const BILLING_SUBSCRIBE_REJECTION: &str = "billing-subscribe starts a paid subscription or, on an \
+     organization that already pays, changes its plan, and can charge the card at once; pass \
+     confirm_subscribe=true to proceed.";
+
 async fn handle_org_billing_subscribe(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    if optional_bool(args, "confirm_subscribe") != Some(true) {
+        return Ok(error_text(BILLING_SUBSCRIBE_REJECTION));
+    }
     let client = state.client().read().await;
     let org_id = match required_str(args, "org_id") {
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    // POST — starts/updates a paid subscription. Returns a setup_intent +
-    // public_key the user completes via the onboarding flow. plan_id is passed
-    // through unvalidated (plan IDs drift; the server returns 1605 for a bad
-    // plan). client_secret / public_key are sensitive and are NOT logged at
-    // trace (the client redacts client_secret) and not cached here.
-    match api::org::billing_create(&client, org_id, optional_str(args, "plan_id")).await {
+    // STRICT: without a plan the server picks its default one.
+    let plan_id = match optional_str_strict(args, "plan_id") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    match api::org::billing_create(&client, org_id, plan_id).await {
         Ok(mut v) => {
-            // The server response carries setup_intent / public_key but NOT the
-            // hosted onboarding URL (a client-side constant). Surface the link
-            // the tool promises (only when a new subscription still needs a
-            // payment method) and strip the one-time secret + public_key so the
-            // agent context never receives them.
-            inject_onboarding_url(&mut v);
-            sanitize_subscribe_response(&mut v);
+            finish_subscribe_response(&mut v);
             Ok(success_json(&v))
         }
         Err(e) => Ok(billing_err_to_result(&e)),
     }
 }
 
-/// Strip the sensitive fields from a `billing-subscribe` response BEFORE it is
-/// returned to the MCP caller.
-///
-/// The 201 create response (see the published API docs) carries
-/// `setup_intent.client_secret` (a real one-time secret) and a top-level
-/// `public_key`. The caller completes payment via the injected
-/// `onboarding_url`, never by handling the raw secret, so both are removed;
-/// `setup_intent.id` / `setup_intent.status` and the rest of the response are
-/// retained. Call AFTER [`inject_onboarding_url`] so the onboarding decision
-/// still sees the untouched `setup_intent` / `is_active`.
-fn sanitize_subscribe_response(value: &mut Value) {
-    if let Some(obj) = value.as_object_mut() {
-        obj.remove("public_key");
-        if let Some(si) = obj.get_mut("setup_intent").and_then(Value::as_object_mut) {
-            si.remove("client_secret");
-        }
-    }
-}
-
-/// Add the hosted onboarding URL to a subscribe response when the subscription
-/// still needs a payment method (a `setup_intent` is present and the
-/// subscription is not yet active). Mutates the response in place; a no-op for
-/// the already-active update path. Does NOT echo `client_secret`/`public_key`.
-fn inject_onboarding_url(value: &mut Value) {
-    let needs_payment = value.get("setup_intent").is_some_and(|si| !si.is_null())
-        && value.get("is_active").and_then(Value::as_bool) != Some(true);
-    if needs_payment && let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            "onboarding_url".to_owned(),
-            Value::String("https://go.fast.io/onboarding".to_owned()),
-        );
+/// Remove the payment secrets from a subscribe response and, when a payment is
+/// still due, add `payment_required`, `payment_notice` and where to pay.
+fn finish_subscribe_response(value: &mut Value) {
+    let Some(due) = api::org::sanitize_subscribe_response(value) else {
+        return;
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    obj.insert("payment_required".to_owned(), Value::Bool(true));
+    obj.insert("payment_notice".to_owned(), Value::String(due.notice()));
+    if let Some(url) = due.url {
+        let key = if url == api::org::ONBOARDING_URL {
+            "onboarding_url"
+        } else {
+            "payment_url"
+        };
+        obj.insert(key.to_owned(), Value::String(url));
     }
 }
 
@@ -6288,13 +6548,20 @@ async fn handle_org_invitations_list(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let invitation_state = match optional_str_strict(args, "state") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     let client = state.client().read().await;
     let org_id = match required_str(args, "org_id") {
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::org::list_invitations(&client, org_id, optional_str(args, "state"), None, None).await
-    {
+    match api::org::list_invitations(&client, org_id, invitation_state, limit, offset).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -6304,6 +6571,9 @@ async fn handle_org_invitations_update(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    if let Err(e) = check_str_types(args, &["state", "role"]) {
+        return Ok(e);
+    }
     let client = state.client().read().await;
     let org_id = match required_str(args, "org_id") {
         Ok(v) => v,
@@ -6348,10 +6618,14 @@ async fn handle_org_invitations_delete(
 
 async fn handle_org_discover_all(
     state: &McpState,
-    _args: &Map<String, Value>,
+    args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     let client = state.client().read().await;
-    match api::org::discover_all(&client, None, None).await {
+    match api::org::discover_all(&client, limit, offset).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -6374,10 +6648,14 @@ async fn handle_org_discover_check_domain(
 
 async fn handle_org_discover_external(
     state: &McpState,
-    _args: &Map<String, Value>,
+    args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     let client = state.client().read().await;
-    match api::org::discover_external(&client, None, None).await {
+    match api::org::discover_external(&client, limit, offset).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -6387,6 +6665,10 @@ async fn handle_org_workspaces(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     let client = state.client().read().await;
     let org_id = match required_str(args, "org_id") {
         Ok(v) => v,
@@ -6395,8 +6677,8 @@ async fn handle_org_workspaces(
     match api::org::list_workspaces(
         &client,
         org_id,
-        None,
-        None,
+        limit,
+        offset,
         match optional_bool_strict(args, "archived") {
             Ok(v) => v,
             Err(e) => return Ok(e),
@@ -6413,13 +6695,20 @@ async fn handle_org_shares(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     let client = state.client().read().await;
     let org_id = match required_str(args, "org_id") {
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::org::list_org_shares(&client, org_id, None, None).await {
-        Ok(v) => Ok(success_json(&v)),
+    match api::org::list_org_shares(&client, org_id, limit, offset).await {
+        Ok(v) => {
+            let notice = api::org::unknown_org_notice(&v);
+            Ok(success_json_with_warning(&v, notice.as_deref()))
+        }
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -6530,6 +6819,27 @@ async fn handle_org_create_workspace(
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
+}
+
+/// Refuse a workspace setting of the wrong JSON type. Reading it as absent
+/// would leave access open, or AI processing on, while reporting success.
+fn check_workspace_setting_types(args: &Map<String, Value>) -> Result<(), CallToolResult> {
+    check_str_types(
+        args,
+        &[
+            "name",
+            "description",
+            "folder_name",
+            "perm_join",
+            "perm_member_manage",
+            "background_color1",
+            "background_color2",
+            "owner_defined",
+        ],
+    )?;
+    deep_indexing_arg_strict(args)?;
+    optional_bool_strict(args, "metadata_extraction")?;
+    Ok(())
 }
 
 /// Build the form-field map for an MCP `workspace` update from the tool args.
@@ -6762,25 +7072,12 @@ async fn export_status_check(
     {
         return error_text("output_path must be a non-empty file path without NUL bytes");
     }
-    let output_path = raw_output_path.map(std::path::PathBuf::from);
     // Refuse a path that cannot be written before any request is made.
-    if let Some(path) = &output_path {
-        if path.is_dir() {
-            return error_text(&format!(
-                "output_path must be a file path, not a directory: {}",
-                path.display()
-            ));
-        }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.is_dir()
-        {
-            return error_text(&format!(
-                "output_path's directory does not exist: {}",
-                parent.display()
-            ));
-        }
-    }
+    let output_path = match raw_output_path.map(|p| LocalFiles::from_env().output_path(p)) {
+        Some(Ok(path)) => Some(path),
+        Some(Err(e)) => return error_text(&format!("output_path: {e}")),
+        None => None,
+    };
     let payload = match ex::export_status(client, export_id).await {
         Ok(v) => v,
         Err(e) => return cli_err_to_result(&e),
@@ -6808,7 +7105,7 @@ async fn export_status_check(
         }
         return result;
     }
-    match ex::download_export(client, export_id, &path).await {
+    match ex::download_export_no_clobber(client, export_id, &path).await {
         Ok(bytes) => export_result(
             &record,
             export_id,
@@ -6919,7 +7216,8 @@ async fn handle_workspace(
     if let Err(e) = require_auth(state).await {
         return Ok(e);
     }
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
     match action {
         "list" => match api::workspace::list_workspaces(
             &client,
@@ -6949,6 +7247,17 @@ async fn handle_workspace(
                 Ok(v) => v.unwrap_or(name),
                 Err(e) => return Ok(e),
             };
+            if let Err(e) = check_workspace_setting_types(args) {
+                return Ok(e);
+            }
+            for setting in ["perm_join", "perm_member_manage"] {
+                if args.get(setting).is_some_and(|v| !v.is_null()) {
+                    return Ok(error_text(&format!(
+                        "{setting} cannot be set with this action. Create the workspace with the \
+                         org tool's 'create-workspace' action, which takes it. Nothing was created."
+                    )));
+                }
+            }
             match api::workspace::create_workspace(
                 &client,
                 &api::workspace::CreateWorkspaceParams {
@@ -6984,6 +7293,9 @@ async fn handle_workspace(
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
+            if let Err(e) = check_workspace_setting_types(args) {
+                return Ok(e);
+            }
             let fields = build_workspace_update_fields(args);
             match api::workspace::update_workspace(&client, ws_id, &fields).await {
                 Ok(v) => Ok(success_json(&v)),
@@ -7021,19 +7333,6 @@ async fn handle_workspace(
                 .files(optional_u32(args, "offset"), optional_u32(args, "limit"))
                 .modes(build_search_modes(args));
             match api::search::unified_search_workspace(&client, ws_id, query, params).await {
-                Ok(v) => Ok(success_json(&v)),
-                Err(e) => Ok(cli_err_to_result(&e)),
-            }
-        }
-        "limits" => {
-            let ws_id = match required_str(args, "workspace_id") {
-                Ok(v) => v,
-                Err(e) => return Ok(e),
-            };
-            // Limits come from the dedicated `/workspace/{id}/limits/` endpoint
-            // (distinct payload from `details`), matching the CLI
-            // `workspace limits` command (CLI/MCP parity).
-            match api::workspace::get_workspace_limits(&client, ws_id).await {
                 Ok(v) => Ok(success_json(&v)),
                 Err(e) => Ok(cli_err_to_result(&e)),
             }
@@ -7247,6 +7546,16 @@ async fn handle_workspace(
             }
         }
         "metadata-delete" => {
+            // A key list under another name would otherwise go unnoticed.
+            if let Err(e) = reject_undeclared_action_args(
+                "workspace",
+                "metadata-delete",
+                Some(&["workspace_id", "node_id", "keys", "confirm_delete_all"]),
+                "metadata-delete",
+                args,
+            ) {
+                return Ok(e);
+            }
             let ws_id = match required_str(args, "workspace_id") {
                 Ok(v) => v,
                 Err(e) => return Ok(e),
@@ -7258,12 +7567,9 @@ async fn handle_workspace(
             let sub = format!("storage/{}/metadata/", urlencoding::encode(nid));
             // Forward the documented `keys` parameter (published API docs) as
             // a query string on the DELETE. `keys` is a JSON-encoded array of
-            // key names to remove; when OMITTED the server deliberately
-            // deletes ALL metadata keys for the node. `resolve_delete_keys`
-            // distinguishes an ABSENT `keys` (purposeful delete-all, allowed)
-            // from a PRESENT-but-blank/whitespace value (rejected, so a
-            // malformed input cannot silently degrade into a destructive
-            // delete-all).
+            // key names to remove; when OMITTED the server deletes ALL metadata
+            // keys for the node, which `resolve_delete_keys` allows only with
+            // `confirm_delete_all=true`.
             let params = match resolve_delete_keys(args) {
                 Ok(None) => None,
                 Ok(Some(raw)) => {
@@ -7429,6 +7735,10 @@ async fn handle_workspace(
             let poll_interval = optional_u64(args, "poll_interval");
             Ok(metadata_extract_and_wait(&client, ws_id, nid, fields, poll_interval).await)
         }
+        "limits" => Ok(error_text(
+            "Unknown workspace action: limits. For usage against the plan's allowance use the \
+             org tool's billing-usage action.",
+        )),
         _ => Ok(error_text(&format!("Unknown workspace action: {action}"))),
     }
 }
@@ -7768,10 +8078,17 @@ async fn handle_files_restore(
     }
 }
 
+/// Rejection message for `purge` without `confirm_purge=true`.
+const PURGE_REJECTION: &str = "purge permanently deletes the file or folder; it cannot be \
+     recovered. Pass confirm_purge=true to proceed.";
+
 async fn handle_files_purge(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    if optional_bool(args, "confirm_purge") != Some(true) {
+        return Ok(error_text(PURGE_REJECTION));
+    }
     let client = state.client().read().await;
     let (context_type, ws_id) = match resolve_storage_context(args, "files") {
         Ok(v) => v,
@@ -8372,7 +8689,11 @@ async fn handle_files_transfer(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::storage::transfer_node(&client, ws_id, node_id, to_ws).await {
+    let parent = match optional_str_strict(args, "parent") {
+        Ok(v) => v.unwrap_or("root"),
+        Err(e) => return Ok(e),
+    };
+    match api::storage::transfer_node(&client, ws_id, node_id, to_ws, parent).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -8477,7 +8798,8 @@ async fn handle_files_read(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
     let (context_type, ws_id) = match resolve_storage_context(args, "files") {
         Ok(v) => v,
         Err(e) => return Ok(e),
@@ -8505,7 +8827,8 @@ async fn handle_files_content(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
     let (context_type, profile_id) = match resolve_storage_context(args, "files") {
         Ok(v) => v,
         Err(e) => return Ok(e),
@@ -8638,7 +8961,8 @@ async fn handle_files_content_many(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
     if let Some(share_id) = match optional_str_strict(args, "share_id") {
         Ok(v) => v,
         Err(e) => return Ok(e),
@@ -8724,11 +9048,213 @@ async fn handle_upload(
     }
 }
 
+/// How long an upload action waits for the server to store the file.
+const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// Pause between two status checks of an upload.
+const UPLOAD_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The result of an upload whose bytes were all accepted: checks its status
+/// until the file is stored, storing it failed, or `max_wait` has passed.
+///
+/// Every result carries the upload id, so the caller can check again instead
+/// of uploading twice.
+async fn upload_outcome(
+    client: &fastio_cli::client::ApiClient,
+    upload_id: &str,
+    max_wait: std::time::Duration,
+) -> CallToolResult {
+    upload_outcome_by(
+        client,
+        upload_id,
+        tokio::time::Instant::now() + max_wait,
+        None,
+    )
+    .await
+}
+
+/// [`upload_outcome`] until `deadline`. `seen` are the session details when they
+/// were just read; they count as the first answer.
+async fn upload_outcome_by(
+    client: &fastio_cli::client::ApiClient,
+    upload_id: &str,
+    deadline: tokio::time::Instant,
+    mut seen: Option<Value>,
+) -> CallToolResult {
+    let mut last_status = "unknown".to_owned();
+    loop {
+        let reply = if let Some(details) = seen.take() {
+            Ok(details)
+        } else {
+            let read = api::upload::get_upload_status(client, upload_id);
+            let Ok(reply) = tokio::time::timeout_at(deadline, read).await else {
+                break;
+            };
+            reply
+        };
+        let mut pause = UPLOAD_POLL;
+        match reply {
+            Ok(details) => {
+                let session = details.get("session").unwrap_or(&details);
+                let text = |key: &str| session.get(key).and_then(Value::as_str);
+                let status = text("status").unwrap_or("unknown");
+                match status {
+                    "stored" | "complete" => {
+                        return success_json(&json!({
+                            "status": "uploaded",
+                            "upload_id": upload_id,
+                            "upload_status": status,
+                            "new_file_id": session.get("new_file_id"),
+                        }));
+                    }
+                    "assembly_failed" | "store_failed" => {
+                        let reason = api::upload_integrity::session_integrity_failure(&details)
+                            .or_else(|| text("status_message").map(str::to_owned))
+                            .unwrap_or_else(|| "the server gave no reason".to_owned());
+                        return error_text(&format!(
+                            "upload {upload_id} failed ({status}): {reason}"
+                        ));
+                    }
+                    _ => status.clone_into(&mut last_status),
+                }
+            }
+            Err(e) => match classify_wf_poll_error(&e) {
+                WfPollAction::RateLimited { retry_after_secs } => {
+                    pause = pause.max(std::time::Duration::from_secs(retry_after_secs));
+                }
+                WfPollAction::RetryTransient => {}
+                WfPollAction::Fatal(_) => {
+                    return error_text(&format!(
+                        "upload {upload_id} was sent, but its status could not be checked: {}. \
+                         Call upload status with upload_key {upload_id} before uploading again.",
+                        cli_error_message(&e)
+                    ));
+                }
+            },
+        }
+        if tokio::time::timeout_at(deadline, tokio::time::sleep(pause))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    success_json(&json!({
+        "status": "still processing",
+        "upload_id": upload_id,
+        "upload_status": last_status,
+        "next": format!(
+            "The file was sent and is not stored yet. Call upload status with upload_key \
+             {upload_id}; do not upload it again."
+        ),
+    }))
+}
+
+/// Which request of an upload failed; decides what may be done to its session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailedSend {
+    /// The only chunk of a session this call created.
+    Chunk,
+    /// The request to store a file whose content was already accepted.
+    Completion,
+    /// The whole content, to a stream session this call created.
+    Stream,
+    /// The whole content, to a stream session the caller created.
+    CallerStream,
+}
+
+/// The result of an upload whose `send` request failed.
+///
+/// The server may have the whole content although the answer was lost, so the
+/// session's status is read first, and the file's final state is reported when
+/// it is being stored. A session is cancelled only when this call created it and
+/// the server refused the content. Every result carries the upload id.
+async fn failed_send_outcome(
+    client: &fastio_cli::client::ApiClient,
+    upload_id: &str,
+    send: FailedSend,
+    err: &fastio_cli::error::CliError,
+) -> CallToolResult {
+    use fastio_cli::error::CliError;
+    let reason = cli_error_message(err);
+    let answer_lost =
+        matches!(err, CliError::OutcomeUnknown { .. }) || api::upload::send_outcome_is_unknown(err);
+    // The caller's session may hold an earlier file: its status says nothing
+    // about content that was refused.
+    if send == FailedSend::CallerStream && !answer_lost {
+        return error_text(&format!("upload {upload_id}: {reason}"));
+    }
+
+    let deadline = tokio::time::Instant::now() + UPLOAD_WAIT;
+    let read =
+        tokio::time::timeout_at(deadline, api::upload::get_upload_status(client, upload_id)).await;
+    let details = read.ok().and_then(Result::ok);
+    let status = details
+        .as_ref()
+        .and_then(|d| d.get("session").unwrap_or(d).get("status"))
+        .and_then(Value::as_str);
+    if matches!(
+        status,
+        Some(
+            "assemble"
+                | "assembling"
+                | "store"
+                | "storing"
+                | "stored"
+                | "complete"
+                | "assembly_failed"
+                | "store_failed"
+        )
+    ) {
+        // A failed session stored nothing, whichever content it held.
+        let failed = matches!(status, Some("assembly_failed" | "store_failed"));
+        if send == FailedSend::CallerStream && !failed {
+            return error_text(&format!(
+                "Upload {upload_id} may or may not have received this content: {reason}. Its \
+                 session holds a file, which may come from an earlier send. Compare that file's \
+                 size or hash with this content before uploading again."
+            ));
+        }
+        return upload_outcome_by(client, upload_id, deadline, details).await;
+    }
+
+    if send == FailedSend::Completion {
+        return error_text(&format!(
+            "The content of upload {upload_id} was sent, but storing it was not confirmed: \
+             {reason}. Call upload status with upload_key {upload_id}. If it is still uploading, \
+             call upload finalize with the same upload_key; do not upload the content again."
+        ));
+    }
+    if answer_lost {
+        let finalize = if send == FailedSend::Chunk {
+            " If it is still uploading, call upload finalize with the same upload_key."
+        } else {
+            ""
+        };
+        return error_text(&format!(
+            "Upload {upload_id} may or may not have been stored: {reason}. Call upload status \
+             with upload_key {upload_id} before uploading again.{finalize}"
+        ));
+    }
+    if matches!(status, Some("ready" | "uploading"))
+        && api::upload::cancel_upload(client, upload_id).await.is_ok()
+    {
+        return error_text(&format!(
+            "Upload {upload_id} failed and was cancelled: {reason}"
+        ));
+    }
+    error_text(&format!(
+        "Upload {upload_id} failed: {reason}. Its session may still be open; call upload \
+         cancel with upload_key {upload_id} to free it."
+    ))
+}
+
 async fn handle_upload_text(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
     let ws_id = match required_str(args, "workspace_id") {
         Ok(v) => v,
         Err(e) => return Ok(e),
@@ -8757,7 +9283,6 @@ async fn handle_upload_text(
                     "Failed to create upload session: no ID returned",
                 ));
             }
-            // Extract the token from the client (already holding the read lock).
             let token = client.get_token().unwrap_or_default().to_owned();
             // The single chunk is also the last, so it carries the whole-file
             // CRC-32C alongside its own.
@@ -8773,10 +9298,15 @@ async fn handle_upload_text(
             .await
             {
                 Ok(_) => match api::upload::complete_upload(&client, upload_id).await {
-                    Ok(v) => Ok(success_json(&v)),
-                    Err(e) => Ok(cli_err_to_result(&e)),
+                    Ok(_) => Ok(upload_outcome(&client, upload_id, UPLOAD_WAIT).await),
+                    Err(e) => {
+                        Ok(
+                            failed_send_outcome(&client, upload_id, FailedSend::Completion, &e)
+                                .await,
+                        )
+                    }
                 },
-                Err(e) => Ok(cli_err_to_result(&e)),
+                Err(e) => Ok(failed_send_outcome(&client, upload_id, FailedSend::Chunk, &e).await),
             }
         }
         Err(e) => Ok(cli_err_to_result(&e)),
@@ -8818,11 +9348,11 @@ async fn handle_upload_create_session(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let filesize_str = match required_str(args, "filesize") {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
+    let Some(filesize) = optional_u64(args, "filesize") else {
+        return Ok(error_text(
+            "filesize is required and must be the file's size in bytes, as a whole number",
+        ));
     };
-    let filesize = filesize_str.parse::<u64>().unwrap_or(0);
     let folder = match optional_str_strict(args, "folder") {
         Ok(v) => v.unwrap_or("root"),
         Err(e) => return Ok(e),
@@ -8927,7 +9457,12 @@ async fn handle_upload_chunk_delete(
         Err(e) => return Ok(e),
     };
     let chunk_num = match optional_u32_strict(args, "chunk_num") {
-        Ok(v) => v.unwrap_or(0),
+        Ok(Some(v)) if v > 0 => v,
+        Ok(_) => {
+            return Ok(error_text(
+                "chunk_num is required and must be 1 or more: the chunk to delete",
+            ));
+        }
         Err(e) => return Ok(e),
     };
     match api::upload::chunk_delete(&client, upload_key, chunk_num).await {
@@ -9070,26 +9605,24 @@ async fn handle_upload_stream(
         Ok(v) => v.unwrap_or("root"),
         Err(e) => return Ok(e),
     };
-    let max_size = optional_str(args, "max_size").and_then(|s| s.parse::<u64>().ok());
+    let max_size = match optional_u64_strict(args, "max_size") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     let hash = optional_str(args, "hash");
     let hash_algo = optional_str(args, "hash_algo");
     if let Err(e) = api::upload_integrity::check_stream_hash_pair(hash, hash_algo) {
         return Ok(error_text(&e.to_string()));
     }
 
-    // Acquire the read lock, extract what we need, then drop it before the
-    // potentially long-running stream upload so we don't block token refreshes.
-    let (token, session_result) = {
-        let client = state.client().read().await;
-        let token = match client.get_token() {
-            Some(t) => t.to_owned(),
-            None => return Ok(error_text("No authentication token available")),
-        };
-        let result =
-            api::upload::create_stream_session(&client, ws_id, "workspace", folder, name, max_size)
-                .await;
-        (token, result)
+    // Detached, so a slow upload does not hold up a change of token.
+    let client = state.client().read().await.detached();
+    let Some(token) = client.get_token().map(str::to_owned) else {
+        return Ok(error_text("No authentication token available"));
     };
+    let session_result =
+        api::upload::create_stream_session(&client, ws_id, "workspace", folder, name, max_size)
+            .await;
 
     let content_bytes = bytes::Bytes::from(content.as_bytes().to_vec());
     match session_result {
@@ -9110,14 +9643,8 @@ async fn handle_upload_stream(
             )
             .await
             {
-                Ok(v) => Ok(success_json(&v)),
-                Err(e) => {
-                    // Best-effort cleanup — the server may have already
-                    // finalized the stream data before returning an error.
-                    let client = state.client().read().await;
-                    let _ = api::upload::cancel_upload(&client, upload_id).await;
-                    Ok(cli_err_to_result(&e))
-                }
+                Ok(_) => Ok(upload_outcome(&client, upload_id, UPLOAD_WAIT).await),
+                Err(e) => Ok(failed_send_outcome(&client, upload_id, FailedSend::Stream, &e).await),
             }
         }
         Err(e) => Ok(cli_err_to_result(&e)),
@@ -9142,7 +9669,10 @@ async fn handle_upload_create_stream_session(
         Ok(v) => v.unwrap_or("root"),
         Err(e) => return Ok(e),
     };
-    let max_size = optional_str(args, "max_size").and_then(|s| s.parse::<u64>().ok());
+    let max_size = match optional_u64_strict(args, "max_size") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     match api::upload::create_stream_session(&client, ws_id, "workspace", folder, name, max_size)
         .await
     {
@@ -9170,14 +9700,10 @@ async fn handle_upload_stream_send(
         return Ok(error_text(&e.to_string()));
     }
 
-    // Extract token then drop the read guard before the potentially
-    // long-running stream upload so we don't block token refreshes.
-    let token = {
-        let client = state.client().read().await;
-        match client.get_token() {
-            Some(t) => t.to_owned(),
-            None => return Ok(error_text("No authentication token available")),
-        }
+    // Detached, so a slow upload does not hold up a change of token.
+    let client = state.client().read().await.detached();
+    let Some(token) = client.get_token().map(str::to_owned) else {
+        return Ok(error_text("No authentication token available"));
     };
 
     let content_bytes = bytes::Bytes::from(content.as_bytes().to_vec());
@@ -9191,8 +9717,8 @@ async fn handle_upload_stream_send(
     )
     .await
     {
-        Ok(v) => Ok(success_json(&v)),
-        Err(e) => Ok(cli_err_to_result(&e)),
+        Ok(_) => Ok(upload_outcome(&client, upload_key, UPLOAD_WAIT).await),
+        Err(e) => Ok(failed_send_outcome(&client, upload_key, FailedSend::CallerStream, &e).await),
     }
 }
 
@@ -9236,15 +9762,25 @@ async fn handle_download(
             .await
             {
                 Ok(resp) => {
-                    let token = api::download::extract_download_token(&resp).unwrap_or_default();
-                    let url = api::download::build_download_url_ctx(
+                    let Some(token) =
+                        api::download::extract_download_token(&resp).filter(|t| !t.is_empty())
+                    else {
+                        return Ok(error_text(
+                            "The server did not return a download token, so there is no \
+                             download URL. Try again.",
+                        ));
+                    };
+                    let url = match api::download::build_download_url_ctx(
                         state.api_base(),
                         ctx_type,
                         ctx_id,
                         node_id,
                         &token,
                         version_id,
-                    );
+                    ) {
+                        Ok(url) => url,
+                        Err(e) => return Ok(cli_err_to_result(&e)),
+                    };
                     // The URL already embeds the scoped read token in its
                     // `?token=` query param; surfacing the raw token separately
                     // is redundant secret exposure, so it is omitted. The URL
@@ -9307,13 +9843,16 @@ fn zip_url_result(
 ) -> CallToolResult {
     match minted {
         Ok(token) => {
-            let url = api::download::get_zip_url_with_token(
+            let url = match api::download::get_zip_url_with_token(
                 api_base,
                 ctx_type,
                 ctx_id,
                 node_id,
                 token.expose_secret(),
-            );
+            ) {
+                Ok(url) => url,
+                Err(e) => return cli_err_to_result(&e),
+            };
             success_json(&json!({
                 "zip_url": url,
                 "expires_in_seconds": api::download::ZIP_TOKEN_TTL_SECS,
@@ -9324,7 +9863,10 @@ fn zip_url_result(
         Err(fastio_cli::error::CliError::Api(ref api_err))
             if api_err.code == api::download::ERR_ROUTE_NOT_FOUND =>
         {
-            let url = api::download::get_zip_url_ctx(api_base, ctx_type, ctx_id, node_id);
+            let url = match api::download::get_zip_url_ctx(api_base, ctx_type, ctx_id, node_id) {
+                Ok(url) => url,
+                Err(e) => return cli_err_to_result(&e),
+            };
             success_json(&json!({
                 "zip_url": url,
                 "requires_auth_header": true,
@@ -9335,6 +9877,201 @@ fn zip_url_result(
     }
 }
 
+/// The parameters each `share` action accepts; `None` for an unknown action.
+fn share_action_params(action: &str) -> Option<&'static [&'static str]> {
+    Some(match action {
+        "list" => &["limit", "offset"],
+        "create" => &[
+            "workspace_id",
+            "name",
+            "share_type",
+            "description",
+            "access_options",
+            "invite",
+            "storage_mode",
+            "folder_node_id",
+            "create_folder",
+            "folder_name",
+            "password",
+            "expires",
+            "notify",
+            "download_enabled",
+            "download_security",
+            "comments_enabled",
+            "guest_chat_enabled",
+            "display_type",
+            "workspace_style",
+            "anonymous_uploads_enabled",
+            "deep_indexing",
+            "accent_color",
+            "background_color1",
+            "background_color2",
+            "background_image",
+            "link_1",
+            "link_2",
+            "link_3",
+            "owner_defined",
+        ],
+        "update" => &[
+            "share_id",
+            "name",
+            "title",
+            "share_type",
+            "description",
+            "access_options",
+            "invite",
+            "password",
+            "expires",
+            "notify",
+            "download_enabled",
+            "download_security",
+            "comments_enabled",
+            "guest_chat_enabled",
+            "display_type",
+            "workspace_style",
+            "anonymous_uploads_enabled",
+            "deep_indexing",
+            "accent_color",
+            "background_color1",
+            "background_color2",
+            "background_image",
+            "link_1",
+            "link_2",
+            "link_3",
+            "owner_defined",
+            "share_link_node_id",
+        ],
+        "info" | "public-details" | "archive" | "unarchive" | "guest-auth" => &["share_id"],
+        "delete" => &["share_id", "confirm"],
+        "files-list" => &[
+            "share_id",
+            "folder",
+            "sort_by",
+            "sort_dir",
+            "page_size",
+            "cursor",
+        ],
+        "members-list" => &["share_id", "limit", "offset"],
+        "members-add" => &[
+            "share_id",
+            "email",
+            "role",
+            "notify_options",
+            "expires",
+            "force_notification",
+            "message",
+            "invitation_expires",
+        ],
+        "password-auth" => &["share_id", "password"],
+        "available" => &[],
+        _ => return None,
+    })
+}
+
+/// Refuse any argument the `share` action does not accept
+/// ([`reject_undeclared_action_args`]).
+///
+/// On create and update, `custom_name` and the older Deep Indexing spelling are
+/// left to their handlers, which know them.
+fn reject_undeclared_share_args(
+    action: &str,
+    args: &Map<String, Value>,
+) -> Result<(), CallToolResult> {
+    let mut checked = args.clone();
+    if matches!(action, "create" | "update") {
+        checked.remove("custom_name");
+        checked.remove(DEEP_INDEXING_ARG_ALIAS);
+    }
+    reject_undeclared_action_args(
+        "share",
+        action,
+        share_action_params(action),
+        "list, create, info, update, delete, files-list, members-list, members-add, \
+         public-details, archive, unarchive, password-auth, guest-auth, available, describe",
+        &checked,
+    )
+}
+
+/// Refuse a share setting of the wrong JSON type. Reading it as absent would
+/// send a request without it, for example a public share without its password.
+fn check_share_setting_types(args: &Map<String, Value>) -> Result<(), CallToolResult> {
+    for key in [
+        "name",
+        "title",
+        "share_type",
+        "access_options",
+        "invite",
+        "storage_mode",
+        "folder_node_id",
+        "folder_name",
+        "password",
+        "expires",
+        "notify",
+        "download_security",
+        "share_link_node_id",
+        "description",
+        "display_type",
+        "workspace_style",
+        "accent_color",
+        "background_color1",
+        "background_color2",
+        "link_1",
+        "link_2",
+        "link_3",
+        "owner_defined",
+    ] {
+        optional_str_strict(args, key)?;
+    }
+    optional_u32_strict(args, "background_image")?;
+    for key in [
+        "create_folder",
+        "download_enabled",
+        "comments_enabled",
+        "guest_chat_enabled",
+        "anonymous_uploads_enabled",
+    ] {
+        optional_bool_strict(args, key)?;
+    }
+    if let Some(level) = optional_str(args, "download_security")
+        && !matches!(level, "high" | "medium" | "off")
+    {
+        return Err(error_text(
+            "Invalid download_security value: must be \"high\", \"medium\", or \"off\"",
+        ));
+    }
+    Ok(())
+}
+
+/// The `download_security` a create sends: the explicit level, or the one that
+/// matches `download_enabled`. The two must not contradict each other.
+fn create_download_security(args: &Map<String, Value>) -> Result<Option<&str>, CallToolResult> {
+    let level = optional_str(args, "download_security");
+    match (optional_bool(args, "download_enabled"), level) {
+        (None, _) | (Some(true), Some("off")) => Ok(level),
+        (Some(false), None | Some("high")) => Ok(Some("high")),
+        (Some(true), None) => Ok(Some("off")),
+        (Some(enabled), Some(other)) => Err(error_text(&format!(
+            "download_enabled={enabled} contradicts download_security=\"{other}\" (high turns \
+             downloads off, medium keeps guests from downloading, off allows downloads). Send \
+             download_security only; nothing was sent."
+        ))),
+    }
+}
+
+/// The result of a share create or update: `response` once the share has the
+/// access asked for, else an error that also names the share.
+async fn verified_share_result(
+    client: &fastio_cli::client::ApiClient,
+    request: &api::share::ShareAccessRequest<'_>,
+    share_id: Option<&str>,
+    response: &Value,
+) -> CallToolResult {
+    match request.verify(client, share_id).await {
+        Ok(()) => success_json(response),
+        Err(message) => error_text(&message),
+    }
+}
+
 /// Share tool handler.
 async fn handle_share(
     state: &McpState,
@@ -9342,6 +10079,9 @@ async fn handle_share(
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
     if let Err(e) = require_auth(state).await {
+        return Ok(e);
+    }
+    if let Err(e) = reject_undeclared_share_args(action, args) {
         return Ok(e);
     }
     match action {
@@ -9368,13 +10108,11 @@ async fn handle_share_list(
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
     let client = state.client().read().await;
-    match api::share::list_shares(
-        &client,
-        optional_u32(args, "limit"),
-        optional_u32(args, "offset"),
-    )
-    .await
-    {
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    match api::share::list_shares(&client, limit, offset).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -9419,7 +10157,13 @@ async fn handle_share_create(
         Ok(v) => v.unwrap_or(false),
         Err(e) => return Ok(e),
     };
-    let client = state.client().read().await;
+    if let Err(e) = check_share_setting_types(args) {
+        return Ok(e);
+    }
+    let download_security = match create_download_security(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     let ws_id = match required_str(args, "workspace_id") {
         Ok(v) => v,
         Err(e) => return Ok(e),
@@ -9428,50 +10172,46 @@ async fn handle_share_create(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let download_security = optional_str(args, "download_security");
-    if let Some(ds) = download_security
-        && !matches!(ds, "high" | "medium" | "off")
-    {
-        return Ok(error_text(
-            "Invalid download_security value: must be \"high\", \"medium\", or \"off\"",
-        ));
+    let params = api::share::CreateShareParams {
+        workspace_id: ws_id,
+        title: name,
+        share_type: optional_str(args, "share_type"),
+        description: optional_str(args, "description"),
+        access_options: optional_str(args, "access_options"),
+        invite: optional_str(args, "invite"),
+        storage_mode: optional_str(args, "storage_mode"),
+        folder_node_id: optional_str(args, "folder_node_id"),
+        create_folder: optional_bool(args, "create_folder"),
+        folder_name: optional_str(args, "folder_name"),
+        password: optional_str(args, "password"),
+        expires: optional_str(args, "expires"),
+        notify: optional_str(args, "notify"),
+        comments_enabled: optional_bool(args, "comments_enabled"),
+        download_security,
+        guest_chat_enabled: optional_bool(args, "guest_chat_enabled"),
+        display_type: optional_str(args, "display_type"),
+        workspace_style: optional_str(args, "workspace_style"),
+        anonymous_uploads_enabled: optional_bool(args, "anonymous_uploads_enabled"),
+        deep_indexing: deep_indexing_flag,
+        accent_color: optional_str(args, "accent_color"),
+        background_color1: optional_str(args, "background_color1"),
+        background_color2: optional_str(args, "background_color2"),
+        background_image: optional_u32(args, "background_image").map(i64::from),
+        link_1: optional_str(args, "link_1"),
+        link_2: optional_str(args, "link_2"),
+        link_3: optional_str(args, "link_3"),
+        owner_defined: optional_str(args, "owner_defined"),
+    };
+    let request = params.access_request();
+    if let Some(message) = request.refusal() {
+        return Ok(error_text(message));
     }
-    match api::share::create_share(
-        &client,
-        &api::share::CreateShareParams {
-            workspace_id: ws_id,
-            title: name,
-            share_type: optional_str(args, "share_type"),
-            description: optional_str(args, "description"),
-            access_options: optional_str(args, "access_options"),
-            invite: optional_str(args, "invite"),
-            storage_mode: optional_str(args, "storage_mode"),
-            folder_node_id: optional_str(args, "folder_node_id"),
-            create_folder: optional_bool(args, "create_folder"),
-            folder_name: optional_str(args, "folder_name"),
-            password: optional_str(args, "password"),
-            expires: optional_str(args, "expires"),
-            notify: optional_str(args, "notify"),
-            comments_enabled: optional_bool(args, "comments_enabled"),
-            download_security,
-            guest_chat_enabled: optional_bool(args, "guest_chat_enabled"),
-            display_type: optional_str(args, "display_type"),
-            workspace_style: optional_str(args, "workspace_style"),
-            anonymous_uploads_enabled: optional_bool(args, "anonymous_uploads_enabled"),
-            deep_indexing: deep_indexing_flag,
-            accent_color: optional_str(args, "accent_color"),
-            background_color1: optional_str(args, "background_color1"),
-            background_color2: optional_str(args, "background_color2"),
-            background_image: optional_u32(args, "background_image").map(i64::from),
-            link_1: optional_str(args, "link_1"),
-            link_2: optional_str(args, "link_2"),
-            link_3: optional_str(args, "link_3"),
-            owner_defined: optional_str(args, "owner_defined"),
-        },
-    )
-    .await
-    {
-        Ok(v) => Ok(success_json(&v)),
+    let client = state.client().read().await;
+    match api::share::create_share(&client, &params).await {
+        Ok(v) => {
+            let id = api::share::created_share_id(&v);
+            Ok(verified_share_result(&client, &request, id, &v).await)
+        }
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -9500,12 +10240,16 @@ async fn handle_share_update(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let download_security = optional_str(args, "download_security");
-    if let Some(ds) = download_security
-        && !matches!(ds, "high" | "medium" | "off")
-    {
+    if let Err(e) = check_share_setting_types(args) {
+        return Ok(e);
+    }
+    let deep_indexing = match deep_indexing_arg_strict(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    if optional_str(args, "name").is_some() && optional_str(args, "title").is_some() {
         return Ok(error_text(
-            "Invalid download_security value: must be \"high\", \"medium\", or \"off\"",
+            "name and title both set the share's title; send only one. Nothing was sent.",
         ));
     }
     // Custom share names can no longer be set or cleared. The only tolerated
@@ -9524,6 +10268,40 @@ async fn handle_share_update(
         }
         Some(_) => return Ok(error_text(CUSTOM_SHARE_NAME_RETIRED_MSG)),
     };
+    let params = api::share::UpdateShareParams {
+        share_id,
+        name: optional_str(args, "name"),
+        title: optional_str(args, "title"),
+        description: optional_str(args, "description"),
+        share_type: optional_str(args, "share_type"),
+        access_options: optional_str(args, "access_options"),
+        invite: optional_str(args, "invite"),
+        password: optional_str(args, "password"),
+        expires: optional_str(args, "expires"),
+        notify: optional_str(args, "notify"),
+        download_enabled: optional_bool(args, "download_enabled"),
+        comments_enabled: optional_bool(args, "comments_enabled"),
+        download_security: optional_str(args, "download_security"),
+        display_type: optional_str(args, "display_type"),
+        workspace_style: optional_str(args, "workspace_style"),
+        guest_chat_enabled: optional_bool(args, "guest_chat_enabled"),
+        deep_indexing,
+        anonymous_uploads_enabled: optional_bool(args, "anonymous_uploads_enabled"),
+        accent_color: optional_str(args, "accent_color"),
+        background_color1: optional_str(args, "background_color1"),
+        background_color2: optional_str(args, "background_color2"),
+        background_image: optional_u32(args, "background_image").map(i64::from),
+        link_1: optional_str(args, "link_1"),
+        link_2: optional_str(args, "link_2"),
+        link_3: optional_str(args, "link_3"),
+        owner_defined: optional_str(args, "owner_defined"),
+        // `"null"` (the only accepted value) is passed through verbatim.
+        share_link_node_id: optional_str(args, "share_link_node_id"),
+    };
+    let request = params.access_request();
+    if let Some(message) = request.refusal() {
+        return Ok(error_text(message));
+    }
     if let Some(supplied) = echoed_name {
         let details = match api::share::get_share_details(&client, share_id).await {
             Ok(v) => v,
@@ -9535,42 +10313,8 @@ async fn handle_share_update(
             return Ok(error_text(CUSTOM_SHARE_NAME_RETIRED_MSG));
         }
     }
-    match api::share::update_share(
-        &client,
-        &api::share::UpdateShareParams {
-            share_id,
-            name: optional_str(args, "name"),
-            title: optional_str(args, "title"),
-            description: optional_str(args, "description"),
-            share_type: optional_str(args, "share_type"),
-            access_options: optional_str(args, "access_options"),
-            invite: optional_str(args, "invite"),
-            password: optional_str(args, "password"),
-            expires: optional_str(args, "expires"),
-            notify: optional_str(args, "notify"),
-            download_enabled: optional_bool(args, "download_enabled"),
-            comments_enabled: optional_bool(args, "comments_enabled"),
-            download_security,
-            display_type: optional_str(args, "display_type"),
-            workspace_style: optional_str(args, "workspace_style"),
-            guest_chat_enabled: optional_bool(args, "guest_chat_enabled"),
-            deep_indexing: deep_indexing_arg(args),
-            anonymous_uploads_enabled: optional_bool(args, "anonymous_uploads_enabled"),
-            accent_color: optional_str(args, "accent_color"),
-            background_color1: optional_str(args, "background_color1"),
-            background_color2: optional_str(args, "background_color2"),
-            background_image: optional_u32(args, "background_image").map(i64::from),
-            link_1: optional_str(args, "link_1"),
-            link_2: optional_str(args, "link_2"),
-            link_3: optional_str(args, "link_3"),
-            owner_defined: optional_str(args, "owner_defined"),
-            // `"null"` (the only accepted value) is passed through verbatim.
-            share_link_node_id: optional_str(args, "share_link_node_id"),
-        },
-    )
-    .await
-    {
-        Ok(v) => Ok(success_json(&v)),
+    match api::share::update_share(&client, &params).await {
+        Ok(v) => Ok(verified_share_result(&client, &request, Some(share_id), &v).await),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -9607,19 +10351,21 @@ async fn handle_share_files_list(
         Ok(v) => v.unwrap_or("root"),
         Err(e) => return Ok(e),
     };
-    match api::share::list_share_files(
-        &client,
-        &api::share::ListShareFilesParams {
+    let read_page = || {
+        Ok(api::share::ListShareFilesParams {
             share_id,
             parent_id: folder,
-            sort_by: optional_str(args, "sort_by"),
-            sort_dir: optional_str(args, "sort_dir"),
-            page_size: optional_u32(args, "page_size"),
-            cursor: optional_str(args, "cursor"),
-        },
-    )
-    .await
-    {
+            sort_by: optional_str_strict(args, "sort_by")?,
+            sort_dir: optional_str_strict(args, "sort_dir")?,
+            page_size: optional_u32_strict(args, "page_size")?,
+            cursor: optional_str_strict(args, "cursor")?,
+        })
+    };
+    let params = match read_page() {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    match api::share::list_share_files(&client, &params).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -9634,14 +10380,11 @@ async fn handle_share_members_list(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::share::list_share_members(
-        &client,
-        share_id,
-        optional_u32(args, "limit"),
-        optional_u32(args, "offset"),
-    )
-    .await
-    {
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    match api::share::list_share_members(&client, share_id, limit, offset).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -9660,15 +10403,29 @@ async fn handle_share_members_add(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
+    // STRICT: a dropped role or expiry would grant other access than asked for.
+    let (role, expires, force_notification) = match (
+        optional_str_strict(args, "role"),
+        optional_str_strict(args, "expires"),
+        optional_bool_strict(args, "force_notification"),
+    ) {
+        (Ok(role), Ok(expires), Ok(force)) => (role, expires, force),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Ok(e),
+    };
+    for key in ["notify_options", "message", "invitation_expires"] {
+        if let Err(e) = optional_str_strict(args, key) {
+            return Ok(e);
+        }
+    }
     match api::share::add_share_member(
         &client,
         &api::share::AddShareMemberParams {
             share_id,
             email_or_user_id: email,
-            permissions: optional_str(args, "role"),
+            permissions: role,
             notify_options: optional_str(args, "notify_options"),
-            expires: optional_str(args, "expires"),
-            force_notification: optional_bool(args, "force_notification"),
+            expires,
+            force_notification,
             message: optional_str(args, "message"),
             invitation_expires: optional_str(args, "invitation_expires"),
         },
@@ -9806,20 +10563,36 @@ async fn handle_ai(
 /// [`api::ai::build_references`] / [`api::ai::build_subjects`] so the CLI and MCP
 /// paths emit byte-identical bodies. Each field is omitted when it has no items;
 /// the inputs may be freely combined (no mutual-exclusion check).
+///
+/// Each argument is a list or a comma-separated string. Any other type, and an
+/// entry without a node id, is refused: the question would otherwise be asked,
+/// and billed, without the file.
 fn apply_ai_scope_from_args(
     form: &mut std::collections::HashMap<String, String>,
     args: &Map<String, Value>,
-) {
+) -> Result<(), CallToolResult> {
+    let read = |key: &str| -> Result<Option<String>, CallToolResult> {
+        // Checked as given: reading the list drops the blank entries of a string.
+        if let Some(Value::String(given)) = args.get(key) {
+            api::ai::check_scope_entries(key, given).map_err(|e| cli_err_to_result(&e))?;
+        }
+        let entries = string_list_arg(args, key)?;
+        for entry in &entries {
+            api::ai::check_scope_entries(key, entry).map_err(|e| cli_err_to_result(&e))?;
+        }
+        Ok((!entries.is_empty()).then(|| entries.join(",")))
+    };
     let mut scope = api::ai::ChatScope::default();
-    scope.files_scope = optional_str(args, "files_scope").map(str::to_owned);
-    scope.folders_scope = optional_str(args, "folders_scope").map(str::to_owned);
-    scope.files_attach = optional_str(args, "files_attach").map(str::to_owned);
+    scope.files_scope = read("files_scope")?;
+    scope.folders_scope = read("folders_scope")?;
+    scope.files_attach = read("files_attach")?;
     if let Some(references) = api::ai::build_references(&scope) {
         form.insert("references".to_owned(), references);
     }
     if let Some(subjects) = api::ai::build_subjects(&scope) {
         form.insert("subjects".to_owned(), subjects);
     }
+    Ok(())
 }
 
 /// Build the prominent note attached to a `needs_input` MCP `ask` result.
@@ -9842,13 +10615,13 @@ fn mcp_needs_input_note(msg_data: &Value, chat_id: &str) -> String {
     }
 }
 
-/// Map an AI chat publish error for MCP. A 403 means publishing is disabled
+/// Map an AI chat publish error for MCP. One code means publishing is disabled
 /// platform-wide (published API docs) — surface that clearly rather than a raw
 /// 403. Mirrors the CLI `map_publish_error`; everything else defers to
 /// `cli_err_to_result`.
 fn ai_publish_err_to_result(err: &fastio_cli::error::CliError) -> CallToolResult {
     if let fastio_cli::error::CliError::Api(api) = err
-        && api.http_status == 403
+        && fastio_cli::api::ai::PUBLISH_DISABLED_CODES.contains(&api.code)
     {
         return error_text(&format!(
             "publishing chats publicly is currently disabled platform-wide (403). Chats published \
@@ -9878,10 +10651,7 @@ fn stamp_idempotency_key(
     args: &Map<String, Value>,
 ) -> Result<String, CallToolResult> {
     let supplied = optional_str_strict(args, "idempotency_key")?;
-    let key = match supplied {
-        Some(k) if !k.trim().is_empty() => k.trim().to_owned(),
-        Some(_) | None => api::ai::new_idempotency_key(),
-    };
+    let key = api::ai::idempotency_key_or_new(supplied);
     if !key.is_empty() {
         form.insert("idempotency_key".to_owned(), key.clone());
     }
@@ -9932,37 +10702,64 @@ fn attach_turn_limit_note(msg_data: &mut Value, chat_id: &str) {
     }
 }
 
-/// [`ai_send_err_to_result`], plus the key to replay on a retryable 409.
+/// How to repeat a send without creating a second turn.
+fn retry_with_key_text(idempotency_key: &str) -> String {
+    let key = json!(idempotency_key);
+    format!(
+        "the question may have been accepted. To retry, repeat this SAME call with \
+         idempotency_key={key}: a turn that was already created is returned \
+         instead of a second one being created and billed."
+    )
+}
+
+/// [`ai_send_error_text`], plus the key to replay once a request went out: an
+/// earlier automatic attempt may have created the turn.
 fn ai_send_err_with_key(
     err: &fastio_cli::error::CliError,
     idempotency_key: &str,
 ) -> CallToolResult {
+    if api::ai::send_outcome_unknown(err) && !idempotency_key.is_empty() {
+        return error_text(&format!(
+            "no answer was received, but {} ({err})",
+            retry_with_key_text(idempotency_key)
+        ));
+    }
     if let fastio_cli::error::CliError::Api(api) = err
         && api.http_status == 409
         && !fastio_cli::api::ai::CONVERSATION_TOO_LARGE_CODES.contains(&api.code)
         && !idempotency_key.is_empty()
     {
+        let key = json!(idempotency_key);
         return error_text(&format!(
             "retryable conflict (409) — retry this SAME call with \
-             idempotency_key=\"{idempotency_key}\". That replays the turn instead of \
+             idempotency_key={key}. That replays the turn instead of \
              creating (and billing) a second one. Do NOT start a new chat. ({err})"
         ));
     }
-    ai_send_err_to_result(err)
+    let text = ai_send_error_text(err);
+    if idempotency_key.is_empty() || !api::ai::send_was_attempted(err) {
+        return error_text(&text);
+    }
+    let key = json!(idempotency_key);
+    error_text(&format!(
+        "{text} To send this same request again, pass idempotency_key={key}: if an \
+         earlier attempt was accepted, its turn is returned instead of a second one being created \
+         and billed."
+    ))
 }
 
-fn ai_send_err_to_result(err: &fastio_cli::error::CliError) -> CallToolResult {
+fn ai_send_error_text(err: &fastio_cli::error::CliError) -> String {
     // `api` shadows the `api` module here, so reference the shared const by its
     // fully-qualified path — the single source of truth shared with the CLI.
     if let fastio_cli::error::CliError::Api(api) = err
         && fastio_cli::api::ai::CONVERSATION_TOO_LARGE_CODES.contains(&api.code)
     {
-        return error_text(&format!(
+        return format!(
             "this conversation is too large to continue (409) — start a new chat (action=ask or \
              action=chat-create) to keep going. Retrying the same chat will not help. ({err})"
-        ));
+        );
     }
-    cli_err_to_result(err)
+    cli_error_message(err)
 }
 
 async fn handle_ai_chat_create(
@@ -9991,7 +10788,15 @@ async fn handle_ai_chat_create(
         Err(e) => return Ok(e),
     };
     form.insert("question".to_owned(), question.to_owned());
-    if let Some(v) = optional_str(args, "name") {
+    let (name, privacy, kind) = match (
+        optional_str_strict(args, "name"),
+        optional_str_strict(args, "privacy"),
+        optional_str_strict(args, "kind"),
+    ) {
+        (Ok(name), Ok(privacy), Ok(kind)) => (name, privacy, kind),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Ok(e),
+    };
+    if let Some(v) = name {
         form.insert("name".to_owned(), v.to_owned());
     }
     // `privacy`/`kind` are workspace-only — a share ignores them, so only
@@ -10000,21 +10805,23 @@ async fn handle_ai_chat_create(
     // each instead of swallowing it silently.
     let mut warnings: Vec<&str> = Vec::new();
     if ctx_type == "workspace" {
-        if let Some(v) = optional_str(args, "privacy") {
+        if let Some(v) = privacy {
             form.insert("privacy".to_owned(), v.to_owned());
         }
-        if let Some(v) = optional_str(args, "kind") {
+        if let Some(v) = kind {
             form.insert("kind".to_owned(), v.to_owned());
         }
     } else {
-        if optional_str(args, "kind").is_some() {
+        if kind.is_some() {
             warnings.push(KIND_SHARE_WARNING);
         }
-        if optional_str(args, "privacy").is_some() {
+        if privacy.is_some() {
             warnings.push(PRIVACY_SHARE_WARNING);
         }
     }
-    apply_ai_scope_from_args(&mut form, args);
+    if let Err(e) = apply_ai_scope_from_args(&mut form, args) {
+        return Ok(e);
+    }
     if let Err(e) = stamp_effort(&mut form, args) {
         return Ok(e);
     }
@@ -10033,6 +10840,21 @@ async fn handle_ai_chat_create(
     }
 }
 
+/// Read `limit` and `offset` as integers, native or as strings.
+fn ai_page_args(args: &Map<String, Value>) -> Result<(Option<u32>, Option<u32>), CallToolResult> {
+    Ok((
+        optional_u32_strict(args, "limit")?,
+        optional_u32_strict(args, "offset")?,
+    ))
+}
+
+/// A page of chats or messages, with a warning when more may exist.
+fn ai_page_result(mut page: api::ai::ListPage) -> CallToolResult {
+    let notice = page.notice("offset=");
+    attach_warning(&mut page.body, notice.as_deref());
+    success_json(&page.body)
+}
+
 async fn handle_ai_chat_list(
     state: &McpState,
     args: &Map<String, Value>,
@@ -10046,33 +10868,22 @@ async fn handle_ai_chat_list(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let mut params = std::collections::HashMap::new();
-    if let Some(l) = optional_str(args, "limit") {
-        params.insert("limit".to_owned(), l.to_owned());
-    }
-    if let Some(o) = optional_str(args, "offset") {
-        params.insert("offset".to_owned(), o.to_owned());
-    }
+    let (limit, offset) = match ai_page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let mut options = api::ai::ListChatsOptions::paged(limit, offset);
     // `kind` filters by chat kind (`user`/`agent`/`all`).
-    if let Some(k) = optional_str(args, "kind") {
-        params.insert("kind".to_owned(), k.to_owned());
-    }
-    let include_deleted = match optional_bool_strict(args, "include_deleted") {
+    options.kind = match optional_str_strict(args, "kind") {
+        Ok(v) => v.map(str::to_owned),
+        Err(e) => return Ok(e),
+    };
+    options.deleted = match optional_bool_strict(args, "include_deleted") {
         Ok(v) => v.unwrap_or(false),
         Err(e) => return Ok(e),
     };
-    let sub = if include_deleted {
-        "agent/list/deleted"
-    } else {
-        "agent/list/"
-    };
-    let p = if params.is_empty() {
-        None
-    } else {
-        Some(&params)
-    };
-    match api::ai::ai_api(&client, ctx_type, ctx_id, sub, "GET", None, p).await {
-        Ok(v) => Ok(success_json(&v)),
+    match api::ai::list_chats(&client, ctx_type, ctx_id, &options).await {
+        Ok(page) => Ok(ai_page_result(page)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -10230,7 +11041,9 @@ async fn handle_ai_message_send(
     // `folders_scope` / `files_attach` via the shared `build_references`).
     let mut form = std::collections::HashMap::new();
     form.insert("question".to_owned(), query.to_owned());
-    apply_ai_scope_from_args(&mut form, args);
+    if let Err(e) = apply_ai_scope_from_args(&mut form, args) {
+        return Ok(e);
+    }
     if let Err(e) = stamp_effort(&mut form, args) {
         return Ok(e);
     }
@@ -10262,21 +11075,12 @@ async fn handle_ai_message_list(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let mut params = std::collections::HashMap::new();
-    if let Some(l) = optional_str(args, "limit") {
-        params.insert("limit".to_owned(), l.to_owned());
-    }
-    if let Some(o) = optional_str(args, "offset") {
-        params.insert("offset".to_owned(), o.to_owned());
-    }
-    let sub = format!("agent/{}/messages/list/", urlencoding::encode(chat_id));
-    let p = if params.is_empty() {
-        None
-    } else {
-        Some(&params)
+    let (limit, offset) = match ai_page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
     };
-    match api::ai::ai_api(&client, ctx_type, ctx_id, &sub, "GET", None, p).await {
-        Ok(v) => Ok(success_json(&v)),
+    match api::ai::list_messages(&client, ctx_type, ctx_id, chat_id, limit, offset).await {
+        Ok(page) => Ok(ai_page_result(page)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -10368,7 +11172,11 @@ async fn handle_ai_autotitle(
     // Delegate to the library helper, which form-encodes the optional
     // user-context under the contract key `user_context` (NOT `context`).
     // The MCP arg is advertised as `context`; map it to the library param.
-    match api::ai::autotitle(&client, ctx_id, optional_str(args, "context")).await {
+    let user_context = match optional_str_strict(args, "context") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    match api::ai::autotitle(&client, ctx_id, user_context).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -10381,7 +11189,9 @@ async fn handle_ai_autotitle(
 const MCP_ASK_MAX_WAIT_SECS: u64 = 120;
 
 /// Per-iteration activity long-poll `wait` hint (seconds); the server caps at 95s.
-const MCP_ASK_POLL_WAIT_SECS: u32 = 20;
+/// A private chat, the default, does not wake a poll of its workspace or share,
+/// so this is also how late its answer can be noticed.
+const MCP_ASK_POLL_WAIT_SECS: u32 = 5;
 
 /// `ask`: create a chat, then synchronously wait (bounded activity-poll +
 /// message-details confirmation) and return the final answer. This is the MCP
@@ -10392,7 +11202,8 @@ async fn handle_ai_ask(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
     let ctx_type = match optional_str_strict(args, "context_type") {
         Ok(v) => v.unwrap_or("workspace"),
         Err(e) => return Ok(e),
@@ -10402,6 +11213,15 @@ async fn handle_ai_ask(
         Err(e) => return Ok(e),
     };
     let question = match required_str(args, "query_text") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    // Read before the send: the turn is billed once it is created.
+    let no_wait = match optional_bool_strict(args, "no_wait") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return Ok(e),
+    };
+    let kind = match optional_str_strict(args, "kind") {
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
@@ -10415,14 +11235,16 @@ async fn handle_ai_ask(
     // workspace context and, for a share, surface a one-line note (rather than
     // silently dropping it). Keep the call lenient — no hard error.
     let mut kind_warning: Option<String> = None;
-    if let Some(k) = optional_str(args, "kind") {
+    if let Some(k) = kind {
         if ctx_type == "workspace" {
             form.insert("kind".to_owned(), k.to_owned());
         } else {
             kind_warning = Some(KIND_SHARE_WARNING.to_owned());
         }
     }
-    apply_ai_scope_from_args(&mut form, args);
+    if let Err(e) = apply_ai_scope_from_args(&mut form, args) {
+        return Ok(e);
+    }
     if let Err(e) = stamp_effort(&mut form, args) {
         return Ok(e);
     }
@@ -10462,21 +11284,20 @@ async fn handle_ai_ask(
         // what came back rather than failing opaquely.
         let mut resp = resp;
         attach_warning(&mut resp, kind_warning.as_deref());
+        if !idem.is_empty() {
+            let note = format!("no ids in the response, but {}", retry_with_key_text(&idem));
+            attach_warning(&mut resp, Some(&note));
+        }
         return Ok(success_json(&resp));
     };
 
-    let no_wait = match optional_bool_strict(args, "no_wait") {
-        Ok(v) => v.unwrap_or(false),
-        Err(e) => return Ok(e),
-    };
     if no_wait {
-        let mut payload = serde_json::json!({
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "state": "processing",
-        });
-        attach_warning(&mut payload, kind_warning.as_deref());
-        return Ok(success_json(&payload));
+        return Ok(ask_no_wait_result(
+            resp,
+            &chat_id,
+            &message_id,
+            kind_warning.as_deref(),
+        ));
     }
 
     Ok(mcp_ask_wait(
@@ -10528,11 +11349,83 @@ fn ask_auth_expired_text(chat_id: &str, message_id: &str) -> String {
     )
 }
 
+/// The result of an `ask` with `no_wait`, from the create reply. A repeated
+/// idempotency key returns the original turn, which may have ended already.
+fn ask_no_wait_result(
+    create_reply: Value,
+    chat_id: &str,
+    message_id: &str,
+    warning: Option<&str>,
+) -> CallToolResult {
+    let ended = api::ai::ended_turn_status(&create_reply);
+    if let Some(state) = ended.as_deref()
+        && api::ai::is_failed_state(state)
+    {
+        return ask_ended_result(state, chat_id, message_id, create_reply, warning);
+    }
+    let mut payload = json!({
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "state": ended.as_deref().unwrap_or("processing"),
+    });
+    if ended.is_some() {
+        payload["message"] =
+            json!("This turn had already ended; read it with action=message-details.");
+    }
+    attach_warning(&mut payload, warning);
+    success_json(&payload)
+}
+
+/// The result of an `ask` whose turn ended: the message body, or an error with
+/// the ids and that body when the turn ended without an answer.
+fn ask_ended_result(
+    state: &str,
+    chat_id: &str,
+    message_id: &str,
+    mut body: Value,
+    warning: Option<&str>,
+) -> CallToolResult {
+    // Put the clarifying question first, so the calling agent replies in the
+    // same chat rather than reading an empty answer.
+    if state == "needs_input" {
+        let note = mcp_needs_input_note(&body, chat_id);
+        attach_warning(&mut body, Some(&note));
+    }
+    attach_turn_limit_note(&mut body, chat_id);
+    attach_warning(&mut body, warning);
+    if !api::ai::is_failed_state(state) {
+        return success_json(&body);
+    }
+    let body = fastio_cli::output::markdown::to_markdown(&without_assignee_credential_ids(&body));
+    error_text(&format!(
+        "the AI turn ended as `{state}` without producing an answer (chat_id={chat_id}, \
+         message_id={message_id})\n\n{body}"
+    ))
+}
+
+/// A lasting error while waiting. The turn exists, so its ids are given.
+fn ask_wait_error(
+    err: &fastio_cli::error::CliError,
+    chat_id: &str,
+    message_id: &str,
+) -> CallToolResult {
+    let hint = err
+        .suggestion()
+        .map(|h| format!(" ({h})"))
+        .unwrap_or_default();
+    error_text(&format!(
+        "error while waiting for the answer: {err}{hint}. The question was accepted \
+         (chat_id={chat_id}, message_id={message_id}); re-check it with action=message-details \
+         instead of asking again."
+    ))
+}
+
 /// Bounded wait for an `ask` answer in the MCP path: activity long-poll +
 /// message-details confirmation, bounded by [`MCP_ASK_MAX_WAIT_SECS`].
 ///
 /// Returns the completed message-details body on success, a `processing`
-/// payload on timeout, or an auth-expired error result on a 401. Extracted
+/// payload on timeout, an error result with the ids for a turn that ended
+/// without an answer, or an auth-expired error result on a 401. Extracted
 /// from `handle_ai_ask` to keep that handler within the line budget.
 async fn mcp_ask_wait(
     client: &fastio_cli::client::ApiClient,
@@ -10597,18 +11490,7 @@ async fn mcp_ask_wait(
                 // misleading timeout. Reuses the shared classifier so the CLI
                 // and MCP stay in lockstep.
                 if api::ai::is_terminal_turn_status(&state_str) {
-                    let mut msg_data = msg_data;
-                    // For needs_input, surface the clarifying question
-                    // prominently so the calling agent treats this as "needs
-                    // more info" (terminal) and replies in the same chat,
-                    // rather than reading an empty answer.
-                    if state_str == "needs_input" {
-                        let note = mcp_needs_input_note(&msg_data, chat_id);
-                        attach_warning(&mut msg_data, Some(&note));
-                    }
-                    attach_turn_limit_note(&mut msg_data, chat_id);
-                    attach_warning(&mut msg_data, warning);
-                    return success_json(&msg_data);
+                    return ask_ended_result(&state_str, chat_id, message_id, msg_data, warning);
                 }
             }
             Err(fastio_cli::error::CliError::Api(e)) if e.http_status == 401 => {
@@ -10634,7 +11516,9 @@ async fn mcp_ask_wait(
                     }
                 }
                 WfPollAction::RetryTransient => {}
-                WfPollAction::Fatal(result) => return result,
+                WfPollAction::Fatal(_) => {
+                    return ask_wait_error(&other, chat_id, message_id);
+                }
             },
         }
         let now = tokio::time::Instant::now();
@@ -10674,7 +11558,9 @@ async fn mcp_ask_wait(
                 WfPollAction::RetryTransient => {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
-                WfPollAction::Fatal(result) => return result,
+                WfPollAction::Fatal(_) => {
+                    return ask_wait_error(&other, chat_id, message_id);
+                }
             },
         }
     }
@@ -10847,15 +11733,12 @@ async fn handle_member_add(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::member::add_member(
-        &client,
-        entity_type,
-        entity_id,
-        email,
-        optional_str(args, "role"),
-    )
-    .await
-    {
+    // STRICT: a dropped role would add the person at another level.
+    let role = match optional_str_strict(args, "role") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    match api::member::add_member(&client, entity_type, entity_id, email, role).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -10945,6 +11828,9 @@ async fn handle_member_transfer_ownership(
     args: &Map<String, Value>,
     entity_type: &str,
 ) -> Result<CallToolResult, McpError> {
+    if optional_bool(args, "confirm_transfer") != Some(true) {
+        return Ok(error_text(TRANSFER_REJECTION));
+    }
     let client = state.client().read().await;
     let entity_id = match required_str(args, "entity_id") {
         Ok(v) => v,
@@ -11796,7 +12682,10 @@ async fn handle_comment_bulk_delete(
         )));
     }
     match api::comment::bulk_delete_comments(&client, &ids).await {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => Ok(json_unless_failed(
+            &v,
+            api::comment::bulk_delete_failure(&v),
+        )),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -11929,7 +12818,8 @@ async fn handle_event(
     if action == "changes" {
         return handle_event_changes(state, args).await;
     }
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
     match action {
         "search" => {
             // Strict bool: a present-but-malformed `acknowledged` errors rather
@@ -11987,13 +12877,25 @@ async fn handle_event(
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
+            // Same scope rule as `search`: a mistyped id is never "unscoped".
+            let (workspace_id, share_id, user_id, org_id) = match (
+                optional_id(args, "workspace_id"),
+                optional_id(args, "share_id"),
+                optional_id(args, "user_id"),
+                optional_id(args, "org_id"),
+            ) {
+                (Ok(w), Ok(s), Ok(u), Ok(o)) => (w, s, u, o),
+                (Err(e), ..) | (_, Err(e), ..) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+                    return Ok(e);
+                }
+            };
             match api::event::summarize_events(
                 &client,
                 &api::event::SummarizeEventsParams {
-                    workspace_id: optional_str(args, "workspace_id"),
-                    share_id: optional_str(args, "share_id"),
-                    user_id: optional_str(args, "user_id"),
-                    org_id: optional_str(args, "org_id"),
+                    workspace_id: workspace_id.as_deref(),
+                    share_id: share_id.as_deref(),
+                    user_id: user_id.as_deref(),
+                    org_id: org_id.as_deref(),
                     event: optional_str(args, "event"),
                     category: optional_str(args, "category"),
                     subcategory: optional_str(args, "subcategory"),
@@ -12198,7 +13100,8 @@ fn watch_action_params(action: &str) -> Option<&'static [&'static str]> {
             "limit",
             "offset",
         ],
-        "details" | "pause" | "resume" | "delete" => &["watch_id"],
+        "details" | "pause" | "resume" => &["watch_id"],
+        "delete" => &["watch_id", "confirm_delete"],
         "destinations" => &["org_id", "limit", "offset"],
         _ => return None,
     })
@@ -12605,6 +13508,26 @@ fn watch_create_request(args: &Map<String, Value>) -> Result<WatchRequest, CallT
     Ok(request)
 }
 
+/// Rejection message for watch `delete` without `confirm_delete=true`.
+const WATCH_DELETE_CONFIRM: &str = "watch delete permanently removes the watch and its \
+     notifications stop; pass confirm_delete=true to proceed (mirrors the CLI --yes gate).";
+
+/// Rejection message for webhook `delete` without `confirm_delete=true`.
+const WEBHOOK_DELETE_CONFIRM: &str = "webhook_manage delete permanently removes the endpoint and \
+     its delivery log; pass confirm_delete=true to proceed (mirrors the CLI --yes gate).";
+
+/// Refuse with `message` unless the call passes `confirm_delete=true`.
+fn require_delete_confirmation(
+    args: &Map<String, Value>,
+    message: &str,
+) -> Result<(), CallToolResult> {
+    if optional_bool(args, "confirm_delete") == Some(true) {
+        Ok(())
+    } else {
+        Err(error_text(message))
+    }
+}
+
 /// Validate a `watch` call into a [`WatchRequest`] (no I/O).
 fn watch_request(action: &str, args: &Map<String, Value>) -> Result<WatchRequest, CallToolResult> {
     let strict = |key: &str| watch_str_arg(args, key);
@@ -12661,7 +13584,10 @@ fn watch_request(action: &str, args: &Map<String, Value>) -> Result<WatchRequest
         "details" => Ok(WatchRequest::Details(watch_id_arg(args)?)),
         "pause" => Ok(WatchRequest::SetPaused(watch_id_arg(args)?, true)),
         "resume" => Ok(WatchRequest::SetPaused(watch_id_arg(args)?, false)),
-        "delete" => Ok(WatchRequest::Delete(watch_id_arg(args)?)),
+        "delete" => {
+            require_delete_confirmation(args, WATCH_DELETE_CONFIRM)?;
+            Ok(WatchRequest::Delete(watch_id_arg(args)?))
+        }
         "destinations" => {
             let Some(org_id) = watch_profile_arg(args, "org_id")? else {
                 return Err(error_text("Missing required parameter: org_id"));
@@ -13234,9 +14160,16 @@ fn webhook_action_params(tool: &str, action: &str) -> Option<&'static [&'static 
         ],
         ("webhook", "events" | "limits") => &["org_id", "workspace_id", "share_id"],
         ("webhook", "details" | "delivery-stats")
-        | ("webhook_manage", "delete" | "rotate-secret" | "test" | "pause" | "resume") => {
+        | ("webhook_manage", "rotate-secret" | "test" | "pause" | "resume") => {
             &["org_id", "workspace_id", "share_id", "webhook_id"]
         }
+        ("webhook_manage", "delete") => &[
+            "org_id",
+            "workspace_id",
+            "share_id",
+            "webhook_id",
+            "confirm_delete",
+        ],
         ("webhook", "deliveries") => &[
             "org_id",
             "workspace_id",
@@ -13613,7 +14546,10 @@ fn webhook_call(action: &str, args: &Map<String, Value>) -> Result<WebhookCall, 
                 description,
             }
         }
-        "delete" => WebhookCall::Delete(scope, webhook_id()?),
+        "delete" => {
+            require_delete_confirmation(args, WEBHOOK_DELETE_CONFIRM)?;
+            WebhookCall::Delete(scope, webhook_id()?)
+        }
         "verify" => {
             let webhook_id = webhook_id()?;
             let code = optional_str_strict(args, "code")?
@@ -14123,11 +15059,16 @@ async fn handle_dashboard(
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
+            let refresh = match optional_bool_strict(args, "refresh") {
+                Ok(v) => v,
+                Err(e) => return Ok(e),
+            };
             match api::dashboard::get_dashboard(
                 &client,
                 workspace_id,
                 optional_u32(args, "limit"),
                 optional_u32(args, "offset"),
+                refresh,
             )
             .await
             {
@@ -14144,13 +15085,12 @@ async fn handle_dashboard(
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
-            match api::dashboard::dismiss_card(
-                &client,
-                workspace_id,
-                card_key,
-                optional_str(args, "snooze_until"),
-            )
-            .await
+            // Dropped, it would turn a snooze into a permanent dismiss.
+            let snooze_until = match optional_str_strict(args, "snooze_until") {
+                Ok(v) => v,
+                Err(e) => return Ok(e),
+            };
+            match api::dashboard::dismiss_card(&client, workspace_id, card_key, snooze_until).await
             {
                 Ok(v) => Ok(success_json(&v)),
                 Err(e) => Ok(cli_err_to_result(&e)),
@@ -14188,7 +15128,8 @@ async fn handle_howto(
     if let Err(e) = require_auth(state).await {
         return Ok(e);
     }
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
     match action {
         "ask" => {
             let question = match required_str(args, "question") {
@@ -14240,6 +15181,9 @@ async fn handle_invitation(
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
+            if let Err(e) = check_str_types(args, &["state"]) {
+                return Ok(e);
+            }
             match api::invitation::list_invitations(
                 &client,
                 entity_type,
@@ -14265,6 +15209,9 @@ async fn handle_invitation(
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
+            if let Err(e) = check_str_types(args, &["state", "role", "notify_options", "expires"]) {
+                return Ok(e);
+            }
             match api::invitation::update_invitation(
                 &client,
                 entity_type,
@@ -14283,60 +15230,17 @@ async fn handle_invitation(
                 Err(e) => Ok(cli_err_to_result(&e)),
             }
         }
-        "accept" => {
-            let entity_type = match required_str(args, "entity_type") {
-                Ok(v) => v,
-                Err(e) => return Ok(e),
-            };
-            let entity_id = match required_str(args, "entity_id") {
-                Ok(v) => v,
-                Err(e) => return Ok(e),
-            };
+        "accept" | "decline" => {
             let invitation_id = match required_str(args, "invitation_id") {
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
-            match api::invitation::update_invitation(
-                &client,
-                entity_type,
-                entity_id,
-                invitation_id,
-                &api::invitation::UpdateInvitationParams {
-                    new_state: Some("accepted"),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                Ok(v) => Ok(success_json(&v)),
-                Err(e) => Ok(cli_err_to_result(&e)),
-            }
-        }
-        "decline" => {
-            let entity_type = match required_str(args, "entity_type") {
-                Ok(v) => v,
-                Err(e) => return Ok(e),
+            let result = if action == "accept" {
+                api::invitation::accept_user_invitation(&client, invitation_id).await
+            } else {
+                api::invitation::decline_user_invitation(&client, invitation_id).await
             };
-            let entity_id = match required_str(args, "entity_id") {
-                Ok(v) => v,
-                Err(e) => return Ok(e),
-            };
-            let invitation_id = match required_str(args, "invitation_id") {
-                Ok(v) => v,
-                Err(e) => return Ok(e),
-            };
-            match api::invitation::update_invitation(
-                &client,
-                entity_type,
-                entity_id,
-                invitation_id,
-                &api::invitation::UpdateInvitationParams {
-                    new_state: Some("declined"),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
+            match result {
                 Ok(v) => Ok(success_json(&v)),
                 Err(e) => Ok(cli_err_to_result(&e)),
             }
@@ -14501,6 +15405,9 @@ async fn handle_preview_transform(
     let crop_x = parse_u32_strict!("crop_x");
     let crop_y = parse_u32_strict!("crop_y");
     let rotate = parse_u32_strict!("rotate");
+    if let Err(e) = check_str_types(args, &["output_format", "size"]) {
+        return Ok(e);
+    }
     match api::preview::get_transform_url(
         client,
         &api::preview::TransformUrlParams {
@@ -14786,7 +15693,11 @@ async fn handle_import_list_identities(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::import::list_identities(&client, ws_id, None, None).await {
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    match api::import::list_identities(&client, ws_id, limit, offset).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -14796,6 +15707,9 @@ async fn handle_import_provision_identity(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    if let Err(e) = check_str_types(args, &["account_type"]) {
+        return Ok(e);
+    }
     let client = state.client().read().await;
     let ws_id = match required_str(args, "workspace_id") {
         Ok(v) => v,
@@ -14807,7 +15721,10 @@ async fn handle_import_provision_identity(
     };
     let account_type = optional_str(args, "account_type");
     match api::import::provision_identity(&client, ws_id, provider, account_type).await {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => Ok(success_json_with_warning(
+            &v,
+            api::import::missing_sign_in_link_hint(&v),
+        )),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -14859,8 +15776,12 @@ async fn handle_import_list_sources(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::import::list_sources(&client, ws_id, optional_str(args, "status"), None, None).await
-    {
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let status = optional_str(args, "status");
+    match api::import::list_sources(&client, ws_id, status, limit, offset).await {
         Ok(v) => Ok(success_json(&v)),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
@@ -14906,13 +15827,17 @@ async fn handle_import_list_drives(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     match api::import::list_drives(
         &client,
         ws_id,
         iid,
         optional_str(args, "site_path"),
-        optional_u32(args, "limit"),
-        optional_u32(args, "offset"),
+        limit,
+        offset,
     )
     .await
     {
@@ -14944,6 +15869,21 @@ async fn handle_import_create_source(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    if let Err(e) = check_str_types(
+        args,
+        &[
+            "remote_name",
+            "access_mode",
+            "drive_id",
+            "destination_node_id",
+        ],
+    ) {
+        return Ok(e);
+    }
+    let sync_interval = match optional_u32_strict(args, "sync_interval") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
     let client = state.client().read().await;
     let ws_id = match required_str(args, "workspace_id") {
         Ok(v) => v,
@@ -14964,7 +15904,7 @@ async fn handle_import_create_source(
             identity_id: iid,
             remote_path: rpath,
             remote_name: optional_str(args, "remote_name"),
-            sync_interval: optional_u32(args, "sync_interval"),
+            sync_interval,
             access_mode: optional_str(args, "access_mode"),
             drive_id: optional_str(args, "drive_id"),
             destination_node_id: optional_str(args, "destination_node_id"),
@@ -14996,6 +15936,9 @@ async fn handle_import_update_source(
     state: &McpState,
     args: &Map<String, Value>,
 ) -> Result<CallToolResult, McpError> {
+    if let Err(e) = check_str_types(args, &["remote_name", "access_mode"]) {
+        return Ok(e);
+    }
     let client = state.client().read().await;
     let sid = match required_str(args, "source_id") {
         Ok(v) => v,
@@ -15086,8 +16029,15 @@ async fn handle_import_list_jobs(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::import::list_jobs(&client, sid, optional_u32(args, "limit"), None).await {
-        Ok(v) => Ok(success_json(&v)),
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    match api::import::list_jobs(&client, sid, limit, offset).await {
+        Ok(v) => Ok(success_json_with_warning(
+            &v,
+            api::import::full_page_notice(&v, "jobs").as_deref(),
+        )),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -15139,16 +16089,16 @@ async fn handle_import_list_writebacks(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    match api::import::list_writebacks(
-        &client,
-        sid,
-        optional_str(args, "status"),
-        optional_u32(args, "limit"),
-        optional_u32(args, "offset"),
-    )
-    .await
-    {
-        Ok(v) => Ok(success_json(&v)),
+    let (limit, offset) = match page_args(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let status = optional_str(args, "status");
+    match api::import::list_writebacks(&client, sid, status, limit, offset).await {
+        Ok(v) => Ok(success_json_with_warning(
+            &v,
+            api::import::full_page_notice(&v, "writebacks").as_deref(),
+        )),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -15186,7 +16136,7 @@ async fn handle_import_push_writeback(
         Err(e) => return Ok(e),
     };
     match api::import::push_writeback(&client, sid, nid).await {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => Ok(json_unless_failed(&v, api::import::writeback_failure(&v))),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -15205,7 +16155,7 @@ async fn handle_import_retry_writeback(
         Err(e) => return Ok(e),
     };
     match api::import::retry_writeback(&client, sid, wid).await {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => Ok(json_unless_failed(&v, api::import::writeback_failure(&v))),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -15228,7 +16178,7 @@ async fn handle_import_resolve_conflict(
         Err(e) => return Ok(e),
     };
     match api::import::resolve_conflict(&client, sid, wid, res).await {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => Ok(json_unless_failed(&v, api::import::writeback_failure(&v))),
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -15327,7 +16277,8 @@ async fn handle_metadata(
     if let Err(e) = require_auth(state).await {
         return Ok(e);
     }
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
     match action {
         "eligible" => {
             let workspace_id = match required_str(args, "workspace_id") {
@@ -16196,7 +17147,8 @@ async fn handle_sign(
     if let Err(e) = require_auth(state).await {
         return Ok(e);
     }
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
 
     let workspace_id = match required_str(args, "workspace_id") {
         Ok(v) => v,
@@ -16548,7 +17500,7 @@ fn sign_build_update_params(
 /// listable directory. On non-Unix this is a plain `create_dir_all`. (Only the
 /// DIRECTORY is locked down here; the downloaded FILES respect the user's umask
 /// per the shared `download_file_stream` — see the call site comment.)
-fn create_dir_all_private(dir: &std::path::Path) -> std::io::Result<()> {
+pub(super) fn create_dir_all_private(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -16626,15 +17578,6 @@ async fn sign_download(
         Err(e) => return error_text(&format!("invalid download request: {e}")),
     };
 
-    // Resolve the output file path: an explicit output_path is used verbatim;
-    // otherwise a default filename under .fastio/downloads/.
-    //
-    // Perms split: the DEFAULT download DIRECTORY is created 0700 (owner-only)
-    // on Unix — it holds the agent's signed PDFs / audit certs and is created
-    // implicitly, so it should not be world/group-listable. The downloaded
-    // FILES themselves are left to the user's umask (the shared
-    // `download_file_stream` does not force 0600): a downloaded document written
-    // to a user-chosen path is correct CLI behavior, like `curl`/`cp`.
     // Target-selecting, same as the File Share download paths: a present
     // non-string `output_path` would be silently dropped and the signed document
     // written to the DEFAULT directory instead of where the caller asked.
@@ -16645,20 +17588,15 @@ async fn sign_download(
     ) {
         return e;
     }
-    let out_path = if let Some(p) = optional_str(args, "output_path") {
-        std::path::PathBuf::from(p)
-    } else {
-        let dir = std::path::Path::new(".fastio/downloads");
-        if let Err(e) = create_dir_all_private(dir) {
-            return error_text(&format!(
-                "failed to create output directory '{}': {e}",
-                dir.display()
-            ));
-        }
-        dir.join(default_name)
+    let out_path = match resolve_download_output(args, &default_name) {
+        Ok(p) => p,
+        Err(e) => return e,
     };
 
-    match client.download_file_stream(&api_path, &out_path).await {
+    match client
+        .download_file_stream_with_password_no_clobber(&api_path, &out_path, None)
+        .await
+    {
         Ok(bytes) => {
             let result = serde_json::json!({
                 "result": "yes",
@@ -16993,7 +17931,7 @@ fn fileshare_describe() -> CallToolResult {
     let cli_only: Vec<Value> = [
         "upload (write-back of a NEW VERSION of the bound file — needs local file bytes; \
          destructive). Run `fastio fileshare upload <id> <file>`.",
-        "ws-token (realtime WebSocket-token mint — the token is a long-lived secret and must not \
+        "ws-token (realtime WebSocket-token mint — the token is a secret and must not \
          be parked in an MCP transcript; the CLI redacts it from stdout and writes it 0600). Run \
          `fastio fileshare ws-token <id> --token-file <path>`.",
     ]
@@ -17030,7 +17968,7 @@ fn fileshare_describe() -> CallToolResult {
                            available over MCP (it needs local file bytes and is destructive).",
             "ws_token": "To mint a realtime WebSocket token, run the CLI: `fastio fileshare \
                          ws-token <id> --token-file <path>` (0600). NOT exposed over MCP — the \
-                         token is a long-lived secret that must not be parked in an MCP \
+                         token is a secret that must not be parked in an MCP \
                          transcript.",
             "cli_only_actions": cli_only,
         },
@@ -17072,12 +18010,12 @@ async fn handle_fileshare(
         ));
     }
     // `ws-token` (realtime WebSocket-token mint) is CLI-binary-only: the token is
-    // a long-lived secret that must not be parked in an MCP transcript. The CLI
+    // a secret that must not be parked in an MCP transcript. The CLI
     // redacts it from stdout and writes it 0600 to --token-file.
     if matches!(action, "ws-token" | "websocket" | "realtime-token") {
         return Ok(error_text(
             "fileshare ws-token (realtime WebSocket-token mint) is CLI-binary-only: the token is \
-             a long-lived secret that must not be parked in an MCP transcript. Run it via the CLI \
+             a secret that must not be parked in an MCP transcript. Run it via the CLI \
              — `fastio fileshare ws-token <id> --token-file <path>` (written 0600). Call \
              action='describe' for the MCP action list.",
         ));
@@ -17103,12 +18041,15 @@ async fn handle_fileshare(
     // `named_people` / `any_registered` share then returns 401/403, which
     // `fileshare_err_to_result` renders correctly. Management actions
     // (create / list / update / delete / grants-* / activity) still require auth.
+    // A sign-in stored since the server started is used either way.
+    let authenticated = require_auth(state).await;
     if !matches!(action, "info" | "download" | "versions" | "preview")
-        && let Err(e) = require_auth(state).await
+        && let Err(e) = authenticated
     {
         return Ok(e);
     }
-    let client = state.client().read().await;
+    // Detached, so a slow request does not hold up a change of token.
+    let client = state.client().read().await.detached();
 
     match action {
         "create" => {
@@ -17133,10 +18074,14 @@ async fn handle_fileshare(
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
+            let access_option = match optional_str_strict(args, "access_option") {
+                Ok(v) => v,
+                Err(e) => return Ok(e),
+            };
             let params = fileshare::CreateFileShareParams::new()
                 .node(Some(node_id.to_owned()))
                 .title(optional_str(args, "title").map(str::to_owned))
-                .access_option(optional_str(args, "access_option").map(str::to_owned))
+                .access_option(access_option.map(str::to_owned))
                 .password(fileshare_mcp_password(args))
                 .expires(expires)
                 .expires_at(expires_at);
@@ -17228,9 +18173,13 @@ async fn handle_fileshare(
                 Ok(v) => v,
                 Err(e) => return Ok(e),
             };
+            let access_option = match optional_str_strict(args, "access_option") {
+                Ok(v) => v,
+                Err(e) => return Ok(e),
+            };
             let params = fileshare::UpdateFileShareParams::new()
                 .title(optional_str(args, "title").map(str::to_owned))
-                .access_option(optional_str(args, "access_option").map(str::to_owned))
+                .access_option(access_option.map(str::to_owned))
                 .password(password)
                 .clear_password(clear_password)
                 .expires(expires)
@@ -17588,12 +18537,10 @@ async fn fileshare_download(
         Err(e) => return error_text(&format!("invalid download request: {e}")),
     };
 
-    // Resolve the output path. An explicit `output_path` is used VERBATIM, and
-    // — mirroring the CLI — we then SKIP the best-effort details fetch entirely
-    // (it is only ever needed to derive a default filename). Only when no
-    // `output_path` was supplied do we fetch details to name the file.
-    let out_path = if let Some(p) = optional_str(args, "output_path") {
-        std::path::PathBuf::from(p)
+    // The details fetch is only needed to name the file, so an explicit
+    // `output_path` skips it (and is checked before any request).
+    let resolved = if optional_str(args, "output_path").is_some() {
+        resolve_download_output(args, "")
     } else {
         // Default filename: the bound file's name (best-effort details fetch,
         // sanitized) else "<id>-download". The best-effort error is swallowed
@@ -17623,14 +18570,15 @@ async fn fileshare_download(
                     "{fileshare_id}-download"
                 )),
             };
-        match fileshare_resolve_output(args, &default_name) {
-            Ok(p) => p,
-            Err(e) => return e,
-        }
+        resolve_download_output(args, &default_name)
+    };
+    let out_path = match resolved {
+        Ok(p) => p,
+        Err(e) => return e,
     };
 
     match client
-        .download_file_stream_with_password(&api_path, &out_path, password.as_ref())
+        .download_file_stream_with_password_no_clobber(&api_path, &out_path, password.as_ref())
         .await
     {
         Ok(bytes) => fileshare_download_result("bound file", &out_path, bytes),
@@ -17677,13 +18625,13 @@ async fn fileshare_preview(
     // default — use "<id>.<preview_type>".
     let default_name =
         fastio_cli::api::download::sanitize_filename(&format!("{fileshare_id}.{preview_type}"));
-    let out_path = match fileshare_resolve_output(args, &default_name) {
+    let out_path = match resolve_download_output(args, &default_name) {
         Ok(p) => p,
         Err(e) => return e,
     };
 
     match client
-        .download_preview_following_redirect(&api_path, &out_path, password.as_ref())
+        .download_preview_following_redirect_no_clobber(&api_path, &out_path, password.as_ref())
         .await
     {
         Ok(bytes) => fileshare_download_result("preview", &out_path, bytes),
@@ -17695,25 +18643,19 @@ async fn fileshare_preview(
     }
 }
 
-/// Resolve the output FILE path for a download / preview: an explicit
-/// `output_path` is used verbatim; otherwise `default_name` under the
-/// `.fastio/downloads/` directory (created `0700` on Unix). Returns an `Err`
-/// (an MCP result) if the default directory cannot be created.
-fn fileshare_resolve_output(
+/// Resolve where a download is written: the caller's `output_path` once it
+/// passes [`LocalFiles::output_path`], else a free name based on
+/// `default_name` in the default download directory.
+fn resolve_download_output(
     args: &Map<String, Value>,
     default_name: &str,
 ) -> Result<std::path::PathBuf, CallToolResult> {
-    if let Some(p) = optional_str(args, "output_path") {
-        return Ok(std::path::PathBuf::from(p));
+    let files = LocalFiles::from_env();
+    match optional_str(args, "output_path") {
+        Some(p) => files.output_path(p),
+        None => files.default_output(default_name),
     }
-    let dir = std::path::Path::new(".fastio/downloads");
-    if let Err(e) = create_dir_all_private(dir) {
-        return Err(error_text(&format!(
-            "failed to create output directory '{}': {e}",
-            dir.display()
-        )));
-    }
-    Ok(dir.join(default_name))
+    .map_err(|e| error_text(&format!("output_path: {e}")))
 }
 
 /// Build the success result for a File Share download / preview (path + byte
@@ -17782,8 +18724,7 @@ fn handle_id(action: &str, args: &Map<String, Value>) -> CallToolResult {
 
 /// Gather ids from the `id` (single string) and `ids` (a JSON array of strings,
 /// or a comma-separated / JSON-array-encoded string) parameters. Blank entries
-/// are dropped. The MCP parameter schema advertises both as strings, so the
-/// string forms of `ids` must be parsed here.
+/// are dropped.
 fn collect_id_args(args: &Map<String, Value>) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     if let Some(s) = optional_str(args, "id")
@@ -17895,8 +18836,7 @@ fn id_describe() -> CallToolResult {
 #[cfg(test)]
 mod ripley_tool_tests {
     use super::{
-        McpState, TOOL_DEFS, ToolRouter, inject_onboarding_url, sanitize_preview_response,
-        sanitize_subscribe_response,
+        McpState, TOOL_DEFS, ToolRouter, finish_subscribe_response, sanitize_preview_response,
     };
     use serde_json::{Map, Value, json};
     use std::sync::Arc;
@@ -18602,6 +19542,7 @@ mod ripley_tool_tests {
     /// Retired `metadata-*` actions of the `workspace` tool. Same contract as
     /// [`DEAD_METADATA_ACTIONS`].
     const DEAD_WORKSPACE_ACTIONS: &[&str] = &[
+        "limits",
         // Saved views — removed 2026-08-26.
         "metadata-view-save",
         "metadata-view-get",
@@ -20795,10 +21736,45 @@ mod ripley_tool_tests {
 
     #[test]
     fn resolve_delete_keys_distinguishes_absent_from_empty() {
-        // ABSENT keys → delete-all (allowed).
+        // ABSENT (or null) keys → delete-all, only when confirmed.
         let mut absent = Map::new();
         absent.insert("node_id".to_owned(), Value::String("n1".to_owned()));
-        assert_eq!(super::resolve_delete_keys(&absent), Ok(None));
+        for keys in [None, Some(Value::Null)] {
+            let mut args = absent.clone();
+            if let Some(keys) = keys {
+                args.insert("keys".to_owned(), keys);
+            }
+            for unconfirmed in [json!(null), json!(false), json!("yes")] {
+                args.insert("confirm_delete_all".to_owned(), unconfirmed);
+                assert_eq!(
+                    super::resolve_delete_keys(&args),
+                    Err(super::DELETE_ALL_METADATA_REJECTION)
+                );
+            }
+            args.insert("confirm_delete_all".to_owned(), json!(true));
+            assert_eq!(super::resolve_delete_keys(&args), Ok(None));
+        }
+        assert_eq!(
+            super::resolve_delete_keys(&absent),
+            Err(super::DELETE_ALL_METADATA_REJECTION)
+        );
+
+        // Named keys and delete-all contradict each other.
+        let mut both = Map::new();
+        both.insert("keys".to_owned(), json!(r#"["a"]"#));
+        both.insert("confirm_delete_all".to_owned(), json!(true));
+        assert_eq!(
+            super::resolve_delete_keys(&both),
+            Err(super::DELETE_KEYS_CONFLICT)
+        );
+
+        // A blank key name names nothing.
+        let mut blank_name = Map::new();
+        blank_name.insert("keys".to_owned(), json!(r#"["a"," "]"#));
+        assert_eq!(
+            super::resolve_delete_keys(&blank_name),
+            Err(super::EMPTY_KEYS_REJECTION)
+        );
 
         // PRESENT-but-empty → rejected.
         let mut blank = Map::new();
@@ -22381,7 +23357,7 @@ mod ripley_tool_tests {
     #[test]
     fn ai_publish_403_maps_to_disabled_message() {
         use super::ai_publish_err_to_result;
-        let m = result_to_string(&ai_publish_err_to_result(&ai_api_err(0, 403)));
+        let m = result_to_string(&ai_publish_err_to_result(&ai_api_err(135_600, 403)));
         assert!(
             m.to_lowercase().contains("disabled"),
             "must say disabled: {m}"
@@ -22400,11 +23376,11 @@ mod ripley_tool_tests {
 
     #[test]
     fn ai_send_too_large_codes_map_but_bare_409_does_not() {
-        use super::ai_send_err_to_result;
+        use super::ai_send_error_text;
         // The specific per-call-site STATE_TOO_LARGE codes map to the too-large
         // "start a new chat" guidance regardless of the reported HTTP status.
         for code in [168_116u32, 153_795, 148_135, 144_657] {
-            let m = result_to_string(&ai_send_err_to_result(&ai_api_err(code, 409)));
+            let m = ai_send_error_text(&ai_api_err(code, 409));
             assert!(
                 m.to_lowercase().contains("too large") && m.to_lowercase().contains("new chat"),
                 "code {code} must map to too large + new chat: {m}"
@@ -22414,7 +23390,7 @@ mod ripley_tool_tests {
         // SEQUENCE_FAILURE the create/message endpoints also return) must NOT be
         // mislabeled "too large" — that would tell the agent to start a new chat
         // when it should retry the same idempotency key.
-        let m = result_to_string(&ai_send_err_to_result(&ai_api_err(0, 409)));
+        let m = ai_send_error_text(&ai_api_err(0, 409));
         assert!(
             !m.to_lowercase().contains("too large"),
             "a bare 409 (SEQUENCE_FAILURE) must NOT be labeled too large: {m}"
@@ -22423,8 +23399,8 @@ mod ripley_tool_tests {
 
     #[test]
     fn ai_send_unrelated_error_not_mislabeled() {
-        use super::ai_send_err_to_result;
-        let m = result_to_string(&ai_send_err_to_result(&ai_api_err(0, 402)));
+        use super::ai_send_error_text;
+        let m = ai_send_error_text(&ai_api_err(0, 402));
         assert!(
             !m.to_lowercase().contains("too large"),
             "a non-409 must not claim the conversation is too large: {m}"
@@ -22460,66 +23436,724 @@ mod ripley_tool_tests {
     }
 
     #[test]
-    fn inject_onboarding_url_added_only_when_payment_needed() {
-        // New subscription needing a payment method → URL injected.
-        let mut v = json!({
-            "setup_intent": {"id": "seti_1", "status": "requires_payment_method"},
-            "is_active": false
-        });
-        inject_onboarding_url(&mut v);
+    fn subscribe_result_says_when_payment_is_due_and_holds_no_secret() {
+        let mut v = json!({"result": true, "billing_status": {
+            "active": false,
+            "setup_intent": {"id": "seti_1", "client_secret": "SECRET", "status": "requires_payment_method"},
+            "payment_intent": [], "payment_recovery": [], "public_key": "PUBKEY",
+        }});
+        finish_subscribe_response(&mut v);
+        let text = v.to_string();
+        assert!(
+            !text.contains("SECRET") && !text.contains("PUBKEY"),
+            "{text}"
+        );
+        assert_eq!(v["payment_required"], true);
         assert_eq!(v["onboarding_url"], "https://go.fast.io/onboarding");
-        // client_secret / public_key are not invented by us.
-        assert!(v.get("public_key").is_none());
 
-        // Already-active update → no URL injected.
-        let mut active = json!({"setup_intent": null, "is_active": true});
-        inject_onboarding_url(&mut active);
-        assert!(active.get("onboarding_url").is_none());
+        let mut held = json!({"billing_status": {"active": true, "payment_recovery": {
+            "status": "active",
+            "invoice": {"hosted_invoice_url": "https://pay.example/i/1"},
+            "payment_intent": {"client_secret": "SECRET"},
+        }}});
+        finish_subscribe_response(&mut held);
+        assert!(!held.to_string().contains("SECRET"), "{held}");
+        assert_eq!(held["payment_url"], "https://pay.example/i/1");
+        assert!(held.get("onboarding_url").is_none());
+        assert!(
+            held["payment_notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("has not changed yet")),
+            "{held}"
+        );
 
-        // No setup_intent → no URL injected.
-        let mut none = json!({"is_active": false});
-        inject_onboarding_url(&mut none);
-        assert!(none.get("onboarding_url").is_none());
+        let mut settled = json!({"result": true});
+        finish_subscribe_response(&mut settled);
+        assert_eq!(settled, json!({"result": true}));
+    }
+
+    #[tokio::test]
+    async fn irreversible_actions_need_their_confirmation_before_any_request() {
+        for (tool, action, confirm, extra) in [
+            (
+                "org",
+                "billing-subscribe",
+                "confirm_subscribe",
+                vec![("org_id", json!("1"))],
+            ),
+            (
+                "org",
+                "billing-create",
+                "confirm_subscribe",
+                vec![("org_id", json!("1"))],
+            ),
+            (
+                "org",
+                "transfer",
+                "confirm_transfer",
+                vec![("org_id", json!("1")), ("new_owner_id", json!("2"))],
+            ),
+            (
+                "member",
+                "transfer-ownership",
+                "confirm_transfer",
+                vec![
+                    ("entity_type", json!("share")),
+                    ("entity_id", json!("1")),
+                    ("member_id", json!("2")),
+                ],
+            ),
+            (
+                "files",
+                "purge",
+                "confirm_purge",
+                vec![("workspace_id", json!("1")), ("node_id", json!("n"))],
+            ),
+        ] {
+            for (value, sent) in [(None, 0), (Some(json!(false)), 0), (Some(json!(true)), 1)] {
+                let (router, seen) = capturing_router(json!({"result": true})).await;
+                let mut pairs = extra.clone();
+                if let Some(v) = value.clone() {
+                    pairs.push((confirm, v));
+                }
+                let res = router
+                    .call_tool(tool, comment_args(action, &pairs))
+                    .await
+                    .expect("call_tool ok");
+                let text = result_to_string(&res);
+                assert_eq!(
+                    seen_lines(&seen).len(),
+                    sent,
+                    "{tool} {action} {confirm}={value:?}: {text}"
+                );
+                assert_eq!(
+                    text.contains(&format!("{confirm}=true")),
+                    sent == 0,
+                    "{tool} {action}: {text}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_rejection_names_the_past_due_case() {
+        assert!(super::BILLING_CANCEL_REJECTION.contains("past-due"));
+    }
+
+    #[tokio::test]
+    async fn org_invite_requires_a_role() {
+        let (router, seen) = capturing_router(json!({"result": true})).await;
+        let pairs = [("org_id", json!("1")), ("email", json!("a@example.com"))];
+        let res = router
+            .call_tool("org", comment_args("members-invite", &pairs))
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert!(text.contains("Missing required parameter: role"), "{text}");
+        assert!(seen_lines(&seen).is_empty());
+    }
+
+    #[tokio::test]
+    async fn files_transfer_names_its_destination_and_is_sent_once() {
+        let pairs = |extra: &[(&'static str, Value)]| {
+            let mut pairs = vec![
+                ("workspace_id", json!("1")),
+                ("node_id", json!("n")),
+                ("to_workspace", json!("2")),
+            ];
+            pairs.extend(extra.iter().cloned());
+            pairs
+        };
+        for (extra, parent) in [(vec![], "root"), (vec![("parent", json!("f1"))], "f1")] {
+            let (router, seen) = capturing_router(json!({"result": true})).await;
+            router
+                .call_tool("files", comment_args("transfer", &pairs(&extra)))
+                .await
+                .expect("call_tool ok");
+            let lines = seen_lines(&seen);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].1.contains("instance=2"), "{lines:?}");
+            assert!(
+                lines[0].1.contains(&format!("parent={parent}")),
+                "{lines:?}"
+            );
+        }
+        let (router, seen) = capturing_router_with_status(502, json!({"result": false})).await;
+        let res = router
+            .call_tool("files", comment_args("transfer", &pairs(&[])))
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert!(
+            text.contains("Check the destination folder before you retry"),
+            "{text}"
+        );
+        assert_eq!(seen_lines(&seen).len(), 1, "must not be repeated");
     }
 
     #[test]
-    fn sanitize_subscribe_strips_client_secret_and_public_key_but_keeps_onboarding() {
-        // Reproduces the handler's post-inject composition: a 201 subscribe
-        // response with a real client_secret + public_key, after onboarding
-        // injection, must surface onboarding_url but echo NEITHER secret.
-        let mut v = json!({
-            "result": true,
-            "setup_intent": {
-                "id": "seti_1",
-                "client_secret": "seti_1_secret_LIVE",
-                "status": "requires_payment_method"
-            },
-            "is_active": false,
-            "public_key": "pk_live_should_never_log"
-        });
-        inject_onboarding_url(&mut v);
-        sanitize_subscribe_response(&mut v);
-        let rendered = v.to_string();
-        assert!(
-            !rendered.contains("client_secret"),
-            "client_secret key/value leaked: {rendered}"
+    fn share_action_params_match_the_schema() {
+        let def = super::TOOL_DEFS
+            .iter()
+            .find(|d| d.name == "share")
+            .expect("share tool present");
+        let mut used = std::collections::BTreeSet::new();
+        for action in def.actions.iter().filter(|a| **a != "describe") {
+            let params = super::share_action_params(action)
+                .unwrap_or_else(|| panic!("no parameter list for {action}"));
+            for param in params {
+                assert!(
+                    def.params.iter().any(|(name, _, _)| name == param),
+                    "{action}: {param} is not declared"
+                );
+                used.insert(*param);
+            }
+        }
+        for (name, _, _) in def.params {
+            assert!(
+                used.contains(name),
+                "{name} is declared but no action takes it"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn share_writes_refuse_wrong_types_and_undeclared_keys() {
+        for (action, id) in [("create", "workspace_id"), ("update", "share_id")] {
+            for (key, value) in [
+                ("password", json!(12_345_678)),
+                ("expires", json!(1_800_000_000)),
+                ("access_options", json!(["Anyone with the link"])),
+                ("notify", json!(true)),
+                ("comments_enabled", json!("maybe")),
+                ("download_enabled", json!("nope")),
+                ("download_security", json!(1)),
+                ("access_option", json!("Anyone with the link")),
+                ("passwrd", Value::Null),
+                ("description", json!(5)),
+                ("display_type", json!(true)),
+                ("workspace_style", json!(["x"])),
+                ("accent_color", json!({"r": 1})),
+                ("background_color1", json!(1)),
+                ("background_color2", json!(1)),
+                ("background_image", json!("two")),
+                ("link_1", json!({"url": "https://example.com"})),
+                ("link_2", json!(1)),
+                ("link_3", json!(1)),
+                ("owner_defined", json!({"a": 1})),
+            ] {
+                let (router, seen) = capturing_router(json!({"result": true})).await;
+                let mut pairs = vec![(id, json!(SHARE_ID)), (key, value)];
+                if action == "create" {
+                    pairs.push(("name", json!("Quarterly")));
+                }
+                let (is_err, text) = call_share(&router, action, &pairs).await;
+                assert!(is_err && text.contains(key), "{action} {key}: {text}");
+                assert!(seen_lines(&seen).is_empty(), "{action} {key}: nothing sent");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn share_create_maps_download_enabled_and_refuses_a_contradiction() {
+        for (pairs, sent) in [
+            (vec![("download_enabled", json!(false))], Some("high")),
+            (vec![("download_enabled", json!(true))], Some("off")),
+            (
+                vec![
+                    ("download_enabled", json!(false)),
+                    ("download_security", json!("high")),
+                ],
+                Some("high"),
+            ),
+            (
+                vec![
+                    ("download_enabled", json!(false)),
+                    ("download_security", json!("off")),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ("download_enabled", json!(true)),
+                    ("download_security", json!("high")),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ("download_enabled", json!(true)),
+                    ("download_security", json!("medium")),
+                ],
+                None,
+            ),
+            (vec![("download_security", json!("medium"))], Some("medium")),
+        ] {
+            let (router, seen) = capturing_router(json!({"result": true})).await;
+            let mut args = vec![("workspace_id", json!(SHARE_ID)), ("name", json!("Q"))];
+            args.extend(pairs.iter().cloned());
+            let (is_err, text) = call_share(&router, "create", &args).await;
+            let lines = seen_lines(&seen);
+            assert_eq!(is_err, sent.is_none(), "{pairs:?}: {text}");
+            match sent {
+                Some(level) => assert!(
+                    lines[0].1.contains(&format!("download_security={level}")),
+                    "{pairs:?}: {lines:?}"
+                ),
+                None => assert!(lines.is_empty(), "{pairs:?}: {lines:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn share_update_sends_name_as_title_and_refuses_both() {
+        let (router, seen) = capturing_router(json!({"result": true})).await;
+        let id = ("share_id", json!(SHARE_ID));
+        let (is_err, text) =
+            call_share(&router, "update", &[id.clone(), ("name", json!("X"))]).await;
+        assert!(!is_err, "{text}");
+        let lines = seen_lines(&seen);
+        assert_eq!(
+            lines.len(),
+            1,
+            "no read-back without access settings: {lines:?}"
         );
-        assert!(
-            !rendered.contains("seti_1_secret_LIVE"),
-            "client_secret value leaked: {rendered}"
-        );
-        assert!(
-            !rendered.contains("public_key"),
-            "public_key leaked: {rendered}"
-        );
-        assert!(
-            rendered.contains("onboarding_url"),
-            "onboarding_url must be present: {rendered}"
-        );
-        assert_eq!(v["onboarding_url"], "https://go.fast.io/onboarding");
-        // Non-sensitive setup_intent fields retained.
-        assert_eq!(v["setup_intent"]["id"], "seti_1");
-        assert_eq!(v["setup_intent"]["status"], "requires_payment_method");
+        assert_eq!(lines[0].1, "title=X");
+
+        let both = [id, ("name", json!("X")), ("title", json!("Y"))];
+        let (is_err, _) = call_share(&router, "update", &both).await;
+        assert!(is_err);
+        assert_eq!(seen_lines(&seen).len(), 1, "nothing more was sent");
+    }
+
+    #[tokio::test]
+    async fn share_writes_fail_when_the_access_is_not_the_one_asked_for() {
+        let share = |access: Option<&str>| {
+            let mut share = json!({"id": SHARE_ID});
+            if let Some(access) = access {
+                share["access_options"] = json!(access);
+            }
+            json!({"result": true, "share": share})
+        };
+        for (action, id) in [("create", "workspace_id"), ("update", "share_id")] {
+            for (now, expected) in [
+                (Some("Anyone with the link"), None),
+                (
+                    Some("Anyone with a registered account"),
+                    Some("The password may not be set"),
+                ),
+                (None, Some("could not be verified")),
+            ] {
+                let (router, seen) = capturing_router(share(now)).await;
+                let mut pairs = vec![
+                    (id, json!(SHARE_ID)),
+                    ("access_options", json!("Anyone with the link")),
+                    ("password", json!("hunter22")),
+                ];
+                if action == "create" {
+                    pairs.push(("name", json!("Quarterly")));
+                }
+                let (is_err, text) = call_share(&router, action, &pairs).await;
+                assert_eq!(is_err, expected.is_some(), "{action} {now:?}: {text}");
+                assert!(!text.contains("hunter22"), "{text}");
+                if let Some(expected) = expected {
+                    assert!(text.contains(expected), "{action} {now:?}: {text}");
+                    assert!(text.contains(SHARE_ID), "{action} {now:?}: {text}");
+                }
+                let lines = seen_lines(&seen);
+                assert_eq!(lines.len(), 2, "write, then read: {lines:?}");
+                assert!(lines[0].0.starts_with("POST "), "{lines:?}");
+                assert!(
+                    lines[1].0.starts_with("GET ") && lines[1].0.contains("/details/"),
+                    "{lines:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn share_writes_refuse_settings_that_drop_the_password() {
+        for (key, value) in [
+            ("comments_enabled", json!(true)),
+            ("comments_enabled", json!("true")),
+            ("notify", json!("notify_on_file_received")),
+        ] {
+            let (router, seen) = capturing_router(json!({"result": true})).await;
+            let (is_err, text) = call_share(
+                &router,
+                "update",
+                &[
+                    ("share_id", json!(SHARE_ID)),
+                    ("access_options", json!("Anyone with the link")),
+                    ("password", json!("hunter22")),
+                    (key, value),
+                ],
+            )
+            .await;
+            assert!(is_err, "{key}: {text}");
+            assert!(seen_lines(&seen).is_empty(), "{key}: nothing sent");
+        }
+    }
+
+    #[tokio::test]
+    async fn share_members_add_keeps_the_role_and_forces_the_notice() {
+        let (router, seen) = capturing_router(json!({"result": true})).await;
+        let (is_err, text) = call_share(
+            &router,
+            "members-add",
+            &[
+                ("share_id", json!(SHARE_ID)),
+                ("email", json!("a@example.com")),
+                ("force_notification", json!(true)),
+            ],
+        )
+        .await;
+        assert!(!is_err, "{text}");
+        assert_eq!(seen_lines(&seen)[0].1, "notification=force");
+    }
+
+    #[tokio::test]
+    async fn share_members_add_refuses_wrong_types() {
+        for key in [
+            "role",
+            "expires",
+            "notify_options",
+            "message",
+            "invitation_expires",
+        ] {
+            let (router, seen) = capturing_router(json!({"result": true})).await;
+            let (is_err, text) = call_share(
+                &router,
+                "members-add",
+                &[
+                    ("share_id", json!(SHARE_ID)),
+                    ("email", json!("a@example.com")),
+                    (key, json!(5)),
+                ],
+            )
+            .await;
+            assert!(is_err && text.contains(key), "{key}: {text}");
+            assert!(seen_lines(&seen).is_empty(), "{key}: nothing sent");
+        }
+    }
+
+    /// Call one tool action against a server that answers `reply`: is it an
+    /// error, its text, and the requests the server saw.
+    async fn call_capturing(
+        reply: Value,
+        tool: &str,
+        action: &str,
+        extra: &[(&str, Value)],
+    ) -> (bool, String, Vec<(String, String)>) {
+        let (router, seen) = capturing_router(reply).await;
+        let mut args = Map::new();
+        args.insert("action".to_owned(), json!(action));
+        for (key, value) in extra {
+            args.insert((*key).to_owned(), value.clone());
+        }
+        let res = router.call_tool(tool, args).await.expect("call_tool ok");
+        let requests = seen_lines(&seen);
+        (res.is_error == Some(true), result_to_string(&res), requests)
+    }
+
+    #[tokio::test]
+    async fn api_key_update_refuses_empty_scopes_and_expiry() {
+        for (key, value) in [
+            ("scopes", json!("")),
+            ("scopes", json!("  ")),
+            ("scopes", json!("null")),
+            ("scopes", json!("[]")),
+            ("scopes", json!([])),
+            ("scopes", json!([" "])),
+            ("scopes", json!([null])),
+            ("expires", json!("")),
+            ("expires", json!(" ")),
+            ("expires", json!(1_798_761_600)),
+            ("name", json!(5)),
+            ("agent_name", json!(true)),
+        ] {
+            let (is_err, text, seen) = call_capturing(
+                json!({"result": true}),
+                "auth",
+                "api-key-update",
+                &[
+                    ("key_id", json!("k")),
+                    ("org", json!(null)),
+                    (key, value.clone()),
+                ],
+            )
+            .await;
+            assert!(is_err, "{key}={value}: {text}");
+            assert!(seen.is_empty(), "{key}={value}: nothing sent");
+            assert!(!text.contains("--"), "no CLI flags: {text}");
+        }
+        let (is_err, text, seen) = call_capturing(
+            json!({"result": true}),
+            "auth",
+            "api-key-update",
+            &[("key_id", json!("k")), ("expires", json!("null"))],
+        )
+        .await;
+        assert!(!is_err, "{text}");
+        assert_eq!(seen[0].1, "expires=null");
+    }
+
+    #[tokio::test]
+    async fn oauth_revoke_all_keeps_only_a_session_that_exists() {
+        let sessions = json!({"result": true, "sessions": [{"session_id": "mine"}]});
+        for (key, value) in [
+            ("current_session_id", json!("")),
+            ("current_session_id", json!(7)),
+            ("current_session_id", json!("typo")),
+            ("session_id", json!("mine")),
+            ("exclude_current", json!("mine")),
+        ] {
+            let (is_err, text, seen) = call_capturing(
+                sessions.clone(),
+                "auth",
+                "oauth-revoke-all",
+                &[(key, value.clone())],
+            )
+            .await;
+            assert!(is_err, "{key}={value}: {text}");
+            assert!(
+                seen.iter().all(|(line, _)| line.starts_with("GET ")),
+                "{key}={value}: {seen:?}"
+            );
+        }
+        let (is_err, text, seen) = call_capturing(
+            sessions,
+            "auth",
+            "oauth-revoke-all",
+            &[("current_session_id", json!("mine"))],
+        )
+        .await;
+        assert!(!is_err && text.contains("mine"), "{text}");
+        assert!(seen[1].0.starts_with("DELETE ") && seen[1].0.contains("current_session_id=mine"));
+    }
+
+    #[tokio::test]
+    async fn metadata_delete_needs_keys_or_a_confirmed_delete_all() {
+        let file = [("workspace_id", json!("1")), ("node_id", json!("n"))];
+        for extra in [
+            vec![],
+            vec![("fields", json!(r#"["vendor"]"#))],
+            vec![
+                ("key", json!("vendor")),
+                ("confirm_delete_all", json!(true)),
+            ],
+        ] {
+            let args = [&file[..], &extra[..]].concat();
+            let (is_err, text, seen) = call_capturing(
+                json!({"result": true}),
+                "workspace",
+                "metadata-delete",
+                &args,
+            )
+            .await;
+            assert!(is_err, "{extra:?}: {text}");
+            assert!(seen.is_empty(), "{extra:?}: nothing sent");
+        }
+        for (extra, has_keys) in [
+            (("keys", json!(r#"["vendor"]"#)), true),
+            (("confirm_delete_all", json!(true)), false),
+        ] {
+            let args = [&file[..], &[extra]].concat();
+            let (is_err, text, seen) = call_capturing(
+                json!({"result": true}),
+                "workspace",
+                "metadata-delete",
+                &args,
+            )
+            .await;
+            assert!(!is_err, "{text}");
+            assert!(seen[0].0.starts_with("DELETE "));
+            assert_eq!(seen[0].0.contains("keys="), has_keys, "{}", seen[0].0);
+        }
+    }
+
+    #[tokio::test]
+    async fn billing_meters_keep_a_numeric_filter_and_refuse_other_types() {
+        let base = [("org_id", json!("1")), ("meter", json!("ai_tokens"))];
+        for key in ["workspace_id", "share_id"] {
+            let args = [&base[..], &[(key, json!(1_234_567_890_123_456_789_u64))]].concat();
+            let (_, text, seen) =
+                call_capturing(json!({"result": true}), "org", "billing-meters", &args).await;
+            assert!(
+                seen[0].0.contains(&format!("{key}=1234567890123456789")),
+                "{text}"
+            );
+        }
+        for key in ["workspace_id", "share_id", "start_time", "end_time"] {
+            let args = [&base[..], &[(key, json!(["1"]))]].concat();
+            let (is_err, text, seen) =
+                call_capturing(json!({"result": true}), "org", "billing-meters", &args).await;
+            assert!(is_err && text.contains(key), "{text}");
+            assert!(seen.is_empty(), "{key}: nothing sent");
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_read_can_be_kept_from_refreshing() {
+        for (value, sent) in [
+            (json!(false), "refresh=false"),
+            (json!("true"), "refresh=true"),
+        ] {
+            let (is_err, text, seen) = call_capturing(
+                json!({"result": true, "cards": []}),
+                "dashboard",
+                "get",
+                &[("workspace_id", json!("1")), ("refresh", value)],
+            )
+            .await;
+            assert!(!is_err, "{text}");
+            assert!(seen[0].0.contains(sent), "{}", seen[0].0);
+        }
+        for (action, key, value) in [
+            ("get", "refresh", json!("no")),
+            ("dismiss", "snooze_until", json!(5)),
+        ] {
+            let (is_err, text, seen) = call_capturing(
+                json!({"result": true}),
+                "dashboard",
+                action,
+                &[
+                    ("workspace_id", json!("1")),
+                    ("card_key", json!("c")),
+                    (key, value),
+                ],
+            )
+            .await;
+            assert!(is_err && text.contains(key), "{text}");
+            assert!(seen.is_empty(), "{action}: nothing sent");
+        }
+    }
+
+    #[tokio::test]
+    async fn org_lists_apply_limit_and_offset() {
+        let rows = json!([{"id": "row-a"}, {"id": "row-b"}, {"id": "row-c"}]);
+        let page = [
+            ("org_id", json!("1")),
+            ("limit", json!(1)),
+            ("offset", json!(1)),
+        ];
+        for (action, key) in [
+            ("discover", "orgs"),
+            ("discover-available", "orgs"),
+            ("invitations-list", "invitations"),
+        ] {
+            let reply = json!({"result": true, key: rows.clone()});
+            let (is_err, text, _) = call_capturing(reply, "org", action, &page).await;
+            assert!(!is_err, "{text}");
+            assert!(
+                text.contains("row-b") && !text.contains("row-a") && !text.contains("row-c"),
+                "{action}: {text}"
+            );
+        }
+        for action in ["discover-all", "discover-external", "workspaces"] {
+            let (_, text, seen) =
+                call_capturing(json!({"result": true}), "org", action, &page).await;
+            assert!(
+                seen[0].0.contains("limit=1") && seen[0].0.contains("offset=1"),
+                "{action}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_of_the_wrong_type_are_refused_and_not_dropped() {
+        let cases: [(&str, &str, &[&str], &[&str]); 7] = [
+            (
+                "org",
+                "update",
+                &["org_id"],
+                &[
+                    "perm_member_manage",
+                    "perm_authorized_domains",
+                    "billing_email",
+                ],
+            ),
+            (
+                "org",
+                "invitations-update",
+                &["org_id", "invitation_id"],
+                &["state", "role"],
+            ),
+            (
+                "workspace",
+                "create",
+                &["org_id", "name"],
+                &["deep_indexing", "metadata_extraction"],
+            ),
+            (
+                "workspace",
+                "update",
+                &["workspace_id"],
+                &[
+                    "perm_join",
+                    "perm_member_manage",
+                    "deep_indexing",
+                    "metadata_extraction",
+                ],
+            ),
+            (
+                "invitation",
+                "update",
+                &["entity_type", "entity_id", "invitation_id"],
+                &["state", "role", "notify_options", "expires"],
+            ),
+            (
+                "import",
+                "create-source",
+                &["workspace_id", "identity_id", "remote_path"],
+                &[
+                    "access_mode",
+                    "drive_id",
+                    "destination_node_id",
+                    "sync_interval",
+                ],
+            ),
+            ("import", "update-source", &["source_id"], &["access_mode"]),
+        ];
+        for (tool, action, required, keys) in cases {
+            for key in keys {
+                let mut args: Vec<(&str, Value)> =
+                    required.iter().map(|k| (*k, json!("1"))).collect();
+                args.push((key, json!(["x"])));
+                let (is_err, text, seen) =
+                    call_capturing(json!({"result": true}), tool, action, &args).await;
+                assert!(
+                    is_err && text.contains(key),
+                    "{tool} {action} {key}: {text}"
+                );
+                assert!(seen.is_empty(), "{tool} {action} {key}: nothing sent");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fileshare_refuses_a_non_string_access_option() {
+        for (action, pairs) in [
+            (
+                "create",
+                vec![("workspace_id", json!("1")), ("node_id", json!("n"))],
+            ),
+            (
+                "update",
+                vec![("fileshare_id", json!("f")), ("title", json!("T"))],
+            ),
+        ] {
+            let (router, seen) = capturing_router(json!({"result": true})).await;
+            let mut args = pairs.clone();
+            args.push(("access_option", json!(3)));
+            let res = router
+                .call_tool("fileshare", comment_args(action, &args))
+                .await
+                .expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert!(text.contains("access_option must be a string"), "{text}");
+            assert!(seen_lines(&seen).is_empty(), "{action}: nothing sent");
+        }
     }
 
     #[test]
@@ -22822,6 +24456,27 @@ mod ripley_tool_tests {
             text.contains("perm_join must be a string"),
             "a non-string permission must be REJECTED, not silently defaulted; got: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_create_refuses_permissions_it_cannot_set() {
+        let router = authed_router().await;
+        for setting in ["perm_join", "perm_member_manage"] {
+            let mut args = Map::new();
+            for (name, value) in [
+                ("action", "create"),
+                ("org_id", "org1"),
+                ("name", "Private"),
+                (setting, "Only Org Owners"),
+            ] {
+                args.insert(name.to_owned(), json!(value));
+            }
+            let text = result_to_string(&router.call_tool("workspace", args).await.expect("ok"));
+            assert!(
+                text.contains(setting) && text.contains("create-workspace"),
+                "{text}"
+            );
+        }
     }
 
     /// Same pin, the e-signature surface — where sending a document other than
@@ -24927,7 +26582,7 @@ mod ripley_tool_tests {
         args.insert("query_text".to_owned(), Value::String("hi".to_owned()));
         args.insert(
             "idempotency_key".to_owned(),
-            Value::String("replay-me-1234".to_owned()),
+            Value::String(" replay-me-1234".to_owned()),
         );
         let _ = router
             .call_tool("ripley", args)
@@ -24936,7 +26591,7 @@ mod ripley_tool_tests {
 
         let req = captured.lock().expect("capture lock").clone();
         assert!(
-            req.contains("idempotency_key=replay-me-1234"),
+            req.contains("idempotency_key=+replay-me-1234"),
             "the caller's key must be sent unchanged:\n{req}"
         );
     }
@@ -25381,7 +27036,7 @@ mod ripley_tool_tests {
              below would pass vacuously: {props:?}"
         );
         assert!(
-            actions.iter().any(|a| a == "api-key-create"),
+            actions.iter().any(|a| a == "api-key-list"),
             "the auth action list did not resolve as expected: {actions:?}"
         );
 
@@ -25618,9 +27273,8 @@ mod ripley_tool_tests {
     ///
     /// `string_list_arg` drops blank CSV items and accepts `[]`, so every one
     /// of these spellings used to resolve to `Ok(None)` — the `scopes` field
-    /// would then be omitted entirely and `api-key-create` would mint a
-    /// FULL-ACCESS key while reporting success for the scoped one that was
-    /// asked for.
+    /// would then be omitted entirely and the call would report success
+    /// without the scoping that was asked for.
     #[test]
     fn a_supplied_but_empty_entity_selector_is_a_blank_id() {
         for (key, value) in [
@@ -25645,34 +27299,20 @@ mod ripley_tool_tests {
         }
     }
 
-    /// The wire-level half of the rule above: the malformed create is refused
-    /// BEFORE any request is sent, so no key is minted at all.
+    /// Creating an API key is refused with the terminal command to use, and is
+    /// not advertised anywhere.
     #[tokio::test]
-    async fn auth_api_key_create_with_a_blank_selector_sends_nothing() {
-        for value in [
-            Value::String(String::new()),
-            json!([]),
-            Value::String(" , ".to_owned()),
-        ] {
-            let (router, captured) = capture_router().await;
-            let mut args = Map::new();
-            args.insert(
-                "action".to_owned(),
-                Value::String("api-key-create".to_owned()),
-            );
-            args.insert("name".to_owned(), Value::String("ci".to_owned()));
-            args.insert("org".to_owned(), value.clone());
-            let res = router.call_tool("auth", args).await.expect("call_tool ok");
-            let text = result_to_string(&res);
-            assert!(
-                text.contains("org id must not be blank") && !text.contains("--org"),
-                "org = {value} must be refused in MCP spelling, got: {text}"
-            );
-            assert!(
-                captured.lock().expect("capture lock").is_empty(),
-                "a refused create must not reach the server (org = {value})"
-            );
-        }
+    async fn auth_api_key_create_is_not_available() {
+        let (router, seen) = counting_router().await;
+        let text = call_auth(&router, "api-key-create", &[("name", json!("ci"))]).await;
+        assert!(text.contains("fastio auth api-key create"), "{text}");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        assert!(!auth_schema_actions().iter().any(|a| a == "api-key-create"));
+        let tools = serde_json::to_string(&ToolRouter::list_tools_all().tools).expect("tools");
+        assert!(!tools.contains("api-key-create"));
+        let described = call_auth(&router, "describe", &[]).await;
+        assert!(!described.contains("api-key-create"), "{described}");
     }
 
     /// The update form of the same trap: with another field set, an omitted
@@ -25999,7 +27639,6 @@ mod ripley_tool_tests {
         let text = call_auth(&router, "signin", &[]).await;
         assert!(text.contains("Password sign-in was removed"), "{text}");
         assert!(text.contains("login-start"), "{text}");
-        assert!(text.contains("set-api-key"), "{text}");
         assert!(!text.contains("Unknown auth action"), "{text}");
         let auth = TOOL_DEFS
             .iter()
@@ -26217,34 +27856,6 @@ mod ripley_tool_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `set-api-key` also stops a pending login, so the key it installs cannot
-    /// be replaced later by that login completing.
-    #[tokio::test]
-    async fn set_api_key_aborts_a_pending_login() {
-        let (addr, log) = spawn_login_api().await;
-        let (router, state, dir) = login_router(&addr, "apikey", LONG_DEADLINE);
-
-        call_auth(&router, "login-start", &[]).await;
-        let (redirect_uri, _) = last_authorize(&log);
-        call_auth(
-            &router,
-            "set-api-key",
-            &[("api_key", Value::String("key-1".to_owned()))],
-        )
-        .await;
-
-        assert!(state.pending_login().lock().await.is_none());
-        assert!(browser_get(&redirect_uri, "code=x&state=y").await.is_err());
-        assert_eq!(state.client().read().await.get_token(), Some("key-1"));
-        let file = CredentialsFile::load(&dir).expect("load");
-        assert_eq!(
-            file.get("work").and_then(|c| c.auth_method.as_deref()),
-            Some("api_key"),
-            "the key is saved to the server's profile"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// `login-start` forwards no scope, access mode, or label, so a param
     /// that asks for one is refused — before any request or reservation.
     #[tokio::test]
@@ -26266,13 +27877,10 @@ mod ripley_tool_tests {
                 "the refusal must name the terminal login, got: {text}"
             );
             assert!(
-                text.contains("api-key-create"),
-                "the refusal must name the action that DOES issue a scoped \
+                text.contains("fastio auth api-key create"),
+                "the refusal must name the command that DOES issue a scoped \
                  credential, got: {text}"
             );
-            // The mode flags are OPTIONAL on api-key-create — the default
-            // without either is read-write.
-            assert!(text.contains("optional"), "{text}");
             assert!(state.pending_login().lock().await.is_none());
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -26294,78 +27902,6 @@ mod ripley_tool_tests {
                 "every structured selector must be refused by login-start, `{key}` is not"
             );
         }
-    }
-
-    /// `POST /user/auth/key/` answers with the whole envelope, so the flattened
-    /// `extra` carries the envelope's own `result` marker. It is transport
-    /// bookkeeping, not a field of the key, and must not be rendered.
-    #[test]
-    fn api_key_create_payload_keeps_the_key_fields_and_drops_result() {
-        let resp: super::api::types::ApiKeyCreateResponse = serde_json::from_value(json!({
-            "result": "yes",
-            "api_key": "secret-value",
-            "id": "key-abc123",
-            "memo": "ci-key",
-            "scopes": "[\"org:123:rwa\"]",
-            "agent_name": "ci",
-            "created": 1,
-            "expires": 2,
-            "admin": true,
-            "legacy": false,
-        }))
-        .expect("create response deserializes");
-
-        let payload = super::api_key_create_payload(&resp);
-        let obj = payload.as_object().expect("payload is an object");
-
-        assert!(
-            !obj.contains_key("result"),
-            "the envelope's own result marker must not be rendered: {obj:?}"
-        );
-        for field in [
-            "api_key",
-            "id",
-            "memo",
-            "scopes",
-            "agent_name",
-            "created",
-            "expires",
-            "admin",
-            "legacy",
-        ] {
-            assert!(
-                obj.contains_key(field),
-                "`{field}` belongs to the created key and must be returned: {obj:?}"
-            );
-        }
-    }
-
-    /// The same thing end to end: the rendered content carries the id the
-    /// caller needs to manage the key later, not just the secret.
-    #[tokio::test]
-    async fn auth_api_key_create_returns_the_full_key_object() {
-        let (router, _captured) = router_answering(
-            br#"{"result":"yes","api_key":"secret-value","id":"key-abc123","memo":"ci-key","legacy":false}"#,
-        )
-        .await;
-        let mut args = Map::new();
-        args.insert(
-            "action".to_owned(),
-            Value::String("api-key-create".to_owned()),
-        );
-        args.insert("org".to_owned(), Value::String("123".to_owned()));
-        args.insert("admin".to_owned(), Value::Bool(true));
-        let res = router.call_tool("auth", args).await.expect("call_tool ok");
-        let text = result_to_string(&res);
-
-        assert!(
-            text.contains("key-abc123") && text.contains("ci-key"),
-            "the created key's id and memo must be returned, got: {text}"
-        );
-        assert!(
-            text.contains("secret-value"),
-            "the key value itself must still be returned, got: {text}"
-        );
     }
 
     /// `oauth-narrow` must reach `PATCH /oauth/sessions/{id}/` with the
@@ -26602,15 +28138,16 @@ mod ripley_tool_tests {
     }
 
     /// The wire half of the guard: a misspelled selector is refused BEFORE any
-    /// request, so no credential is minted at all.
+    /// request.
     #[tokio::test]
-    async fn auth_api_key_create_with_an_unknown_key_sends_nothing() {
+    async fn auth_api_key_update_with_an_unknown_key_sends_nothing() {
         let (router, captured) = capture_router().await;
         let mut args = Map::new();
         args.insert(
             "action".to_owned(),
-            Value::String("api-key-create".to_owned()),
+            Value::String("api-key-update".to_owned()),
         );
+        args.insert("key_id".to_owned(), Value::String("key-123".to_owned()));
         args.insert("name".to_owned(), Value::String("ci".to_owned()));
         args.insert("--workspace".to_owned(), json!(["999"]));
         let res = router.call_tool("auth", args).await.expect("call_tool ok");
@@ -26621,16 +28158,14 @@ mod ripley_tool_tests {
         );
         assert!(
             captured.lock().expect("capture lock").is_empty(),
-            "a refused create must not reach the server"
+            "a refused update must not reach the server"
         );
     }
 
-    /// A blank raw `scopes` is the same request as none at all — forwarding it
-    /// would narrow the session to an empty grant instead of saying what is
-    /// wrong.
+    /// An empty raw `scopes` is refused before anything is sent.
     #[tokio::test]
     async fn auth_oauth_narrow_refuses_a_blank_raw_scopes() {
-        for value in ["", "   "] {
+        for value in ["", "   ", "null", "[]", "[\"\"]"] {
             let (router, captured) = capture_router().await;
             let mut args = Map::new();
             args.insert(
@@ -26642,7 +28177,7 @@ mod ripley_tool_tests {
             let res = router.call_tool("auth", args).await.expect("call_tool ok");
             let text = result_to_string(&res);
             assert!(
-                text.contains("oauth-narrow needs the scopes to narrow to"),
+                text.contains("scopes must be a JSON array naming at least one scope"),
                 "scopes = {value:?} must be refused, got: {text}"
             );
             assert!(
@@ -26775,6 +28310,383 @@ mod ripley_tool_tests {
         (ToolRouter::new_for_tests(state), seen)
     }
 
+    // ─── Ripley turns and lists ───────────────────────────────────────────
+
+    /// Call `ripley` `action` in a workspace with `pairs`; return
+    /// (`is_error`, text, requests).
+    async fn call_ripley(
+        status: u16,
+        reply: Value,
+        action: &str,
+        pairs: &[(&str, Value)],
+    ) -> (bool, String, Vec<(String, String)>) {
+        let (router, seen) = capturing_router_with_status(status, reply).await;
+        let mut args = comment_args(action, pairs);
+        args.insert("context_id".to_owned(), json!("ws1"));
+        for (key, value) in [("query_text", "q"), ("chat_id", "c1")] {
+            args.entry(key).or_insert_with(|| json!(value));
+        }
+        let res = router.call_tool("ripley", args).await.expect("call_tool");
+        let sent = seen.lock().expect("seen lock").clone();
+        (res.is_error == Some(true), result_to_string(&res), sent)
+    }
+
+    const TURN_ACTIONS: [&str; 3] = ["ask", "chat-create", "message-send"];
+
+    #[tokio::test]
+    async fn an_unanswered_turn_gives_the_key_to_retry_with() {
+        for action in TURN_ACTIONS {
+            let (error, text, sent) = call_ripley(500, json!({}), action, &[]).await;
+            assert!(error, "{action}: {text}");
+            let key = sent[0]
+                .1
+                .split('&')
+                .find_map(|p| p.strip_prefix("idempotency_key="))
+                .expect("a key is sent");
+            assert!(
+                text.contains("idempotency_key=") && text.contains(key),
+                "{action}: {text}"
+            );
+            // A refusal of the last attempt does not speak for the earlier ones.
+            let key = ("idempotency_key", json!("K1"));
+            let (error, text, _) = call_ripley(401, json!({}), action, &[key]).await;
+            assert!(
+                error && text.contains("idempotency_key=") && text.contains("K1"),
+                "{action}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mistyped_argument_is_refused_before_the_turn_is_sent() {
+        let mut cases = vec![
+            ("ask", "no_wait", json!("yes")),
+            ("ask", "kind", json!(["agent"])),
+            ("chat-create", "kind", json!(1)),
+            ("chat-create", "privacy", json!(["private"])),
+            ("chat-create", "name", json!({"a": 1})),
+        ];
+        for action in TURN_ACTIONS {
+            for key in ["files_scope", "folders_scope", "files_attach"] {
+                cases.push((action, key, json!({"id": "n1"})));
+                cases.push((action, key, json!([1])));
+                for blank in ["", "n1,", ":v1"] {
+                    cases.push((action, key, json!(blank)));
+                }
+            }
+            cases.push((action, "effort", json!(["high"])));
+            cases.push((action, "idempotency_key", json!(5)));
+        }
+        for (action, key, value) in cases {
+            let (error, text, sent) = call_ripley(
+                200,
+                json!({"result": "yes"}),
+                action,
+                &[(key, value.clone())],
+            )
+            .await;
+            assert!(
+                error && text.contains(key),
+                "{action} {key}={value}: {text}"
+            );
+            assert!(sent.is_empty(), "{action} {key}={value}: {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_and_folder_lists_are_sent_from_an_array_or_a_string() {
+        for action in TURN_ACTIONS {
+            let mut bodies = Vec::new();
+            for list in [json!(["n1:v1", "n2"]), json!("n1:v1, n2")] {
+                let pairs = [
+                    ("files_scope", list.clone()),
+                    ("folders_scope", list.clone()),
+                    ("files_attach", list),
+                    ("idempotency_key", json!("k")),
+                    ("no_wait", json!(true)),
+                ];
+                let (_, _, sent) = call_ripley(200, json!({"result": "yes"}), action, &pairs).await;
+                let mut fields: Vec<String> = sent[0].1.split('&').map(str::to_owned).collect();
+                fields.sort();
+                bodies.push(fields);
+            }
+            assert_eq!(bodies[0], bodies[1], "{action}");
+            for field in ["references=", "subjects="] {
+                let sent = bodies[0].iter().find(|f| f.starts_with(field));
+                assert!(
+                    sent.is_some_and(|f| f.contains("n1") && f.contains("n2")),
+                    "{action}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_and_message_lists_page_by_path() {
+        let full = |n: usize| {
+            let list = json!({"count": n, "items": vec![json!({"seq": 1}); n]});
+            json!({"result": "yes", "chats": list, "messages": list})
+        };
+        for (action, path) in [
+            ("chat-list", "agent/list/"),
+            ("message-list", "agent/c1/messages/list/"),
+        ] {
+            for offset in [json!(150), json!("150")] {
+                let (error, text, sent) =
+                    call_ripley(200, full(150), action, &[("offset", offset)]).await;
+                assert!(!error, "{text}");
+                assert_eq!(sent[0].0, format!("GET /workspace/ws1/ai/{path}150"));
+                assert!(text.contains("offset=300"), "{text}");
+            }
+            let (_, text, sent) = call_ripley(200, full(9), action, &[("limit", json!(5))]).await;
+            assert_eq!(sent[0].0, format!("GET /workspace/ws1/ai/{path}"));
+            assert!(text.contains("offset=5"), "{text}");
+            assert!(text.contains("**count:** 5"), "{text}");
+
+            let (_, text, _) = call_ripley(200, full(9), action, &[]).await;
+            assert!(!text.contains("offset="), "{text}");
+
+            let (error, _, sent) =
+                call_ripley(200, full(9), action, &[("offset", json!("x"))]).await;
+            assert!(error && sent.is_empty());
+        }
+        let deleted = ("include_deleted", json!(true));
+        let pairs = [deleted.clone(), ("offset", json!(150))];
+        let (error, text, sent) = call_ripley(200, full(1), "chat-list", &pairs).await;
+        assert!(error && text.contains("cannot be paged"), "{text}");
+        assert!(sent.is_empty(), "{sent:?}");
+        let (_, text, _) =
+            call_ripley(200, full(150), "chat-list", std::slice::from_ref(&deleted)).await;
+        assert!(text.contains("cannot be paged"), "{text}");
+
+        // Every kind: a short page need not be the last.
+        let all = ("kind", json!("all"));
+        let (_, text, _) = call_ripley(200, full(9), "chat-list", std::slice::from_ref(&all)).await;
+        assert!(text.contains("offset=150"), "{text}");
+        let pairs = [all.clone(), ("limit", json!(5))];
+        let (_, text, _) = call_ripley(200, full(9), "chat-list", &pairs).await;
+        assert!(
+            text.contains("more results exist") && !text.contains("offset="),
+            "{text}"
+        );
+        let (_, text, _) = call_ripley(200, full(9), "chat-list", &[all, deleted]).await;
+        assert!(text.contains("cannot be paged"), "{text}");
+    }
+
+    /// One reply serves both the create and the details read.
+    #[tokio::test]
+    async fn an_ask_that_ends_without_an_answer_is_an_error() {
+        let reply = |status: &str| {
+            json!({"result": "yes", "thread": {"thread_id": "chat7"},
+                "turn": {"turn_id": "turn7", "status": status, "error": {"message": "why"}}})
+        };
+        for status in ["failed", "cancelled", "lost"] {
+            let (error, text, _) = call_ripley(200, reply(status), "ask", &[]).await;
+            assert!(error, "{status}: {text}");
+            for part in [status, "chat_id=chat7", "message_id=turn7", "why"] {
+                assert!(text.contains(part), "{status}: {text}");
+            }
+        }
+        let (error, text, _) = call_ripley(200, reply("complete"), "ask", &[]).await;
+        assert!(!error, "{text}");
+    }
+
+    #[test]
+    fn a_lasting_error_while_waiting_keeps_the_ids() {
+        let text = result_to_string(&super::ask_wait_error(&ai_api_err(1, 403), "c7", "m7"));
+        assert!(
+            text.contains("chat_id=c7") && text.contains("message_id=m7"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn autotitle_is_sent_once() {
+        let pairs = [("context_type", json!("share"))];
+        let (error, text, sent) = call_ripley(502, json!({}), "autotitle", &pairs).await;
+        assert!(error && text.contains("before you retry"), "{text}");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+    }
+
+    /// A repeated key returns the original turn, which `no_wait` reports as it
+    /// is.
+    #[tokio::test]
+    async fn ask_without_waiting_reports_a_turn_that_already_ended() {
+        for (status, state, failed) in [
+            ("pending", "processing", false),
+            ("running", "processing", false),
+            ("complete", "complete", false),
+            ("needs_input", "needs_input", false),
+            ("failed", "failed", true),
+            ("cancelled", "cancelled", true),
+            ("lost", "lost", true),
+        ] {
+            let reply = json!({
+                "result": true,
+                "thread": {"thread_id": "th1", "status": "ready"},
+                "turn": {"turn_id": "tu1", "status": status},
+            });
+            let pairs = [("no_wait", json!(true)), ("idempotency_key", json!("K1"))];
+            let (error, text, sent) = call_ripley(200, reply, "ask", &pairs).await;
+            assert_eq!(error, failed, "{status}: {text}");
+            assert!(text.contains("th1") && text.contains("tu1"), "{text}");
+            assert!(text.contains(state), "{status}: {text}");
+            assert_eq!(
+                text.contains("message-details"),
+                !failed && state != "processing",
+                "{status}: {text}"
+            );
+            assert_eq!(sent.len(), 1, "{status}: {sent:?}");
+        }
+    }
+
+    /// Every parameter that a handler reads as a number, a boolean or a list is
+    /// published in that type and as a string, by every tool that has it. The
+    /// names come from the reader calls in this file.
+    #[test]
+    fn schemas_publish_the_native_types_the_handlers_read() {
+        let source: String = include_str!("tools.rs")
+            .split("mod ripley_tool_tests")
+            .next()
+            .expect("the handlers")
+            .split_whitespace()
+            .collect();
+        // The names that the calls starting with `reader` read.
+        let read_by = |reader: &str| -> Vec<&str> {
+            source
+                .split(reader)
+                .skip(1)
+                .filter_map(|rest| rest.strip_prefix('"')?.split('"').next())
+                .collect()
+        };
+        let strings: Vec<&str> = [
+            "optional_str(args,",
+            "optional_str_strict(args,",
+            "required_str(args,",
+            "watch_str_arg(args,",
+            "strict_str!(",
+        ]
+        .iter()
+        .flat_map(|reader| read_by(reader))
+        .collect();
+        // Tools that read a native type under a name that is a string elsewhere.
+        let own_reader = |tool: &str, name: &str| {
+            matches!(
+                (tool, name),
+                ("auth", "org" | "workspace" | "share")
+                    | ("ripley", "files_scope" | "folders_scope" | "files_attach")
+                    | ("fileshare", "expires")
+            )
+        };
+        let tools = ToolRouter::list_tools_all().tools;
+        for (native, readers, at_least) in [
+            (
+                "integer",
+                &[
+                    "optional_u32(args,",
+                    "optional_u32_strict(args,",
+                    "optional_u64(args,",
+                    "optional_u64_strict(args,",
+                    "strict_u32!(",
+                    "parse_u32_strict!(",
+                ][..],
+                30,
+            ),
+            (
+                "boolean",
+                &["optional_bool(args,", "optional_bool_strict(args,"][..],
+                30,
+            ),
+            (
+                "array",
+                &["string_list_arg(args,", "webhook_list_arg(args,"][..],
+                5,
+            ),
+        ] {
+            let mut names: Vec<&str> = readers.iter().flat_map(|r| read_by(r)).collect();
+            names.sort_unstable();
+            names.dedup();
+            assert!(names.len() >= at_least, "{native}: {names:?}");
+            for name in names {
+                let mut published = 0;
+                for tool in &tools {
+                    let prop = &tool.input_schema["properties"][name];
+                    // A paper size there, tested with the special readers.
+                    let paper = tool.name == "workspace" && name == "page_size";
+                    let string = strings.contains(&name) && !own_reader(&tool.name, name);
+                    if prop.is_null() || paper || string {
+                        continue;
+                    }
+                    published += 1;
+                    let at = format!("{} {name}: {prop}", tool.name);
+                    assert_eq!(prop["oneOf"][0]["type"], native, "{at}");
+                    assert_eq!(prop["oneOf"][1]["type"], "string", "{at}");
+                    assert!(prop["description"].is_string(), "{at}");
+                }
+                assert!(published > 0, "no tool publishes {name}");
+            }
+        }
+        // Nothing that is read as a string is published in another type.
+        for tool in &tools {
+            for name in &strings {
+                let prop = &tool.input_schema["properties"][name];
+                assert!(
+                    prop.is_null() || prop["type"] == "string" || own_reader(&tool.name, name),
+                    "{} {name}: {prop}",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    /// Parameters with a reader of their own.
+    #[test]
+    fn schemas_publish_the_types_of_the_special_readers() {
+        let tools = ToolRouter::list_tools_all().tools;
+        let workspace = tools.iter().find(|t| t.name == "workspace").expect("tool");
+        let paper = &workspace.input_schema["properties"]["page_size"];
+        assert_eq!(paper["type"], "string", "{paper}");
+        for (tool, name, native) in [
+            ("import", "offset", "integer"),
+            ("share", "page_size", "integer"),
+            ("comment", "comment_ids", "array"),
+            ("comment", "if_state_version", "integer"),
+            ("comment", "for_me", "boolean"),
+            ("comment", "reference", "object"),
+            ("comment", "properties", "object"),
+            ("share", "deep_indexing", "boolean"),
+            ("fileshare", "expires", "integer"),
+            ("auth", "scopes", "array"),
+            ("id", "ids", "array"),
+            ("role", "user_ids", "array"),
+            ("role_manage", "user_ids", "array"),
+        ] {
+            let def = tools.iter().find(|t| t.name == tool).expect(tool);
+            let prop = &def.input_schema["properties"][name];
+            assert_eq!(prop["oneOf"][0]["type"], native, "{tool} {name}: {prop}");
+            assert_eq!(prop["oneOf"][1]["type"], "string", "{tool} {name}: {prop}");
+        }
+    }
+
+    #[test]
+    fn ripley_schema_publishes_the_native_types_it_reads() {
+        let tools = ToolRouter::list_tools_all().tools;
+        let ripley = tools.iter().find(|t| t.name.as_ref() == "ripley");
+        let props = &ripley.expect("ripley tool").input_schema["properties"];
+        for (key, native) in [
+            ("files_scope", "array"),
+            ("folders_scope", "array"),
+            ("files_attach", "array"),
+            ("limit", "integer"),
+            ("offset", "integer"),
+            ("no_wait", "boolean"),
+            ("include_deleted", "boolean"),
+        ] {
+            assert_eq!(props[key]["oneOf"][0]["type"], native, "{key}");
+            assert_eq!(props[key]["oneOf"][1]["type"], "string", "{key}");
+        }
+    }
+
     // ─── Share custom names ────────────────────────────────────────────────
 
     const SHARE_ID: &str = "1234567890123456789";
@@ -26794,6 +28706,140 @@ mod ripley_tool_tests {
 
     fn seen_lines(seen: &Arc<std::sync::Mutex<Vec<(String, String)>>>) -> Vec<(String, String)> {
         seen.lock().expect("capture lock").clone()
+    }
+
+    /// Call `tool` `action`; return (`is_error`, text, request lines).
+    async fn call_once(
+        tool: &str,
+        action: &str,
+        pairs: &[(&str, Value)],
+        reply: Value,
+    ) -> (bool, String, Vec<String>) {
+        let (router, seen) = capturing_router(reply).await;
+        let res = router
+            .call_tool(tool, comment_args(action, pairs))
+            .await
+            .expect("call_tool ok");
+        let lines = seen_lines(&seen)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
+        (res.is_error == Some(true), result_to_string(&res), lines)
+    }
+
+    #[tokio::test]
+    async fn invitation_accept_and_decline_use_the_invitee_route() {
+        for action in ["accept", "decline"] {
+            let pairs = [("invitation_id", json!("inv1"))];
+            let (is_err, text, lines) =
+                call_once("invitation", action, &pairs, json!({"result": true})).await;
+            assert!(!is_err, "{text}");
+            assert_eq!(lines, [format!("POST /user/invitation/inv1/{action}/")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn comment_bulk_delete_with_a_failure_is_an_error() {
+        let pairs = [("comment_ids", json!(["good", "bad"]))];
+        let mut reply = json!({
+            "result": true, "success": false, "failed_count": 1, "total_count": 2,
+            "results": {
+                "good": {"id": "good", "success": true, "error": null},
+                "bad": {"id": "bad", "success": false, "error": "Comment not found"}
+            }
+        });
+        let (is_err, text, lines) =
+            call_once("comment", "bulk-delete", &pairs, reply.clone()).await;
+        assert!(is_err && text.contains("bad (Comment not found)"), "{text}");
+        assert_eq!(lines.len(), 1);
+        reply["success"] = json!(true);
+        reply["failed_count"] = json!(0);
+        reply["results"]["bad"]["success"] = json!(true);
+        let (is_err, text, _) = call_once("comment", "bulk-delete", &pairs, reply).await;
+        assert!(!is_err, "{text}");
+    }
+
+    #[tokio::test]
+    async fn import_lists_pass_limit_and_offset_and_refuse_wrong_types() {
+        for (action, id) in [
+            ("list-identities", "workspace_id"),
+            ("list-sources", "workspace_id"),
+            ("list-jobs", "source_id"),
+            ("list-writebacks", "source_id"),
+        ] {
+            let id = (id, json!(SHARE_ID));
+            let pairs = [id.clone(), ("limit", json!(20)), ("offset", json!("40"))];
+            let reply = json!({
+                "result": true, "jobs": [{"id": "a"}], "writebacks": [{"id": "a"}],
+                "pagination": {"limit": 1, "offset": 40, "total": 1}
+            });
+            let (is_err, text, lines) = call_once("import", action, &pairs, reply).await;
+            assert!(!is_err, "{action}: {text}");
+            assert!(
+                lines[0].contains("limit=20") && lines[0].contains("offset=40"),
+                "{action}: {lines:?}"
+            );
+            assert_eq!(
+                text.contains("next page starts at offset 41"),
+                id.0 == "source_id",
+                "{action}: {text}"
+            );
+            let pairs = [id, ("offset", json!("next"))];
+            let (is_err, _, lines) = call_once("import", action, &pairs, json!({})).await;
+            assert!(is_err && lines.is_empty(), "{action}: {lines:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn import_reports_an_unqueued_write_back_and_a_missing_sign_in_link() {
+        let reply = json!({
+            "result": true,
+            "writeback": {"id": "w1", "status": "failed", "error_message": "No queue"}
+        });
+        for (action, pair) in [
+            ("push-writeback", ("node_id", json!("n1"))),
+            ("retry-writeback", ("writeback_id", json!("w1"))),
+            ("resolve-conflict", ("writeback_id", json!("w1"))),
+        ] {
+            let pairs = [
+                ("source_id", json!("s1")),
+                ("conflict_resolution", json!("keep_local")),
+                pair,
+            ];
+            let (is_err, text, _) = call_once("import", action, &pairs, reply.clone()).await;
+            assert!(is_err && text.contains("not queued: No queue"), "{text}");
+        }
+        let pairs = [
+            ("workspace_id", json!(SHARE_ID)),
+            ("provider", json!("dropbox")),
+        ];
+        let reply = json!({
+            "result": true,
+            "identity": {"status": "provisioning", "properties": {"oauth_pending": true}}
+        });
+        let (is_err, text, _) = call_once("import", "provision-identity", &pairs, reply).await;
+        assert!(!is_err && text.contains("revoke-identity"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn share_lists_refuse_wrong_argument_types() {
+        for (action, key, value) in [
+            ("list", "limit", json!(true)),
+            ("list", "offset", json!("bad")),
+            ("files-list", "cursor", json!(5)),
+            ("files-list", "page_size", json!("many")),
+            ("files-list", "sort_by", json!(["name"])),
+            ("files-list", "sort_dir", json!(1)),
+            ("members-list", "offset", json!(-1)),
+        ] {
+            let mut pairs = vec![(key, value)];
+            if action != "list" {
+                pairs.push(("share_id", json!(SHARE_ID)));
+            }
+            let (is_err, text, lines) = call_once("share", action, &pairs, json!({})).await;
+            assert!(is_err && text.contains(key), "{action} {key}: {text}");
+            assert!(lines.is_empty(), "{action} {key}: {lines:?}");
+        }
     }
 
     #[test]
@@ -28413,7 +30459,13 @@ mod ripley_tool_tests {
                 format!("POST /watch/{WATCH_ID}/resume/ "),
             ),
             (
-                watch_args("delete", &[("watch_id", json!(WATCH_ID))]),
+                watch_args(
+                    "delete",
+                    &[
+                        ("watch_id", json!(WATCH_ID)),
+                        ("confirm_delete", json!(true)),
+                    ],
+                ),
                 format!("DELETE /watch/{WATCH_ID}/ "),
             ),
         ];
@@ -28736,15 +30788,6 @@ mod ripley_tool_tests {
             assert_eq!(integer["minimum"], min, "{param}");
             assert_eq!(integer["maximum"], max, "{param}");
         }
-        // Other tools keep their string-only paging parameters.
-        let dashboard = tools
-            .iter()
-            .find(|t| t.name.as_ref() == "dashboard")
-            .expect("dashboard tool");
-        assert_eq!(
-            dashboard.input_schema["properties"]["limit"]["type"],
-            "string"
-        );
     }
 
     // ─── webhook / webhook_manage tools ──────────────────────────────────────
@@ -28795,7 +30838,10 @@ mod ripley_tool_tests {
                 "webhook_manage",
                 hook_args("update", &[id(), ("description", json!("d"))]),
             ),
-            ("webhook_manage", hook_args("delete", &[id()])),
+            (
+                "webhook_manage",
+                hook_args("delete", &[id(), ("confirm_delete", json!(true))]),
+            ),
             ("webhook_manage", hook_args("verify", &[id()])),
             ("webhook_manage", hook_args("rotate-secret", &[id()])),
             ("webhook_manage", hook_args("test", &[id()])),
@@ -30281,7 +32327,13 @@ mod ripley_tool_tests {
             ("webhook", hook_args(SECRET, &[])),
             (
                 "webhook_manage",
-                hook_args("delete", &[("webhook_id", json!(format!("x {SECRET}")))]),
+                hook_args(
+                    "delete",
+                    &[
+                        ("webhook_id", json!(format!("x {SECRET}"))),
+                        ("confirm_delete", json!(true)),
+                    ],
+                ),
             ),
         ];
         for (tool, args) in cases {
@@ -30341,5 +32393,877 @@ mod ripley_tool_tests {
                 .is_some_and(|a| a.contains(&json!("rotate-secret"))),
             "{actions}"
         );
+    }
+
+    /// Deleting a watch or a webhook needs `confirm_delete=true`.
+    #[tokio::test]
+    async fn watch_and_webhook_delete_need_confirmation() {
+        let (router, seen) = counting_router().await;
+        for confirm in [None, Some(json!(false))] {
+            let mut watch = watch_args("delete", &[("watch_id", json!(WATCH_ID))]);
+            let mut hook = hook_args("delete", &[("webhook_id", json!(HOOK_ID))]);
+            if let Some(value) = confirm {
+                watch.insert("confirm_delete".to_owned(), value.clone());
+                hook.insert("confirm_delete".to_owned(), value);
+            }
+            for (tool, args) in [("watch", watch), ("webhook_manage", hook)] {
+                let res = router.call_tool(tool, args).await.expect("call_tool ok");
+                let text = result_to_string(&res);
+                assert_eq!(res.is_error, Some(true), "{tool}: {text}");
+                assert!(text.contains("confirm_delete=true"), "{tool}: {text}");
+            }
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// An identifier that would change the request path is refused by every
+    /// tool before anything is sent.
+    #[tokio::test]
+    async fn path_changing_identifiers_send_nothing() {
+        let (router, seen) = counting_router().await;
+        for id in [".", "..", "%2e%2e", "../billing"] {
+            let calls = [
+                ("upload", watch_args("cancel", &[("upload_key", json!(id))])),
+                ("upload", watch_args("status", &[("upload_key", json!(id))])),
+                (
+                    "upload",
+                    watch_args(
+                        "stream-send",
+                        &[("upload_key", json!(id)), ("content", json!("x"))],
+                    ),
+                ),
+                (
+                    "auth",
+                    watch_args("oauth-revoke", &[("session_id", json!(id))]),
+                ),
+                (
+                    "auth",
+                    watch_args("api-key-delete", &[("key_id", json!(id))]),
+                ),
+                ("event", watch_args("details", &[("event_id", json!(id))])),
+                (
+                    "org",
+                    watch_args(
+                        "asset-delete",
+                        &[("org_id", json!(WS_ID)), ("asset_type", json!(id))],
+                    ),
+                ),
+                (
+                    "workspace",
+                    watch_args("info", &[("workspace_id", json!(id))]),
+                ),
+                (
+                    "files",
+                    watch_args(
+                        "info",
+                        &[("workspace_id", json!(WS_ID)), ("node_id", json!(id))],
+                    ),
+                ),
+                (
+                    "user",
+                    watch_args(
+                        "asset-read",
+                        &[
+                            ("user_id", json!(id)),
+                            ("asset_type", json!("photo")),
+                            (
+                                "output",
+                                json!(scratch_path("bad-id").display().to_string()),
+                            ),
+                        ],
+                    ),
+                ),
+            ];
+            for (tool, args) in calls {
+                let action = args["action"].clone();
+                let res = router.call_tool(tool, args).await.expect("call_tool ok");
+                let text = result_to_string(&res);
+                assert_eq!(res.is_error, Some(true), "{tool} {action} {id}: {text}");
+                assert!(
+                    text.contains("invalid identifier"),
+                    "{tool} {action} {id}: {text}"
+                );
+            }
+        }
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing may be sent"
+        );
+    }
+
+    /// A local path outside the allowed directories, or already taken, is
+    /// refused by every tool that takes one, before anything is sent.
+    #[tokio::test]
+    async fn local_paths_are_checked_before_any_request() {
+        let (router, seen) = counting_router().await;
+        let taken = scratch_path("taken");
+        std::fs::write(&taken, "keep").expect("write");
+        let taken_text = taken.display().to_string();
+        for (path, want) in [
+            ("/fastio-test-outside.pdf", "FASTIO_MCP_FILE_DIRS"),
+            (".hidden", "not allowed"),
+            (taken_text.as_str(), "already exists"),
+        ] {
+            let calls = [
+                (
+                    "fileshare",
+                    watch_args(
+                        "download",
+                        &[("fileshare_id", json!("fs1")), ("output_path", json!(path))],
+                    ),
+                ),
+                (
+                    "fileshare",
+                    watch_args(
+                        "preview",
+                        &[
+                            ("fileshare_id", json!("fs1")),
+                            ("preview_type", json!("thumbnail")),
+                            ("output_path", json!(path)),
+                        ],
+                    ),
+                ),
+                (
+                    "user",
+                    watch_args(
+                        "asset-read",
+                        &[
+                            ("user_id", json!("1")),
+                            ("asset_type", json!("photo")),
+                            ("output", json!(path)),
+                        ],
+                    ),
+                ),
+                (
+                    "workspace",
+                    export_args(
+                        "export-status",
+                        &[("export_id", json!("e1")), ("output_path", json!(path))],
+                    ),
+                ),
+            ];
+            for (tool, args) in calls {
+                let res = router.call_tool(tool, args).await.expect("call_tool ok");
+                let text = result_to_string(&res);
+                assert_eq!(res.is_error, Some(true), "{tool} {path}: {text}");
+                assert!(text.contains(want), "{tool} {path}: {text}");
+            }
+        }
+        // `taken` is an allowed regular file, but not an image.
+        for (path, want) in [
+            ("/etc/hosts", "not allowed"),
+            (taken_text.as_str(), "not a PNG"),
+        ] {
+            let args = watch_args(
+                "asset-upload",
+                &[("asset_type", json!("photo")), ("file", json!(path))],
+            );
+            let res = router.call_tool("user", args).await.expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert!(text.contains(want), "{path}: {text}");
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&taken).expect("read"), b"keep");
+        let _ = std::fs::remove_file(&taken);
+    }
+
+    /// An allowed image is uploaded, and an asset is read into a new file.
+    #[tokio::test]
+    async fn user_assets_use_allowed_files() {
+        let (router, seen) = capturing_router(json!({"result": true, "user": {"id": "77"}})).await;
+        let image = scratch_path("avatar");
+        std::fs::write(&image, b"\x89PNG\r\n\x1a\nrest").expect("write");
+        let args = watch_args(
+            "asset-upload",
+            &[
+                ("asset_type", json!("photo")),
+                ("file", json!(image.display().to_string())),
+            ],
+        );
+        let res = router.call_tool("user", args).await.expect("call_tool ok");
+        assert_ne!(res.is_error, Some(true), "{}", result_to_string(&res));
+        let _ = std::fs::remove_file(&image);
+
+        let output = scratch_path("asset-out");
+        let args = watch_args(
+            "asset-read",
+            &[
+                ("user_id", json!("77")),
+                ("asset_type", json!("photo")),
+                ("output", json!(output.display().to_string())),
+            ],
+        );
+        let res = router.call_tool("user", args).await.expect("call_tool ok");
+        assert_ne!(res.is_error, Some(true), "{}", result_to_string(&res));
+        assert!(!std::fs::read(&output).expect("written").is_empty());
+        let _ = std::fs::remove_file(&output);
+
+        let lines: Vec<String> = seen
+            .lock()
+            .expect("seen lock")
+            .iter()
+            .map(|(line, _)| line.clone())
+            .collect();
+        assert!(
+            lines.contains(&"POST /user/77/assets/photo/".to_owned()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"GET /user/77/assets/photo/read/".to_owned()),
+            "{lines:?}"
+        );
+    }
+
+    /// Upload sizes and chunk numbers are never replaced by 0.
+    #[tokio::test]
+    async fn upload_numbers_must_be_given() {
+        let (router, seen) = counting_router().await;
+        for size in [None, Some(json!("12 MB")), Some(json!("")), Some(json!(-1))] {
+            let mut args = watch_args(
+                "create-session",
+                &[("workspace_id", json!(WS_ID)), ("name", json!("a.txt"))],
+            );
+            if let Some(size) = &size {
+                args.insert("filesize".to_owned(), size.clone());
+            }
+            let res = router
+                .call_tool("upload", args)
+                .await
+                .expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert_eq!(res.is_error, Some(true), "{size:?}: {text}");
+            assert!(text.contains("filesize"), "{size:?}: {text}");
+        }
+        for chunk in [None, Some(json!(0)), Some(json!("x"))] {
+            let mut args = watch_args("chunk-delete", &[("upload_key", json!("u1"))]);
+            if let Some(chunk) = &chunk {
+                args.insert("chunk_num".to_owned(), chunk.clone());
+            }
+            let res = router
+                .call_tool("upload", args)
+                .await
+                .expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert_eq!(res.is_error, Some(true), "{chunk:?}: {text}");
+            assert!(text.contains("chunk_num"), "{chunk:?}: {text}");
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A stream size limit is sent as given, and refused when it is no number.
+    #[tokio::test]
+    async fn upload_max_size_is_never_dropped() {
+        let def = super::TOOL_DEFS
+            .iter()
+            .find(|def| def.name == "upload")
+            .expect("upload tool");
+        let schema = super::tool_schema(def);
+        assert_eq!(
+            schema["properties"]["max_size"]["oneOf"],
+            json!([{"type": "integer", "minimum": 0}, {"type": "string"}])
+        );
+
+        for action in ["create-stream-session", "stream"] {
+            let args = |max_size: Value| {
+                watch_args(
+                    action,
+                    &[
+                        ("workspace_id", json!(WS_ID)),
+                        ("name", json!("a.txt")),
+                        ("content", json!("x")),
+                        ("max_size", max_size),
+                    ],
+                )
+            };
+            for bad in [json!("10 MB"), json!(-1), json!(1.5), json!(""), json!([1])] {
+                let (router, seen) = counting_router().await;
+                let res = router
+                    .call_tool("upload", args(bad.clone()))
+                    .await
+                    .expect("call_tool ok");
+                let text = result_to_string(&res);
+                assert_eq!(res.is_error, Some(true), "{action} {bad}: {text}");
+                assert!(text.contains("max_size"), "{action} {bad}: {text}");
+                assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+            }
+            for good in [json!(1024), json!("1024")] {
+                let (router, seen) = capturing_router(json!({
+                    "result": "yes",
+                    "response": {"id": "u7", "session": {"status": "stored"}},
+                }))
+                .await;
+                let _ = router
+                    .call_tool("upload", args(good.clone()))
+                    .await
+                    .expect("call_tool ok");
+                let create = seen_lines(&seen).first().cloned().unwrap_or_default();
+                assert!(
+                    create.1.contains("max_size=1024"),
+                    "{action} {good}: {create:?}"
+                );
+            }
+        }
+    }
+
+    /// An API where the request whose path contains `lost` gets no answer (or
+    /// `refusal` when set), the session status is `status`, and everything else
+    /// succeeds.
+    async fn upload_api(
+        lost: &'static str,
+        refusal: Option<u16>,
+        status: Option<&'static str>,
+    ) -> (ToolRouter, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    if let Some(pos) = capture_header_end(&raw)
+                        && raw.len() >= pos + capture_content_length(&raw[..pos])
+                    {
+                        break;
+                    }
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).into_owned();
+                let line: Vec<&str> = head.split_whitespace().take(2).collect();
+                let line = line.join(" ");
+                sink.lock().expect("log").push(line.clone());
+                let (code, body) = if line.contains(lost) {
+                    let Some(code) = refusal else {
+                        continue; // Dropped without an answer.
+                    };
+                    (
+                        code,
+                        json!({"result": false, "error": {"code": 1, "text": "refused"}}),
+                    )
+                } else if line.contains("/details/") {
+                    match status {
+                        Some(status) => (
+                            200,
+                            json!({"result": true, "session": {
+                                "status": status, "new_file_id": "n9"}}),
+                        ),
+                        None => (
+                            404,
+                            json!({"result": false, "error": {"code": 1, "text": "gone"}}),
+                        ),
+                    }
+                } else {
+                    (200, json!({"result": true, "id": "u7"}))
+                };
+                let body = body.to_string();
+                let reply = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let state = Arc::new(McpState::new_unauthenticated_for_test(&format!(
+            "http://{addr}"
+        )));
+        state.set_token("test-token".to_owned()).await;
+        (ToolRouter::new_for_tests(state), seen)
+    }
+
+    /// Call the upload `action` against [`upload_api`]: whether it failed, its
+    /// text, and whether the session was cancelled.
+    async fn failed_upload(
+        action: &str,
+        lost: &'static str,
+        refusal: Option<u16>,
+        status: Option<&'static str>,
+    ) -> (bool, String, bool) {
+        let (router, seen) = upload_api(lost, refusal, status).await;
+        let args = watch_args(
+            action,
+            &[
+                ("workspace_id", json!(WS_ID)),
+                ("name", json!("a.txt")),
+                ("upload_key", json!("u7")),
+                ("content", json!("hello")),
+            ],
+        );
+        let res = router
+            .call_tool("upload", args)
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert!(text.contains("u7"), "{action} names the session: {text}");
+        let cancelled = seen
+            .lock()
+            .expect("log")
+            .iter()
+            .any(|line| line.starts_with("DELETE "));
+        (res.is_error == Some(true), text, cancelled)
+    }
+
+    /// When the answer to the content is lost, the session's status decides, and
+    /// the session is never cancelled.
+    #[tokio::test]
+    async fn an_upload_with_a_lost_answer_is_not_cancelled() {
+        for action in ["stream", "stream-send"] {
+            let (is_err, text, cancelled) =
+                failed_upload(action, "/stream/?", None, Some("stored")).await;
+            assert!(!cancelled, "{action}: {text}");
+            if action == "stream" {
+                assert!(!is_err && text.contains("n9"), "{action}: {text}");
+            } else {
+                // The caller's session may hold a file from an earlier send.
+                assert!(is_err && text.contains("earlier send"), "{action}: {text}");
+            }
+            let (is_err, text, cancelled) =
+                failed_upload(action, "/stream/?", None, Some("store_failed")).await;
+            assert!(is_err && !cancelled, "{action}: {text}");
+            assert!(text.contains("failed (store_failed)"), "{action}: {text}");
+            for status in [Some("uploading"), None] {
+                let (is_err, text, cancelled) =
+                    failed_upload(action, "/stream/?", None, status).await;
+                assert!(is_err && !cancelled, "{action} {status:?}: {text}");
+                assert!(
+                    text.contains("before uploading again"),
+                    "{action} {status:?}: {text}"
+                );
+            }
+        }
+    }
+
+    /// The status read after a failed request is not read a second time.
+    #[tokio::test]
+    async fn a_final_status_after_a_failed_request_is_read_once() {
+        let (router, seen) = upload_api("/complete/", None, Some("stored")).await;
+        let args = watch_args(
+            "text",
+            &[
+                ("workspace_id", json!(WS_ID)),
+                ("name", json!("a.txt")),
+                ("content", json!("hello")),
+            ],
+        );
+        let res = router
+            .call_tool("upload", args)
+            .await
+            .expect("call_tool ok");
+        assert_ne!(res.is_error, Some(true), "{}", result_to_string(&res));
+        let seen = seen.lock().expect("log");
+        let reads = seen.iter().filter(|line| line.contains("/details/"));
+        assert_eq!(reads.count(), 1, "{seen:?}");
+    }
+
+    /// A failed request to store sent content keeps the session.
+    #[tokio::test]
+    async fn text_whose_completion_fails_keeps_its_session() {
+        let (is_err, text, cancelled) =
+            failed_upload("text", "/complete/", Some(400), Some("uploading")).await;
+        assert!(is_err && !cancelled, "{text}");
+        assert!(text.contains("finalize"), "{text}");
+        let (is_err, text, cancelled) =
+            failed_upload("text", "/complete/", Some(400), Some("stored")).await;
+        assert!(!is_err && !cancelled, "{text}");
+        assert!(text.contains("n9"), "{text}");
+    }
+
+    /// Refused content frees the session this call created, not the caller's.
+    #[tokio::test]
+    async fn refused_content_cancels_only_an_own_session() {
+        for (action, lost, own) in [
+            ("stream", "/stream/?", true),
+            ("text", "/chunk/", true),
+            ("stream-send", "/stream/?", false),
+        ] {
+            let (is_err, text, cancelled) =
+                failed_upload(action, lost, Some(400), Some("uploading")).await;
+            assert!(is_err, "{action}: {text}");
+            assert_eq!(cancelled, own, "{action}: {text}");
+        }
+    }
+
+    /// A download without a token is an error, not a URL that cannot work.
+    #[tokio::test]
+    async fn file_url_without_a_token_is_an_error() {
+        let (router, _) = router_answering(br#"{"result":"yes","response":{}}"#).await;
+        let args = watch_args(
+            "file-url",
+            &[
+                ("context_type", json!("workspace")),
+                ("context_id", json!(WS_ID)),
+                ("node_id", json!("n1")),
+            ],
+        );
+        let res = router
+            .call_tool("download", args)
+            .await
+            .expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert_eq!(res.is_error, Some(true), "{text}");
+        assert!(!text.contains("token=\""), "{text}");
+    }
+
+    /// Reply of `upload status` with this session state.
+    fn upload_details(session: &Value) -> (u16, Value) {
+        (
+            200,
+            json!({"result": "yes", "response": {"session": session}}),
+        )
+    }
+
+    /// An upload result reports what became of the file, always with its id.
+    #[tokio::test]
+    async fn upload_outcome_reports_the_final_state() {
+        let short = std::time::Duration::from_millis(300);
+        let long = std::time::Duration::from_secs(20);
+
+        let (client, seen) = sequenced_client(vec![
+            upload_details(&json!({"status": "assembling"})),
+            upload_details(&json!({"status": "stored", "new_file_id": "n9"})),
+        ])
+        .await;
+        let res = super::upload_outcome(&client, "u1", long).await;
+        let text = result_to_string(&res);
+        assert_ne!(res.is_error, Some(true), "{text}");
+        assert!(text.contains("u1") && text.contains("n9"), "{text}");
+        assert_eq!(seen.lock().expect("seen lock").len(), 2);
+
+        let (client, _) = sequenced_client(vec![upload_details(
+            &json!({"status": "store_failed", "status_message": "quota exceeded"}),
+        )])
+        .await;
+        let res = super::upload_outcome(&client, "u1", long).await;
+        let text = result_to_string(&res);
+        assert_eq!(res.is_error, Some(true), "{text}");
+        assert!(
+            text.contains("u1") && text.contains("quota exceeded"),
+            "{text}"
+        );
+
+        let (client, _) =
+            sequenced_client(vec![upload_details(&json!({"status": "assembling"}))]).await;
+        let res = super::upload_outcome(&client, "u1", short).await;
+        let text = result_to_string(&res);
+        assert_ne!(res.is_error, Some(true), "{text}");
+        assert!(
+            text.contains("still processing") && text.contains("u1"),
+            "{text}"
+        );
+
+        let (client, _) = sequenced_client(vec![(
+            404,
+            json!({"result": "no", "error": {"code": 1609, "text": "gone"}}),
+        )])
+        .await;
+        let res = super::upload_outcome(&client, "u1", long).await;
+        let text = result_to_string(&res);
+        assert_eq!(res.is_error, Some(true), "{text}");
+        assert!(text.contains("u1"), "{text}");
+    }
+
+    /// `stream` waits for the file to be stored and returns the upload id.
+    #[tokio::test]
+    async fn upload_stream_returns_the_upload_id_and_state() {
+        let (router, seen) = capturing_router(json!({
+            "result": "yes",
+            "response": {"id": "u7", "session": {"status": "stored", "new_file_id": "n9"}},
+        }))
+        .await;
+        for action in ["stream", "text"] {
+            let args = watch_args(
+                action,
+                &[
+                    ("workspace_id", json!(WS_ID)),
+                    ("name", json!("a.txt")),
+                    ("content", json!("hello")),
+                ],
+            );
+            let res = router
+                .call_tool("upload", args)
+                .await
+                .expect("call_tool ok");
+            let text = result_to_string(&res);
+            assert_ne!(res.is_error, Some(true), "{action}: {text}");
+            assert!(
+                text.contains("u7") && text.contains("n9") && text.contains("stored"),
+                "{action}: {text}"
+            );
+            let last = seen.lock().expect("seen lock").last().cloned();
+            assert_eq!(
+                last.map(|(line, _)| line).as_deref(),
+                Some("GET /upload/u7/details/"),
+                "{action}"
+            );
+        }
+    }
+
+    /// A numeric scope id narrows `summarize` like it does `search`.
+    #[tokio::test]
+    async fn event_summarize_keeps_numeric_scope_ids() {
+        for key in ["workspace_id", "share_id", "user_id", "org_id"] {
+            let (router, captured) = capture_router().await;
+            let args = watch_args("summarize", &[(key, json!(1_000_000_000_000_000_001_u64))]);
+            let _ = router.call_tool("event", args).await.expect("call_tool ok");
+            let line = request_line(&captured);
+            assert!(
+                line.contains(&format!("{key}=1000000000000000001")),
+                "{key}: {line}"
+            );
+        }
+    }
+
+    /// A slow question does not block a change of token or other calls.
+    #[tokio::test]
+    async fn a_slow_request_does_not_block_other_calls() {
+        // Accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (accepted_tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                open.push(sock);
+                let _ = accepted_tx.send(());
+            }
+        });
+        let question = [("context_id", json!(WS_ID)), ("query_text", json!("q"))];
+        for (tool, args) in [
+            ("ripley", watch_args("ask", &question)),
+            ("howto", watch_args("ask", &[("question", json!("q"))])),
+            (
+                "event",
+                watch_args("activity-poll", &[("entity_id", json!(WS_ID))]),
+            ),
+            (
+                "upload",
+                watch_args(
+                    "text",
+                    &[
+                        ("workspace_id", json!(WS_ID)),
+                        ("name", json!("a")),
+                        ("content", json!("x")),
+                    ],
+                ),
+            ),
+        ] {
+            let state = Arc::new(McpState::new_unauthenticated_for_test(&format!(
+                "http://{addr}"
+            )));
+            state.set_token("test-token".to_owned()).await;
+            let router = ToolRouter::new_for_tests(Arc::clone(&state));
+            let slow = tokio::spawn(async move { router.call_tool(tool, args).await });
+            let limit = std::time::Duration::from_secs(20);
+            tokio::time::timeout(limit, accepted.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{tool} sent nothing"));
+            tokio::time::timeout(limit, state.set_token("next".to_owned()))
+                .await
+                .unwrap_or_else(|_| panic!("{tool} holds the client"));
+            assert_eq!(state.client().read().await.get_token(), Some("next"));
+            slow.abort();
+        }
+    }
+
+    /// Save a browser sign-in for `profile` in `dir`.
+    fn store_login(dir: &std::path::Path, profile: &str, token: &str) {
+        let mut file = CredentialsFile::load(dir).expect("load");
+        file.set(
+            profile,
+            fastio_cli::auth::credentials::StoredCredentials {
+                token: Some(super::SecretString::from(token.to_owned())),
+                refresh_token: Some(super::SecretString::from(format!("{token}-refresh"))),
+                expires_at: Some(chrono::Utc::now().timestamp() + 3600),
+                ..fastio_cli::auth::credentials::StoredCredentials::default()
+            },
+            dir,
+        )
+        .expect("save");
+    }
+
+    /// Sign-out revokes the stored refresh token and removes the credential,
+    /// and the next call does not sign back in.
+    #[tokio::test]
+    async fn signout_revokes_and_removes_the_stored_login() {
+        let (addr, log) = spawn_login_api().await;
+        let (router, state, dir) = login_router(&addr, "revoke", LONG_DEADLINE);
+        store_login(&dir, "work", "tok-a");
+        store_login(&dir, "default", "tok-default");
+        assert!(state.use_stored_login().await);
+
+        let out = call_auth(&router, "signout", &[]).await;
+        assert!(out.contains("removed"), "{out}");
+        let revokes: Vec<String> = log
+            .lock()
+            .expect("log lock")
+            .iter()
+            .filter(|r| r.line.starts_with("POST /oauth/revoke/"))
+            .map(|r| r.body.clone())
+            .collect();
+        assert_eq!(revokes, ["token=tok-a-refresh"]);
+        let file = CredentialsFile::load(&dir).expect("load");
+        assert!(file.get("work").is_none());
+        assert!(file.get("default").is_some(), "another profile is kept");
+        assert!(!state.use_stored_login().await, "still signed out");
+
+        store_login(&dir, "work", "tok-b");
+        let sent = log.lock().expect("log lock").len();
+        let out = call_auth(&router, "signout", &[]).await;
+        assert!(out.contains("kept"), "not this session's login: {out}");
+        assert_eq!(log.lock().expect("log lock").len(), sent, "nothing revoked");
+        assert!(state.use_stored_login().await, "a new sign-in is used");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A login stored while the sign-out waits for the server is kept, and the
+    /// result says so.
+    #[tokio::test]
+    async fn signout_keeps_a_login_stored_meanwhile() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let (router, state, dir) = login_router(&addr, "meanwhile", LONG_DEADLINE);
+        store_login(&dir, "work", "tok-a");
+        assert!(state.use_stored_login().await);
+        let store_dir = dir.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            store_login(&store_dir, "work", "tok-b");
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                      Content-Length: 15\r\nConnection: close\r\n\r\n{\"result\":true}",
+                )
+                .await;
+        });
+
+        let out = call_auth(&router, "signout", &[]).await;
+        assert!(out.contains("Another login was stored"), "{out}");
+        assert!(!state.is_authenticated().await);
+        let file = CredentialsFile::load(&dir).expect("load");
+        assert_eq!(
+            file.get("work").and_then(|c| c.expose_token()),
+            Some("tok-b")
+        );
+        // The server is gone, so a revocation would be reported.
+        for _ in 0..2 {
+            let out = call_auth(&router, "signout", &[]).await;
+            assert!(out.contains("kept"), "{out}");
+            assert!(!out.contains("refresh_token_revoked"), "{out}");
+        }
+        assert!(state.use_stored_login().await, "the kept login is used");
+        assert_eq!(state.client().read().await.get_token(), Some("tok-b"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A session on a given credential leaves the stored profile alone.
+    #[tokio::test]
+    async fn signout_keeps_a_profile_the_session_did_not_use() {
+        let (addr, log) = spawn_login_api().await;
+        let (router, state, dir) = login_router(&addr, "given", LONG_DEADLINE);
+        store_login(&dir, "work", "tok-a");
+        state.mark_credential_given();
+        state.set_token("from-env".to_owned()).await;
+
+        let out = call_auth(&router, "signout", &[]).await;
+        assert!(out.contains("left alone"), "{out}");
+        assert!(log.lock().expect("log lock").is_empty(), "nothing revoked");
+        let file = CredentialsFile::load(&dir).expect("load");
+        assert!(file.get("work").is_some());
+        assert!(!state.use_stored_login().await, "the session stays out");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A given credential does not own a stored login with the same token; a
+    /// browser sign-in made in the same session owns its login.
+    #[tokio::test]
+    async fn signout_goes_by_where_the_credential_came_from() {
+        let (addr, log) = spawn_login_api().await;
+        let (router, state, dir) = login_router(&addr, "origin", LONG_DEADLINE);
+        store_login(&dir, "work", "tok-a");
+        state.mark_credential_given();
+        state.set_token("tok-a".to_owned()).await;
+
+        let out = call_auth(&router, "signout", &[]).await;
+        assert!(out.contains("left alone"), "{out}");
+        assert!(log.lock().expect("log lock").is_empty(), "nothing revoked");
+        let stored = || {
+            let file = CredentialsFile::load(&dir).expect("load");
+            file.get("work").cloned()
+        };
+        assert!(stored().is_some());
+
+        store_login(&dir, "work", "tok-b");
+        let login = stored().expect("stored");
+        state.sign_in("tok-b".to_owned(), &login).await;
+        let out = call_auth(&router, "signout", &[]).await;
+        assert!(out.contains("removed"), "{out}");
+        assert!(stored().is_none());
+        assert_eq!(log.lock().expect("log lock").len(), 1, "its own is revoked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Credentials that cannot be read or saved are reported to the caller.
+    #[tokio::test]
+    async fn credential_file_failures_are_reported() {
+        let (router, state, dir) = login_router("127.0.0.1:1", "badfile", LONG_DEADLINE);
+        std::fs::write(dir.join("credentials.json"), "not json").expect("write");
+        state.set_token("tok-a".to_owned()).await;
+
+        let args = watch_args("signout", &[]);
+        let res = router.call_tool("auth", args).await.expect("call_tool ok");
+        let text = result_to_string(&res);
+        assert_eq!(res.is_error, Some(true), "{text}");
+        assert!(text.contains("warning"), "{text}");
+        assert!(!state.is_authenticated().await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The removed `set-api-key` action changes neither the session nor the
+    /// stored profile.
+    #[tokio::test]
+    async fn an_api_key_cannot_be_set_through_the_tool() {
+        let (router, state, dir) = login_router("127.0.0.1:1", "setkey", LONG_DEADLINE);
+        store_login(&dir, "work", "tok-a");
+        assert!(state.use_stored_login().await);
+
+        let out = call_auth(&router, "set-api-key", &[("api_key", json!("key-1"))]).await;
+        assert!(out.contains("FASTIO_API_KEY"), "{out}");
+        assert!(!out.contains("key-1"), "{out}");
+        assert_eq!(state.client().read().await.get_token(), Some("tok-a"));
+        let file = CredentialsFile::load(&dir).expect("load");
+        assert!(file.get("work").is_some_and(|c| c.api_key.is_none()));
+        assert!(!auth_schema_actions().iter().any(|a| a == "set-api-key"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sign-in stored after the server started is used by the next call.
+    #[tokio::test]
+    async fn a_later_terminal_login_is_picked_up() {
+        let (addr, _log) = spawn_login_api().await;
+        let (router, state, dir) = login_router(&addr, "later", LONG_DEADLINE);
+        let list = || watch_args("list", &[]);
+        let res = router.call_tool("org", list()).await.expect("ok");
+        assert!(result_to_string(&res).contains("Not authenticated"));
+
+        store_login(&dir, "work", "tok-a");
+        let res = router.call_tool("org", list()).await.expect("ok");
+        assert!(!result_to_string(&res).contains("Not authenticated"));
+        assert_eq!(state.client().read().await.get_token(), Some("tok-a"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

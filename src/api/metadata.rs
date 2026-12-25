@@ -2000,7 +2000,11 @@ pub async fn create_filter(
 ) -> Result<Value, CliError> {
     validate_filter_params(params)?;
     client
-        .post_json(&filters_path(workspace_id), &filter_body(params, true))
+        .post_json_no_replay(
+            &filters_path(workspace_id),
+            &filter_body(params, true),
+            Some("List the workspace's saved filters before you retry."),
+        )
         .await
         .map_err(map_filter_write_error)
 }

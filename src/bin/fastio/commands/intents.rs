@@ -3,10 +3,12 @@
 /// Allocate, browse, fill, expand, and release short-lived workspace-scoped
 /// slots that announce what an agent is doing.
 use anyhow::{Context, Result, ensure};
+use serde_json::Value;
 
 use super::CommandContext;
 use fastio_cli::api;
 use fastio_cli::api::intents::{MESSAGE_MAX_CHARS, TOPIC_MAX_CHARS};
+use fastio_cli::output::{OutputFormat, strip_terminal_hostile};
 
 /// Intents subcommand variants.
 #[derive(Debug, Clone)]
@@ -77,6 +79,32 @@ fn check_len(field: &str, value: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
+/// How to continue after a page of intents, or `None` at the end of the list.
+///
+/// Only an empty page is the end: there is no `has_more`, a short page may be
+/// followed by another, and a null cursor means "no safe checkpoint yet".
+fn next_page_notice(value: &Value) -> Option<String> {
+    let page = value.get("intents")?;
+    if page.get("items")?.as_array()?.is_empty() {
+        return None;
+    }
+    Some(
+        match page
+            .get("cursor")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+        {
+            Some(cursor) => format!(
+                "more intents may exist; next page: --cursor {} (an empty page is the end)",
+                strip_terminal_hostile(cursor)
+            ),
+            None => "more intents may exist, but these are too recent to continue from; run the \
+                     same command again in a few seconds"
+                .to_owned(),
+        },
+    )
+}
+
 /// Execute an intents subcommand.
 pub async fn execute(command: &IntentsCommand, ctx: &CommandContext<'_>) -> Result<()> {
     let client = ctx.build_client()?;
@@ -97,6 +125,12 @@ pub async fn execute(command: &IntentsCommand, ctx: &CommandContext<'_>) -> Resu
                 .await
                 .context("failed to browse intents")?;
             ctx.output.render(&v)?;
+            if matches!(ctx.output.format, OutputFormat::Table | OutputFormat::Csv)
+                && !ctx.output.quiet
+                && let Some(notice) = next_page_notice(&v)
+            {
+                eprintln!("{notice}");
+            }
         }
         IntentsCommand::Fill {
             workspace,
@@ -160,7 +194,18 @@ pub async fn execute(command: &IntentsCommand, ctx: &CommandContext<'_>) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::check_len;
+    use super::{check_len, next_page_notice};
+    use serde_json::json;
+
+    #[test]
+    fn only_an_empty_page_of_intents_is_the_end() {
+        let page = |items, cursor| json!({"intents": {"items": items, "cursor": cursor}});
+        let notice = next_page_notice(&page(json!([{"id": "a"}]), json!("43"))).expect("more");
+        assert!(notice.contains("--cursor 43 "), "{notice}");
+        let recent = next_page_notice(&page(json!([{"id": "a"}]), json!(null))).expect("more");
+        assert!(recent.contains("again in a few seconds"), "{recent}");
+        assert_eq!(next_page_notice(&page(json!([]), json!(null))), None);
+    }
 
     /// The bound is in CHARACTERS, not bytes — a multi-byte string at the
     /// character limit must pass, or a caller writing non-ASCII gets refused

@@ -57,6 +57,10 @@ use serde_json::Value;
 /// A requested field that matches nothing still yields an empty object, so a
 /// typo never silently returns unfiltered data — at every level.
 ///
+/// The paging state of the response always survives, so a caller can fetch the
+/// next page: a top-level `pagination` object is kept whole unless `fields`
+/// names keys inside it, and so are top-level `has_more`, `next_cursor` and
+/// `cursor`.
 #[must_use]
 pub fn filter_fields(value: &Value, fields: Option<&[String]>) -> Value {
     let Some(field_list) = fields else {
@@ -67,7 +71,29 @@ pub fn filter_fields(value: &Value, fields: Option<&[String]>) -> Value {
         return value.clone();
     }
 
-    project(value, field_list)
+    let mut projected = project(value, field_list);
+    if let (Value::Object(source), Value::Object(out)) = (value, &mut projected) {
+        keep_paging(source, field_list, out);
+    }
+    projected
+}
+
+/// Restore the paging state of `source` onto its projection `out`.
+fn keep_paging(
+    source: &serde_json::Map<String, Value>,
+    fields: &[String],
+    out: &mut serde_json::Map<String, Value>,
+) {
+    if let Some(Value::Object(paging)) = source.get("pagination")
+        && !fields.iter().any(|f| paging.contains_key(f))
+    {
+        out.insert("pagination".to_owned(), Value::Object(paging.clone()));
+    }
+    for key in ["has_more", "next_cursor", "cursor"] {
+        if let Some(v) = source.get(key) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
 }
 
 /// Does any object anywhere in `value` carry one of `fields`?
@@ -95,7 +121,7 @@ fn subtree_has_match(value: &Value, fields: &[String]) -> bool {
 
 /// Recursively project `fields` onto every record reachable from `value`,
 /// preserving the surrounding structure. See [`filter_fields`].
-fn project(value: &Value, fields: &[String]) -> Value {
+pub(super) fn project(value: &Value, fields: &[String]) -> Value {
     match value {
         // Every OBJECT element of an array is a record, unconditionally — it is
         // projected even when it carries none of the requested fields, so an
@@ -189,6 +215,36 @@ mod tests {
 
     fn fields(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn paging_state_survives_a_projection() {
+        let paging = json!({"has_more": true, "next_cursor": "c", "page_size": 100});
+        let v = json!({
+            "nodes": {"items": [{"id": "a", "name": "n"}]},
+            "pagination": paging.clone()
+        });
+        assert_eq!(
+            filter_fields(&v, Some(&fields(&["id"]))),
+            json!({"nodes": {"items": [{"id": "a"}]}, "pagination": paging})
+        );
+        // Naming a key inside it narrows it.
+        assert_eq!(
+            filter_fields(&v, Some(&fields(&["id", "next_cursor"])))["pagination"],
+            json!({"next_cursor": "c"})
+        );
+
+        let flat =
+            json!({"items": [{"id": "a"}], "count": 1, "has_more": true, "next_cursor": "c"});
+        let plain = json!({"items": [{"id": "a", "x": 1}], "has_more": true, "cursor": "c"});
+        assert_eq!(
+            filter_fields(&plain, Some(&fields(&["id"]))),
+            json!({"items": [{"id": "a"}], "has_more": true, "cursor": "c"})
+        );
+        assert_eq!(
+            filter_fields(&flat, Some(&fields(&["count"]))),
+            json!({"count": 1, "has_more": true, "next_cursor": "c"})
+        );
     }
 
     #[test]

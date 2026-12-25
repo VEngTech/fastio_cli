@@ -53,6 +53,10 @@ const SHA256_ALGO: &str = "sha256";
 /// so nothing was stored (HTTP 406). Terminal — never retry the session.
 pub const ERR_UPLOAD_CRC32C_MISMATCH: u32 = 10778;
 
+/// The session's uploaded chunks are no longer available (HTTP 406). Nothing
+/// was stored; the whole file must be uploaded again in a new session.
+pub const ERR_UPLOAD_CHUNKS_RELEASED: u32 = 162_098;
+
 /// API error code: a different whole-file CRC-32C is already set for the
 /// session (HTTP 409). Never retried with a different value.
 pub const ERR_UPLOAD_CRC32C_CONFLICT: u32 = 10779;

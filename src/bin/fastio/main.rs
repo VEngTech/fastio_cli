@@ -7,7 +7,7 @@ mod commands;
 mod mcp;
 
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, FromArgMatches};
 use colored::Colorize;
 
 use cli::{AuthCommands, Cli, Commands};
@@ -43,7 +43,7 @@ use commands::user::{
 };
 use commands::workspace::WorkspaceCommand;
 use fastio_cli::config::Config;
-use fastio_cli::output::OutputConfig;
+use fastio_cli::output::{OutputConfig, PAGE_FLAGS, strip_terminal_hostile};
 
 /// Generic failure — any error without a more specific classification.
 ///
@@ -77,9 +77,8 @@ const EXIT_FEED_GAP: i32 = 6;
 // to restore — cheaper than carrying an exit code nothing can produce.
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let result = run().await;
-    if let Err(ref err) = result {
+async fn main() -> std::process::ExitCode {
+    if let Err(ref err) = run().await {
         // If the underlying error is a CliError, use rich display.
         if let Some(cli_err) = err.downcast_ref::<fastio_cli::error::CliError>() {
             let (headline, hint) = cli_error_render(err, cli_err);
@@ -89,8 +88,16 @@ async fn main() -> Result<()> {
             }
             std::process::exit(exit_code_for_chain(err, cli_err));
         }
+        eprintln!("{}", plain_error_render(err));
+        return std::process::ExitCode::FAILURE;
     }
-    result
+    std::process::ExitCode::SUCCESS
+}
+
+/// What a failure without a `CliError` at its root prints on stderr: the
+/// message and its causes, safe for a terminal.
+fn plain_error_render(err: &anyhow::Error) -> String {
+    strip_terminal_hostile(&format!("Error: {err:?}"))
 }
 
 /// [`exit_code_for`], plus markers a command attaches to its error chain.
@@ -206,6 +213,9 @@ const STATE_VERSION_CONFLICT_REASON: &str = "state_version_conflict";
 /// In both cases the hint is the `CliError`'s own `suggestion()` (rendered once,
 /// on its own `hint:` line), so an added-context message is strictly more
 /// informative than the bare one without ever doubling the suggestion text.
+///
+/// The headline can quote server text, so characters a terminal would act on
+/// are removed; line breaks stay.
 fn cli_error_render(
     err: &anyhow::Error,
     cli_err: &fastio_cli::error::CliError,
@@ -219,7 +229,7 @@ fn cli_error_render(
         // `#[from]`-generated `source()` produces (see `render_chain_dedup`).
         render_chain_dedup(err)
     };
-    (headline, cli_err.suggestion())
+    (strip_terminal_hostile(&headline), cli_err.suggestion())
 }
 
 /// Render an `anyhow` error chain as `outer: …: root cause`, collapsing ONLY the
@@ -334,9 +344,59 @@ async fn run_local_receiver(command: &Commands) -> Option<Result<()>> {
     }
 }
 
+/// Parse the command line (exiting on a usage error), and name the paging
+/// flags of the command that was given.
+fn parse_cli() -> (Cli, Vec<&'static str>) {
+    let mut command = Cli::command();
+    let mut matches = command.get_matches_mut();
+    let page_flags = page_flags(&command, &matches);
+    match Cli::from_arg_matches_mut(&mut matches) {
+        Ok(cli) => (cli, page_flags),
+        Err(e) => e.format(&mut command).exit(),
+    }
+}
+
+/// The [`PAGE_FLAGS`] that the matched subcommand of `command` accepts. Hidden
+/// flags are left out: they are accepted but ignored.
+fn page_flags(command: &clap::Command, matches: &clap::ArgMatches) -> Vec<&'static str> {
+    let (mut command, mut matches) = (command, matches);
+    while let Some((name, sub_matches)) = matches.subcommand() {
+        let Some(sub_command) = command.find_subcommand(name) else {
+            break;
+        };
+        (command, matches) = (sub_command, sub_matches);
+    }
+    PAGE_FLAGS
+        .iter()
+        .copied()
+        .filter(|flag| {
+            command
+                .get_arguments()
+                .any(|a| a.get_long() == Some(flag) && !a.is_hide_set())
+        })
+        .collect()
+}
+
+/// Log to stderr at the level the `-v` count asks for; `RUST_LOG` wins.
+fn init_tracing(verbose: u8) {
+    let filter = match verbose {
+        0 => "warn",
+        1 => "info",
+        2 => "debug",
+        _ => "trace",
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+}
+
 /// Core logic extracted so we can intercept errors in `main()`.
 async fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let (cli, page_flags) = parse_cli();
     exit_if_quiet_is_refused(&cli.command, cli.quiet);
 
     // MCP mode: start the MCP server over stdio without tracing (would corrupt stdio).
@@ -358,19 +418,7 @@ async fn run() -> Result<()> {
     }
 
     // Initialize tracing (only for non-MCP modes)
-    let filter = match cli.verbose {
-        0 => "warn",
-        1 => "info",
-        2 => "debug",
-        _ => "trace",
-    };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    init_tracing(cli.verbose);
 
     // Disable colors if requested
     if cli.no_color {
@@ -424,13 +472,14 @@ async fn run() -> Result<()> {
         cli.no_color,
         cli.quiet,
         cli.detail.as_deref(),
-    );
+    )
+    .with_page_flags(page_flags);
 
     let ctx = commands::CommandContext {
         output: &output,
         profile_name,
         api_base: &api_base,
-        flag_token: cli.token.as_deref(),
+        flag_token: sign_in_flag(&cli.command, cli.token.as_deref()),
         config_dir: &config.config_dir,
     };
 
@@ -453,9 +502,10 @@ async fn run() -> Result<()> {
     //
     // The skips: `login` has no credential yet; `verify`,
     // `email-check` and the password-reset trio are unauthenticated by design;
-    // `logout` / `signout` / `invalidate-all` tear a session down, so renewing
-    // one to immediately discard it would be absurd and `signout` would revoke a
-    // token minted seconds earlier.
+    // `logout` / `signout` tear a session down and need no live bearer: signing
+    // out revokes the refresh token, which works with an expired access token.
+    // `invalidate-all` needs a live bearer, but renews the one login it is about
+    // to end itself: another login may be stored during the renewal.
     //
     // Best-effort by design: a failure leaves stored credentials untouched and
     // the pre-existing "expired — run `fastio auth login`" error still surfaces.
@@ -484,18 +534,33 @@ async fn run() -> Result<()> {
                 &api_base,
                 profile_name,
                 &config.config_dir,
-                cli.token.as_deref(),
+                ctx.flag_token,
             )
             .await
         && !output.quiet
     {
         eprintln!(
             "warning: could not renew the stored session — it may have been revoked; \
-             run `fastio auth login` if the command below fails to authenticate"
+             run `{}` if the command below fails to authenticate",
+            fastio_cli::auth::token::login_command(profile_name)
         );
     }
 
     dispatch(cli.command, &ctx, &config).await
+}
+
+/// The sign-in token of the global `--token` flag. These commands have a
+/// `--token` of their own, and clap reports its value as the global one too.
+fn sign_in_flag<'a>(command: &Commands, token: Option<&'a str>) -> Option<&'a str> {
+    let own_token = matches!(
+        command,
+        Commands::User(cli::UserCommands::EmailChange(
+            cli::UserEmailChangeCommands::Confirm { .. }
+        )) | Commands::Auth(cli::AuthCommands::TwoFa(
+            cli::TwoFaCommands::Disable { .. } | cli::TwoFaCommands::VerifySetup { .. }
+        ))
+    );
+    token.filter(|_| !own_token)
 }
 
 /// Dispatch a parsed CLI command to the appropriate handler.
@@ -1155,9 +1220,6 @@ fn map_workspace_command(cmd: cli::WorkspaceCommands) -> WorkspaceCommand {
             offset,
             modes: modes.to_params(),
         },
-        cli::WorkspaceCommands::Limits { workspace_id } => {
-            WorkspaceCommand::Limits { workspace_id }
-        }
     }
 }
 
@@ -1214,24 +1276,12 @@ fn map_invitation_command(cmd: cli::InvitationCommands) -> InvitationCommand {
         cli::InvitationCommands::List { limit, offset } => {
             InvitationCommand::List { limit, offset }
         }
-        cli::InvitationCommands::Accept {
-            invitation_id,
-            entity_type,
-            entity_id,
-        } => InvitationCommand::Accept {
-            invitation_id,
-            entity_type,
-            entity_id,
-        },
-        cli::InvitationCommands::Decline {
-            invitation_id,
-            entity_type,
-            entity_id,
-        } => InvitationCommand::Decline {
-            invitation_id,
-            entity_type,
-            entity_id,
-        },
+        cli::InvitationCommands::Accept { invitation_id, .. } => {
+            InvitationCommand::Accept { invitation_id }
+        }
+        cli::InvitationCommands::Decline { invitation_id, .. } => {
+            InvitationCommand::Decline { invitation_id }
+        }
         cli::InvitationCommands::Join {
             entity_type,
             entity_id,
@@ -1499,10 +1549,12 @@ fn map_files_command(cmd: cli::FilesCommands) -> FilesCommand {
             workspace,
             node_id,
             to_workspace,
+            parent,
         } => FilesCommand::Transfer {
             workspace,
             node_id,
             to_workspace,
+            parent,
         },
         cli::FilesCommands::VersionRestore {
             workspace,
@@ -1576,10 +1628,12 @@ fn map_file_lock_command(lk: cli::FileLockCommands) -> FileLockCommand {
             workspace,
             node_id,
             lock_token,
+            lock_token_file,
         } => FileLockCommand::Release {
             workspace,
             node_id,
             lock_token,
+            lock_token_file,
         },
     }
 }
@@ -2941,22 +2995,26 @@ fn map_lock_command(cmd: &cli::LockCommands) -> LockCommand {
             context_id,
             node_id,
             lock_token,
+            lock_token_file,
         } => LockCommand::Release {
             context_type: context_type.clone(),
             context_id: context_id.clone(),
             node_id: node_id.clone(),
             lock_token: lock_token.clone(),
+            lock_token_file: lock_token_file.clone(),
         },
         cli::LockCommands::Heartbeat {
             context_type,
             context_id,
             node_id,
             lock_token,
+            lock_token_file,
         } => LockCommand::Heartbeat {
             context_type: context_type.clone(),
             context_id: context_id.clone(),
             node_id: node_id.clone(),
             lock_token: lock_token.clone(),
+            lock_token_file: lock_token_file.clone(),
         },
     }
 }
@@ -3086,8 +3144,10 @@ fn map_system_command(cmd: &cli::SystemCommands) -> SystemCommand {
 mod tests {
     use super::{
         EXIT_CONFLICT, EXIT_FAILURE, EXIT_FEED_GAP, EXIT_NEEDS_EDITOR, cli_error_render,
-        exit_code_for, exit_code_for_chain,
+        exit_code_for, exit_code_for_chain, page_flags, plain_error_render,
     };
+    use crate::cli::Cli;
+    use clap::CommandFactory as _;
     use fastio_cli::error::{ApiError, CliError};
 
     /// An expired cursor exits with the gap code only when `event watch`
@@ -3302,6 +3362,42 @@ mod tests {
                     "params": {"reason": "CONFLICT_VERSION_MISMATCH"}})),
         );
         assert_eq!(exit_code_for(&err), EXIT_CONFLICT);
+    }
+
+    #[test]
+    fn printed_errors_carry_no_escape_sequences_and_keep_line_breaks() {
+        let api = || {
+            CliError::Api(
+                ApiError::new(1, None, "x\u{1b}[2J\u{202e}y".to_owned(), 400).with_details(
+                    serde_json::json!({"params": [{"name": "n\u{9b}", "message": "m\u{7}"}]}),
+                ),
+            )
+        };
+        let bare = cli_error_render(&anyhow::Error::from(api()), &api()).0;
+        assert!(bare.contains("x[2Jy"), "{bare:?}");
+        assert!(bare.contains("\n  param n: m"), "{bare:?}");
+        let layered = anyhow::Error::from(api()).context("file \u{1b}]0;t\u{7}");
+        let layered = cli_error_render(&layered, &api()).0;
+        assert!(layered.starts_with("file ]0;t: "), "{layered:?}");
+        let plain = plain_error_render(&anyhow::anyhow!("a\u{1b}[31m\nb"));
+        assert!(plain.starts_with("Error: a[31m\nb"), "{plain:?}");
+    }
+
+    #[test]
+    fn page_flags_are_those_of_the_matched_command() {
+        let flags = |args: &[&str]| {
+            let mut command = Cli::command();
+            let matches = command.try_get_matches_from_mut(args).expect("parses");
+            page_flags(&command, &matches)
+        };
+        let list = ["fastio", "files", "list", "--workspace", "1"];
+        assert_eq!(flags(&list), ["cursor"]);
+        // `--cursor` is hidden here because the endpoint ignores it.
+        let search = ["fastio", "files", "search", "--workspace", "1", "q"];
+        assert_eq!(flags(&search), ["offset"]);
+        let invoices = ["fastio", "org", "billing", "invoices", "1"];
+        assert_eq!(flags(&invoices), ["starting-after"]);
+        assert!(flags(&["fastio", "user", "info"]).is_empty());
     }
 
     /// A bare `CliError` (no `.context()` layered on) must render byte-identically

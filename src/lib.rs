@@ -19,3 +19,5 @@ pub mod error;
 pub mod opaque_id;
 /// Output formatting: table, JSON, and CSV renderers with TTY detection.
 pub mod output;
+/// Validation of request paths before they become a URL.
+pub mod request_path;

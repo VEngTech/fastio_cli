@@ -741,57 +741,10 @@ impl Conversion {
                 .collect();
             format!("conversion-{id}")
         };
-        let Some(name) = self.name.as_deref() else {
-            return fallback();
-        };
-        let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
-        let cleaned = cleaned.trim();
-        if cleaned.is_empty() {
-            return fallback();
-        }
-        let safe = super::download::sanitize_filename(cleaned);
-        if safe == "download" && cleaned != "download" {
-            return fallback();
-        }
-        // Characters Windows refuses in a file name become `_`; trailing dots
-        // and spaces (which Windows drops) are removed.
-        let safe: String = safe
-            .chars()
-            .map(|c| {
-                if matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let safe = safe.trim_end_matches(['.', ' ']);
-        if safe.is_empty() || is_reserved_device_name(safe) {
-            return fallback();
-        }
-        safe.to_owned()
-    }
-}
-
-/// Whether `name` is a Windows reserved device name (`CON`, `PRN`, `AUX`,
-/// `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`), with or without an extension,
-/// in any letter case.
-fn is_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim_end();
-    let upper = stem.to_ascii_uppercase();
-    match upper.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" => true,
-        _ => {
-            // COM1-COM9 / LPT1-LPT9, plus the superscript digits ¹ ² ³ that
-            // Windows also reserves.
-            let rest = upper
-                .strip_prefix("COM")
-                .or_else(|| upper.strip_prefix("LPT"));
-            let mut digits = rest.unwrap_or_default().chars();
-            rest.is_some()
-                && matches!(digits.next(), Some('1'..='9' | '¹' | '²' | '³'))
-                && digits.next().is_none()
-        }
+        self.name
+            .as_deref()
+            .and_then(super::download::safe_filename)
+            .unwrap_or_else(fallback)
     }
 }
 

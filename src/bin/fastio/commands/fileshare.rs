@@ -39,6 +39,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
 use fastio_cli::api::{event, fileshare, storage, upload, upload_integrity};
+use fastio_cli::client::ApiClient;
 use fastio_cli::error::CliError;
 
 use crate::cli::{FileshareCommands, FileshareGrantsCommands};
@@ -46,17 +47,22 @@ use crate::cli::{FileshareCommands, FileshareGrantsCommands};
 use super::CommandContext;
 use super::confirm::confirm_destructive;
 use super::secret_output::{extract_secret, redact_secret_field, write_secret_file};
+use super::upload::session::{
+    SendFailure, SessionKind, UploadClient, WaitError, WaitPolicy, session_status, status_hint,
+    still_processing,
+};
+use super::upload::{ChunkPlan, plan_chunks, single_send_error};
 
 /// Environment variable consulted for the link password when `--password` is
 /// omitted (keeps the plaintext out of `ps` / shell history).
 const PASSWORD_ENV: &str = "FASTIO_FILESHARE_PASSWORD";
 
-/// Default chunk size for the chunked write-back path (8 MiB). Matches the
-/// upload command's working chunk size.
+/// Chunk size of the chunked write-back path (8 MiB), unless the owner's upload
+/// limits call for another one.
 const WRITEBACK_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
-/// Max status-poll attempts for a chunked write-back (≈ 2 min at 2s/attempt).
-const WRITEBACK_POLL_ATTEMPTS: u32 = 60;
+/// Where to look for a write-back whose outcome is unknown.
+const WRITEBACK_PLACE: &str = "the File Share's versions";
 
 // ─── Password resolution ────────────────────────────────────────────────────
 
@@ -79,12 +85,18 @@ const WRITEBACK_POLL_ATTEMPTS: u32 = 60;
 /// (not via clap `env=`) keeps the plaintext out of the parsed argument struct
 /// entirely on the env path.
 fn resolve_password(flag: Option<&str>) -> Option<SecretString> {
+    password_from(flag, PASSWORD_ENV)
+}
+
+/// [`resolve_password`] for any environment variable: a present flag wins, even
+/// when empty; an empty variable counts as unset.
+pub(crate) fn password_from(flag: Option<&str>, env: &str) -> Option<SecretString> {
     // Flag PRESENCE is load-bearing: a present-but-empty flag must reach the
     // validator, so do NOT `.filter(|s| !s.is_empty())` here.
     if let Some(value) = flag {
         return Some(SecretString::from(value.to_owned()));
     }
-    std::env::var(PASSWORD_ENV)
+    std::env::var(env)
         .ok()
         .filter(|v| !v.is_empty())
         .map(SecretString::from)
@@ -714,7 +726,8 @@ async fn execute_grants(command: FileshareGrantsCommands, ctx: &CommandContext<'
 /// Wave-1 builders). Output filename: `--output` else the bound file's name
 /// from `details` (via [`fileshare::fileshare_file_name`] →
 /// [`fastio_cli::api::download::sanitize_filename`]) else the literal
-/// `"download"`. Anonymous-capable.
+/// `"download"`. Only an explicit `--output` replaces an existing file.
+/// Anonymous-capable.
 async fn download(
     ctx: &CommandContext<'_>,
     fileshare_id: &str,
@@ -727,6 +740,7 @@ async fn download(
 
     let output_path =
         determine_download_path(&client, fileshare_id, output, password.as_ref()).await?;
+    check_output(&output_path, output.is_some())?;
 
     let api_path = match version {
         Some(v) => fileshare::storage_version_read_path(fileshare_id, v)
@@ -739,9 +753,20 @@ async fn download(
         eprintln!("Downloading to: {}", output_path.display());
     }
 
-    let bytes = client
-        .download_file_stream_with_password(&api_path, &output_path, password.as_ref())
-        .await
+    let downloaded = if output.is_some() {
+        client
+            .download_file_stream_with_password(&api_path, &output_path, password.as_ref())
+            .await
+    } else {
+        client
+            .download_file_stream_with_password_no_clobber(
+                &api_path,
+                &output_path,
+                password.as_ref(),
+            )
+            .await
+    };
+    let bytes = downloaded
         .map_err(|e| map_fileshare_error(e, "failed to download File Share", FsOp::LinkAccess))?;
 
     let value = json!({
@@ -750,8 +775,17 @@ async fn download(
         "output": output_path.display().to_string(),
         "size": bytes,
     });
-    ctx.output.render(&value)?;
-    Ok(())
+    super::download::render_saved(ctx, &output_path, &value)
+}
+
+/// Refuse an output path that cannot be written. One the user did not type is
+/// also refused when something already exists there.
+fn check_output(path: &std::path::Path, typed: bool) -> Result<()> {
+    if typed {
+        super::export::check_output_path(path)
+    } else {
+        super::convert::check_new_output(path)
+    }
 }
 
 /// Resolve the download output path: an explicit `--output` wins; otherwise the
@@ -820,16 +854,28 @@ async fn preview(
         ))),
     };
 
+    check_output(&output_path, output.is_some())?;
+
     if !ctx.output.quiet {
         eprintln!("Downloading preview to: {}", output_path.display());
     }
 
-    let bytes = client
-        .download_preview_following_redirect(&api_path, &output_path, password.as_ref())
-        .await
-        .map_err(|e| {
-            map_fileshare_error(e, "failed to download File Share preview", FsOp::Preview)
-        })?;
+    let downloaded = if output.is_some() {
+        client
+            .download_preview_following_redirect(&api_path, &output_path, password.as_ref())
+            .await
+    } else {
+        client
+            .download_preview_following_redirect_no_clobber(
+                &api_path,
+                &output_path,
+                password.as_ref(),
+            )
+            .await
+    };
+    let bytes = downloaded.map_err(|e| {
+        map_fileshare_error(e, "failed to download File Share preview", FsOp::Preview)
+    })?;
 
     let value = json!({
         "status": "downloaded",
@@ -838,8 +884,7 @@ async fn preview(
         "output": output_path.display().to_string(),
         "size": bytes,
     });
-    ctx.output.render(&value)?;
-    Ok(())
+    super::download::render_saved(ctx, &output_path, &value)
 }
 
 // ─── Write-back upload ──────────────────────────────────────────────────────
@@ -937,8 +982,8 @@ async fn upload_writeback(
 
     // Resolve the bound node id (fileshare.file.id) via details. The write-back
     // requires it as `file_id`; supplying any other node 404s.
-    let client = ctx.build_client()?;
-    let details = fileshare::get_details(&client, fileshare_id, password.as_ref())
+    let mut client = UploadClient::from_client(ctx, ctx.build_client()?);
+    let details = fileshare::get_details(client.api(), fileshare_id, password.as_ref())
         .await
         .map_err(|e| {
             map_fileshare_error(
@@ -960,7 +1005,7 @@ async fn upload_writeback(
 
     let session = if file_size <= upload::SINGLE_CALL_MAX_SIZE {
         single_shot_writeback(
-            ctx,
+            &mut client,
             fileshare_id,
             &bound_node_id,
             &upload_name,
@@ -970,14 +1015,15 @@ async fn upload_writeback(
         )
         .await?
     } else {
+        let plan = writeback_chunk_plan(client.api(), &details, &bound_node_id, file_size).await?;
         chunked_writeback(
-            ctx,
-            &client,
+            &mut client,
             fileshare_id,
             &bound_node_id,
             &upload_name,
             path,
             file_size,
+            plan,
             if_version,
             password.as_ref(),
         )
@@ -988,12 +1034,42 @@ async fn upload_writeback(
     Ok(())
 }
 
+/// Size the chunks of a write-back within the limits of the workspace that owns
+/// the bound file, or refuse a file those limits cannot take.
+///
+/// The limits can be read only for the workspace, and the File Share's details
+/// name it only to its members. Without them the chunks keep
+/// [`WRITEBACK_CHUNK_SIZE`].
+async fn writeback_chunk_plan(
+    client: &ApiClient,
+    details: &Value,
+    bound_node_id: &str,
+    file_size: u64,
+) -> Result<ChunkPlan> {
+    let workspace = fileshare::extract_fileshare(details)
+        .and_then(|share| upload::response_id(share, "workspace_id"));
+    let limits = match workspace {
+        Some(workspace) => upload::upload_limits(
+            client,
+            Some("update"),
+            None,
+            Some(workspace),
+            None,
+            Some(bound_node_id),
+        )
+        .await
+        .ok(),
+        None => None,
+    };
+    plan_chunks(limits.as_ref(), file_size, WRITEBACK_CHUNK_SIZE)
+}
+
 /// Single-shot write-back (≤ 4 MB): the full body rides the initial multipart
 /// request and the server auto-assembles — `complete` is NOT called. A CAS miss
 /// surfaces here as `assembly_failed` in the returned session, mapped to a
 /// [`CliError::VersionConflict`] by [`check_writeback_session`].
 async fn single_shot_writeback(
-    ctx: &CommandContext<'_>,
+    client: &mut UploadClient<'_>,
     fileshare_id: &str,
     bound_node_id: &str,
     upload_name: &str,
@@ -1001,12 +1077,13 @@ async fn single_shot_writeback(
     if_version: Option<&str>,
     password: Option<&SecretString>,
 ) -> Result<Value> {
-    let token = resolve_token(ctx)?;
     let data =
         std::fs::read(path).with_context(|| format!("failed to read '{}'", path.display()))?;
+    let size = data.len() as u64;
+    client.renew().await;
     let resp = upload::single_shot_fileshare_writeback(
-        &token,
-        ctx.api_base,
+        client.bearer(),
+        client.api_base(),
         fileshare_id,
         bound_node_id,
         upload_name,
@@ -1016,11 +1093,17 @@ async fn single_shot_writeback(
     )
     .await
     .map_err(|e| {
-        map_fileshare_error(
-            e,
+        let unknown = upload::send_outcome_is_unknown(&e);
+        let error = map_fileshare_error(
+            client.explain_refusal(e),
             "failed to write back the File Share file",
             FsOp::LinkAccess,
-        )
+        );
+        if unknown {
+            single_send_error(error, unknown, WRITEBACK_PLACE)
+        } else {
+            error
+        }
     })?;
     check_writeback_session(&resp)?;
 
@@ -1034,14 +1117,22 @@ async fn single_shot_writeback(
     //
     // So poll to a terminal status here too, reusing the chunked path's loop
     // rather than a second copy: one definition of "what counts as done".
-    if let Some(upload_id) = fileshare::extract_session(&resp)
-        .and_then(|sess| sess.get("id"))
-        .or_else(|| resp.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    {
-        let client = ctx.build_client()?;
-        return poll_writeback_completion(&client, &upload_id, password).await;
+    let session = fileshare::extract_session(&resp);
+    let named = |name| {
+        session
+            .and_then(|session| upload::response_id(session, name))
+            .or_else(|| upload::response_id(&resp, name))
+    };
+    if let Some(upload_id) = named("id") {
+        let policy = client.wait_policy(size);
+        return poll_writeback_completion(client, upload_id, policy, password, None).await;
+    }
+    if named("new_file_id").is_none() {
+        return Err(single_send_error(
+            anyhow::anyhow!("the answer names neither the stored file nor the upload"),
+            true,
+            WRITEBACK_PLACE,
+        ));
     }
     Ok(resp)
 }
@@ -1051,20 +1142,23 @@ async fn single_shot_writeback(
 /// on the polled session → [`CliError::VersionConflict`].
 #[allow(clippy::too_many_arguments)] // the write-back contract needs every field
 async fn chunked_writeback(
-    ctx: &CommandContext<'_>,
-    client: &fastio_cli::client::ApiClient,
+    client: &mut UploadClient<'_>,
     fileshare_id: &str,
     bound_node_id: &str,
     upload_name: &str,
     path: &Path,
     file_size: u64,
+    plan: ChunkPlan,
     if_version: Option<&str>,
     password: Option<&SecretString>,
 ) -> Result<Value> {
-    let token = resolve_token(ctx)?;
-
+    // Opened before the session exists, so an unreadable file leaves no session
+    // behind.
+    let mut file_handle = std::fs::File::open(path)
+        .with_context(|| format!("failed to open '{}'", path.display()))?;
+    client.renew().await;
     let session = upload::create_fileshare_writeback_session(
-        client,
+        client.api(),
         fileshare_id,
         bound_node_id,
         upload_name,
@@ -1075,7 +1169,7 @@ async fn chunked_writeback(
     .await
     .map_err(|e| {
         map_fileshare_error(
-            e,
+            client.explain_refusal(e),
             "failed to create the write-back session",
             FsOp::LinkAccess,
         )
@@ -1088,25 +1182,30 @@ async fn chunked_writeback(
         .to_owned();
 
     // Upload chunks sequentially.
-    let mut file_handle = std::fs::File::open(path)
-        .with_context(|| format!("failed to open '{}'", path.display()))?;
-    send_writeback_chunks(
+    let kind = SessionKind::WriteBack(password);
+    let sent = send_writeback_chunks(
+        client,
         &mut file_handle,
         file_size,
-        &token,
-        ctx.api_base,
         &upload_id,
+        plan,
         password,
     )
-    .await?;
+    .await;
+    let seen = match sent {
+        Err(failure) => Some(client.settle_failed_send(kind, &upload_id, failure).await?),
+        Ok(()) => client.complete(kind, &upload_id).await.map_err(|e| {
+            map_fileshare_error(e, "failed to complete the write-back", FsOp::LinkAccess).context(
+                format!(
+                    "upload {upload_id} is not confirmed. {}",
+                    status_hint(&upload_id)
+                ),
+            )
+        })?,
+    };
 
-    upload::complete_upload_with_password(client, &upload_id, password)
-        .await
-        .map_err(|e| {
-            map_fileshare_error(e, "failed to complete the write-back", FsOp::LinkAccess)
-        })?;
-
-    poll_writeback_completion(client, &upload_id, password).await
+    let policy = client.wait_policy(file_size);
+    poll_writeback_completion(client, &upload_id, policy, password, seen).await
 }
 
 /// Map a zero-based chunk index to its 1-BASED upload `order` value.
@@ -1121,21 +1220,22 @@ fn writeback_chunk_order(zero_based_index: u32) -> Result<u32> {
         .ok_or_else(|| anyhow::anyhow!("too many write-back chunks"))
 }
 
-/// Read the local file in `WRITEBACK_CHUNK_SIZE` pieces and upload each via the
+/// Read the local file in chunks of the planned size and upload each via the
 /// password-capable chunk path.
 ///
 /// Every chunk carries its CRC-32C; the chunk that reaches `file_size` (the
 /// size the write-back session was created with) is the last and also carries
 /// the whole-file `file_crc32c`.
 async fn send_writeback_chunks(
+    client: &mut UploadClient<'_>,
     file_handle: &mut std::fs::File,
     file_size: u64,
-    token: &str,
-    api_base: &str,
     upload_id: &str,
+    plan: ChunkPlan,
     password: Option<&SecretString>,
-) -> Result<()> {
+) -> Result<(), SendFailure> {
     use std::io::Read;
+    let chunk_size = plan.chunk_size;
     // The chunk `order` is 1-BASED per the upload contract ("first chunk is
     // `order=1`"), matching the canonical upload command's
     // chunk loop. We keep a zero-based read index and convert via
@@ -1146,11 +1246,11 @@ async fn send_writeback_chunks(
     let mut read_total: u64 = 0;
     let mut integrity_state = upload_integrity::SequentialChunkCrc32c::new(file_size);
     loop {
-        let mut buf = vec![0u8; WRITEBACK_CHUNK_SIZE];
+        let mut buf = vec![0u8; chunk_size];
         let mut filled = 0usize;
         let mut at_eof = false;
         // Fill a full chunk (read may return short).
-        while filled < WRITEBACK_CHUNK_SIZE {
+        while filled < chunk_size {
             let n = file_handle
                 .read(&mut buf[filled..])
                 .context("failed to read file chunk")?;
@@ -1168,69 +1268,72 @@ async fn send_writeback_chunks(
         buf.truncate(filled);
         let order = writeback_chunk_order(chunk_index)?;
         let integrity = integrity_state.next_chunk(&buf);
-        upload::upload_chunk_with_password(
-            token, api_base, upload_id, order, buf, &integrity, password,
-        )
-        .await
-        .map_err(|e| {
-            map_fileshare_error(e, "failed to upload a write-back chunk", FsOp::LinkAccess)
-        })?;
+        client
+            .send_chunk(
+                SessionKind::WriteBack(password),
+                upload_id,
+                order,
+                buf,
+                &integrity,
+            )
+            .await
+            .map_err(|e| SendFailure {
+                error: map_fileshare_error(
+                    e,
+                    "failed to upload a write-back chunk",
+                    FsOp::LinkAccess,
+                ),
+                may_have_finished: read_total == file_size,
+            })?;
         chunk_index = chunk_index
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("too many write-back chunks"))?;
-        if filled < WRITEBACK_CHUNK_SIZE {
+        if filled < chunk_size {
             break;
         }
     }
     Ok(())
 }
 
-/// Poll a chunked write-back session to a terminal status, returning the final
+/// Wait for a write-back session to reach a terminal status, returning the final
 /// status envelope. `complete`/`stored` → success; `assembly_failed` →
-/// [`check_writeback_session`] (CAS conflict or surfaced message); a bounded
-/// attempt count guards against a never-terminating poll.
+/// [`check_writeback_session`] (CAS conflict or surfaced message). `seen` is as
+/// for [`UploadClient::wait_terminal`].
 async fn poll_writeback_completion(
-    client: &fastio_cli::client::ApiClient,
+    client: &mut UploadClient<'_>,
     upload_id: &str,
+    policy: WaitPolicy,
     password: Option<&SecretString>,
+    seen: Option<Value>,
 ) -> Result<Value> {
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let status = upload::get_upload_status_with_password(client, upload_id, password)
-            .await
-            .map_err(|e| {
-                map_fileshare_error(e, "failed to poll the write-back status", FsOp::LinkAccess)
-            })?;
-        let status_str = writeback_status(&status);
-        match status_str {
-            "complete" | "stored" => return Ok(status),
-            "assembly_failed" | "store_failed" => {
-                check_writeback_session(&status)?;
-                // check_writeback_session only returns Ok when it is NOT a
-                // conflict and there is no message; bail with the status.
-                anyhow::bail!("write-back failed (status: {status_str})");
-            }
-            _ => {
-                if attempts >= WRITEBACK_POLL_ATTEMPTS {
-                    anyhow::bail!(
-                        "write-back timed out after {WRITEBACK_POLL_ATTEMPTS} attempts \
-                         (status: {status_str})"
-                    );
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
+    let details = match client
+        .wait_terminal(SessionKind::WriteBack(password), upload_id, policy, seen)
+        .await
+    {
+        Ok(details) => details,
+        Err(WaitError::Unfinished(open)) => {
+            anyhow::bail!("write-back {}", still_processing(upload_id, &open))
         }
-    }
-}
-
-/// Read the `session.status` (or top-level `status`) from a write-back envelope.
-fn writeback_status(value: &Value) -> &str {
-    fileshare::extract_session(value)
-        .and_then(|s| s.get("status"))
-        .or_else(|| value.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
+        Err(WaitError::Read(e)) => {
+            return Err(map_fileshare_error(
+                e,
+                "failed to poll the write-back status",
+                FsOp::LinkAccess,
+            )
+            .context(format!(
+                "upload {upload_id} is not confirmed. {}",
+                status_hint(upload_id)
+            )));
+        }
+    };
+    // Names the reason for either failure status.
+    check_writeback_session(&details)?;
+    let status = session_status(&details);
+    anyhow::ensure!(
+        matches!(status, "complete" | "stored"),
+        "write-back failed (status: {status})"
+    );
+    Ok(details)
 }
 
 /// Inspect a write-back session envelope for a terminal failure. On
@@ -1262,15 +1365,6 @@ fn check_writeback_session(value: &Value) -> Result<()> {
         .context("the File Share's bound file changed since the version you supplied"));
     }
     anyhow::bail!("write-back failed ({status}): {message}");
-}
-
-/// Resolve the raw bearer token for the multipart write-back paths (which need
-/// a token string + api base, not an `ApiClient`).
-fn resolve_token(ctx: &CommandContext<'_>) -> Result<String> {
-    let resolved =
-        fastio_cli::auth::token::resolve_token(ctx.flag_token, ctx.profile_name, ctx.config_dir)
-            .context("failed to resolve token")?;
-    resolved.ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))
 }
 
 // ─── WebSocket token ────────────────────────────────────────────────────────
@@ -1986,10 +2080,177 @@ mod tests {
     #[test]
     fn writeback_status_reads_session_and_top_level() {
         assert_eq!(
-            writeback_status(&json!({"session": {"status": "complete"}})),
+            session_status(&json!({"session": {"status": "complete"}})),
             "complete"
         );
-        assert_eq!(writeback_status(&json!({"status": "stored"})), "stored");
-        assert_eq!(writeback_status(&json!({})), "");
+        assert_eq!(session_status(&json!({"status": "stored"})), "stored");
+        assert_eq!(session_status(&json!({})), "");
+    }
+
+    #[tokio::test]
+    async fn a_small_write_back_without_an_answer_is_reported_as_unknown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base = format!("http://{}", listener.local_addr().expect("local addr"));
+        let sends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&sends);
+        tokio::spawn(async move {
+            // Take the request, then drop the connection unanswered.
+            while let Ok((mut sock, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut [0u8; 1024]).await;
+            }
+        });
+        let path = std::env::temp_dir().join(format!("fastio-fs-unknown-{}", std::process::id()));
+        std::fs::write(&path, b"data").expect("write scratch file");
+        let output = fastio_cli::output::OutputConfig {
+            format: fastio_cli::output::OutputFormat::Json,
+            fields: None,
+            no_color: true,
+            quiet: true,
+            detail: None,
+            page_flags: Vec::new(),
+        };
+        let ctx = CommandContext {
+            output: &output,
+            profile_name: "default",
+            api_base: &base,
+            flag_token: Some("tok"),
+            config_dir: Path::new("/nonexistent"),
+        };
+        let mut client = UploadClient::from_client(&ctx, ctx.build_client().expect("client"));
+        let result =
+            single_shot_writeback(&mut client, "FS1", "node1", "a", &path, None, None).await;
+        let _ = std::fs::remove_file(&path);
+        let msg = format!("{:#}", result.expect_err("no answer"));
+        assert!(msg.contains("outcome unknown"), "{msg}");
+        assert!(msg.contains("check the File Share's versions"), "{msg}");
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    use crate::commands::upload::tests::{
+        Scratch, context, count, ok, quiet_output, refusal, routed_server,
+    };
+
+    #[tokio::test]
+    async fn a_small_write_back_without_any_id_is_an_unknown_outcome() {
+        let dir = Scratch::new("fsnoid");
+        let (base, _log) =
+            routed_server(|_| ok(r#"{"result":true,"session":{"id":"","status":"ready"}}"#)).await;
+        let output = quiet_output();
+        let ctx = context(&output, &base, Some("tok"), &dir.0);
+        let mut client = UploadClient::from_client(&ctx, ctx.build_client().expect("client"));
+        let path = dir.file("a.txt", 3);
+        let err = single_shot_writeback(&mut client, "FS1", "node1", "a", &path, None, None)
+            .await
+            .expect_err("nothing shows that the version is stored");
+        assert!(format!("{err:#}").contains("outcome unknown"), "{err:#}");
+    }
+
+    /// Write-back chunks grow with the owner's chunk-count limit, and keep
+    /// their usual size when the limits are not readable.
+    #[tokio::test]
+    async fn write_back_chunks_fit_the_limits_of_the_owning_workspace() {
+        const MIB: u64 = 1024 * 1024;
+        let dir = Scratch::new("fsplan");
+        let output = quiet_output();
+        let member = json!({"fileshare": {"workspace_id": "42", "file": {"id": "node1"}}});
+        let recipient = json!({"fileshare": {"can_manage": false, "file": {"id": "node1"}}});
+
+        let (base, log) = routed_server(|_| {
+            ok(
+                r#"{"result":true,"limits":{"chunk_size":262144000,"size":107374182400,"chunks":1000}}"#,
+            )
+        })
+        .await;
+        let ctx = context(&output, &base, Some("tok"), &dir.0);
+        let client = ctx.build_client().expect("client");
+        let large = 9 * 1024 * MIB;
+        let plan = writeback_chunk_plan(&client, &member, "node1", large)
+            .await
+            .expect("fits");
+        assert!(large.div_ceil(plan.chunk_size as u64) <= 1000);
+        assert_eq!(count(&log, "action=update"), 1);
+        assert_eq!(count(&log, "instance_id=42"), 1);
+        assert_eq!(count(&log, "file_id=node1"), 1);
+        let plan = writeback_chunk_plan(&client, &member, "node1", 50 * MIB)
+            .await
+            .expect("fits");
+        assert_eq!(plan.chunk_size, WRITEBACK_CHUNK_SIZE);
+        writeback_chunk_plan(&client, &member, "node1", 101 * 1024 * MIB)
+            .await
+            .expect_err("larger than the owner's plan allows");
+
+        let (base, log) = routed_server(|_| refusal(403, 1)).await;
+        let ctx = context(&output, &base, Some("tok"), &dir.0);
+        let client = ctx.build_client().expect("client");
+        for details in [&member, &recipient] {
+            let plan = writeback_chunk_plan(&client, details, "node1", large)
+                .await
+                .expect("unknown limits refuse nothing");
+            assert_eq!(plan.chunk_size, WRITEBACK_CHUNK_SIZE);
+        }
+        assert_eq!(count(&log, "/upload/limits/"), 1, "only for a known target");
+    }
+
+    /// A conflict seen while recovering from a lost answer is reported as one.
+    #[tokio::test]
+    async fn a_conflict_seen_after_a_lost_completion_is_a_version_conflict() {
+        let dir = Scratch::new("fsconflict");
+        let (base, log) = routed_server(|r| {
+            if r.line.contains("/details/") {
+                ok(
+                    r#"{"result":true,"session":{"status":"assembly_failed","status_message":"CONFLICT_VERSION_MISMATCH:v9"}}"#,
+                )
+            } else if r.line.contains("/complete/") {
+                Some((504, "<html></html>".to_owned()))
+            } else {
+                ok(r#"{"result":true,"id":"sess"}"#)
+            }
+        })
+        .await;
+        let output = quiet_output();
+        let ctx = context(&output, &base, Some("tok"), &dir.0);
+        let mut client = UploadClient::from_client(&ctx, ctx.build_client().expect("client"));
+        let path = dir.file("a.bin", 100);
+        let plan = ChunkPlan { chunk_size: 64 };
+        let err = chunked_writeback(
+            &mut client,
+            "FS1",
+            "node1",
+            "a.bin",
+            &path,
+            100,
+            plan,
+            None,
+            None,
+        )
+        .await
+        .expect_err("the version changed");
+        assert!(
+            matches!(
+                err.downcast_ref::<CliError>(),
+                Some(CliError::VersionConflict { current_version }) if current_version == "v9"
+            ),
+            "{err:#}"
+        );
+        assert_eq!(count(&log, "/details/"), 1, "no second read");
+    }
+
+    #[tokio::test]
+    async fn a_write_back_is_sent_in_chunks_of_the_planned_size() {
+        let dir = Scratch::new("fschunks");
+        let (base, log) = routed_server(|_| ok(r#"{"result":true}"#)).await;
+        let output = quiet_output();
+        let ctx = context(&output, &base, Some("tok"), &dir.0);
+        let mut client = UploadClient::from_client(&ctx, ctx.build_client().expect("client"));
+        let mut file = std::fs::File::open(dir.file("a.bin", 100)).expect("open");
+        let plan = ChunkPlan { chunk_size: 40 };
+        send_writeback_chunks(&mut client, &mut file, 100, "sess", plan, None)
+            .await
+            .expect("sent");
+        assert_eq!(count(&log, "size=40"), 2);
+        assert_eq!(count(&log, "order=3&size=20"), 1);
     }
 }

@@ -59,6 +59,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
+use fastio_cli::output::json;
+
 use super::destination::read_private_file;
 use super::watch_verify::{self, SECRET_PREFIX, SigningKey};
 
@@ -624,7 +626,7 @@ async fn accept(shared: &Shared, req: Request<Incoming>) -> Result<Answer, Refus
         Some(value) => value,
         None => parse_json(&body)?,
     };
-    let line = escape_line_separators(&value.to_string());
+    let line = json::to_line(&value);
 
     let (ack_tx, ack_rx) = oneshot::channel();
     let written = shared.writer.send((line, ack_tx)).await.is_ok() && ack_rx.await == Ok(true);
@@ -670,7 +672,7 @@ fn verification_echo(shared: &Shared, value: &serde_json::Value) -> Option<Answe
     // writer has room, and a skipped line's note is written off this task.
     let queued = shared.writer.capacity() > 0 && {
         let (ack, _) = oneshot::channel();
-        let line = escape_line_separators(&value.to_string());
+        let line = json::to_line(value);
         shared.writer.try_send((line, ack)).is_ok()
     };
     if !queued {
@@ -751,23 +753,6 @@ fn printable_method(method: &Method) -> String {
         .filter(char::is_ascii_graphic)
         .take(16)
         .collect()
-}
-
-/// Escape U+0085, U+2028 and U+2029, which some line-splitting readers treat
-/// as line breaks. In serialised JSON they can only occur inside strings,
-/// where the `\uXXXX` form means the same thing, so the line stays valid
-/// JSON with the same value.
-fn escape_line_separators(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    for c in line.chars() {
-        match c {
-            '\u{0085}' => out.push_str("\\u0085"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 // ─── Dedupe ──────────────────────────────────────────────────────────────────
@@ -1182,25 +1167,6 @@ mod tests {
         let (result, out) = h.finish().await;
         result.unwrap();
         assert_eq!(out, format!("{}\n", r#"{"eventId":"wytrail"}"#));
-    }
-
-    #[test]
-    fn line_separators_are_escaped_and_the_value_is_unchanged() {
-        let value = serde_json::json!({"name": "a\u{2028}b\u{2029}c\u{0085}d", "n": 1});
-        let line = escape_line_separators(&value.to_string());
-        assert!(
-            !line.contains(['\u{2028}', '\u{2029}', '\u{0085}']),
-            "{line}"
-        );
-        assert!(line.contains("\\u2028") && line.contains("\\u2029") && line.contains("\\u0085"));
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-            value
-        );
-        assert_eq!(
-            escape_line_separators("{\"a\":\"plain\"}"),
-            "{\"a\":\"plain\"}"
-        );
     }
 
     #[test]
