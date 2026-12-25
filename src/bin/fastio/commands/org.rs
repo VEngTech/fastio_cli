@@ -278,7 +278,7 @@ pub enum OrgMembersCommand {
         /// Email address to invite.
         email: String,
         /// Role (admin, member).
-        role: Option<String>,
+        role: String,
     },
     /// Remove a member.
     Remove {
@@ -693,8 +693,9 @@ async fn billing(cmd: &BillingCommand, ctx: &CommandContext<'_>) -> Result<()> {
             anyhow::ensure!(
                 *yes,
                 "cancelling schedules the subscription to end at the close of the current \
-                 billing period. Re-run with --yes to confirm (use `org billing reactivate` \
-                 to reverse it before it executes)."
+                 billing period; a past-due subscription ends immediately and cannot be \
+                 reactivated. Re-run with --yes to confirm (use `org billing reactivate` to \
+                 reverse a scheduled cancellation before it executes)."
             );
             let mut value = api::org::billing_cancel(&client, org_id)
                 .await
@@ -728,14 +729,11 @@ async fn billing(cmd: &BillingCommand, ctx: &CommandContext<'_>) -> Result<()> {
             let mut value = api::org::billing_create(&client, org_id, plan_id.as_deref())
                 .await
                 .context("failed to subscribe to plan")?;
-            // Strip the one-time `setup_intent.client_secret` and the noisy
-            // `public_key` BEFORE rendering: the user completes payment via the
-            // hosted onboarding URL surfaced in the follow-up, never by handling
-            // the raw secret. The onboarding follow-up keys off the still-present
-            // `setup_intent`/`is_active` fields, so it is computed afterward.
-            billing_format::sanitize_subscribe(&mut value);
+            let due = api::org::sanitize_subscribe_response(&mut value);
             ctx.output.render(&value)?;
-            print_subscribe_followup(ctx, &value);
+            if let Some(due) = due.filter(|_| !ctx.output.quiet) {
+                eprintln!("{}", due.notice());
+            }
         }
         BillingCommand::Invoices {
             org_id,
@@ -766,25 +764,6 @@ fn print_credit_cost_legend(ctx: &CommandContext<'_>) {
         "credit costs: storage 100/GB · bandwidth 212/GB · AI tokens 1/100 · \
          doc ingestion 10/page · video 5/sec · image 5/image · conversions 25/each"
     );
-}
-
-/// After a successful subscribe, surface the hosted onboarding URL so the user
-/// can complete payment. `setup_intent.client_secret` / `public_key` are
-/// sensitive and are NOT printed here (only the public onboarding URL is).
-fn print_subscribe_followup(ctx: &CommandContext<'_>, value: &serde_json::Value) {
-    if ctx.output.quiet {
-        return;
-    }
-    // Only emit the follow-up when the server returned a setup_intent (a NEW,
-    // not-yet-active subscription that still needs a payment method).
-    let needs_payment = value.get("setup_intent").is_some_and(|si| !si.is_null())
-        && value.get("is_active").and_then(serde_json::Value::as_bool) != Some(true);
-    if needs_payment {
-        eprintln!(
-            "Subscription created — complete payment to activate it: \
-             https://go.fast.io/onboarding"
-        );
-    }
 }
 
 /// Billing-only domain formatting.
@@ -888,24 +867,6 @@ mod billing_format {
                         format_cents_field(obj, key);
                     }
                 }
-            }
-        }
-    }
-
-    /// Sanitize a `billing subscribe` (POST) response BEFORE it is rendered.
-    ///
-    /// The 201 create response carries `setup_intent.client_secret`
-    /// (a real one-time secret) and a top-level `public_key`. Neither must be
-    /// echoed to the terminal: the user completes payment via the hosted
-    /// onboarding URL, not by handling the raw secret, and `public_key` without
-    /// the secret is useless noise. This removes BOTH while keeping the rest of
-    /// the response (including `setup_intent.id` / `setup_intent.status`) so the
-    /// follow-up can still detect whether payment is needed.
-    pub(super) fn sanitize_subscribe(value: &mut Value) {
-        if let Some(obj) = value.as_object_mut() {
-            obj.remove("public_key");
-            if let Some(si) = obj.get_mut("setup_intent").and_then(Value::as_object_mut) {
-                si.remove("client_secret");
             }
         }
     }
@@ -1039,39 +1000,6 @@ mod billing_format {
             // Non-timestamp nested fields untouched.
             assert_eq!(v["subscription"]["id"], "sub_1");
         }
-
-        #[test]
-        fn sanitize_subscribe_removes_client_secret_and_public_key() {
-            // The 201 subscribe response carries a real
-            // client_secret + public_key that must NEVER reach the rendered
-            // output, while setup_intent.id/status are retained.
-            let mut v = json!({
-                "result": true,
-                "setup_intent": {
-                    "id": "seti_1",
-                    "client_secret": "seti_1_secret_LIVE",
-                    "status": "requires_payment_method"
-                },
-                "is_active": false,
-                "public_key": "pk_live_should_never_log"
-            });
-            sanitize_subscribe(&mut v);
-            let rendered = v.to_string();
-            assert!(
-                !rendered.contains("seti_1_secret_LIVE"),
-                "client_secret leaked: {rendered}"
-            );
-            assert!(
-                !rendered.contains("pk_live_should_never_log"),
-                "public_key leaked: {rendered}"
-            );
-            assert!(v["setup_intent"].get("client_secret").is_none());
-            assert!(v.get("public_key").is_none());
-            // The non-sensitive fields are retained.
-            assert_eq!(v["setup_intent"]["id"], "seti_1");
-            assert_eq!(v["setup_intent"]["status"], "requires_payment_method");
-            assert_eq!(v["result"], true);
-        }
     }
 }
 
@@ -1098,10 +1026,8 @@ async fn members(cmd: &OrgMembersCommand, ctx: &CommandContext<'_>) -> Result<()
         } => {
             validate_org_id(org_id)?;
             validate_email_or_user_id(email)?;
-            if let Some(r) = role {
-                validate_role(r)?;
-            }
-            let value = api::org::invite_org_member(&client, org_id, email, role.as_deref())
+            validate_role(role)?;
+            let value = api::org::invite_org_member(&client, org_id, email, role)
                 .await
                 .context("failed to invite member")?;
             ctx.output.render(&value)?;
@@ -1379,6 +1305,11 @@ async fn list_shares(
         .await
         .context("failed to list shares")?;
     ctx.output.render(&value)?;
+    if !ctx.output.quiet
+        && let Some(notice) = api::org::unknown_org_notice(&value)
+    {
+        eprintln!("Note: {notice}.");
+    }
     Ok(())
 }
 

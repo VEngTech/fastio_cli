@@ -620,15 +620,13 @@ fn logout(ctx: &CommandContext<'_>) -> Result<()> {
 /// state. The rendered `server_signout_completed` field reports which path was
 /// taken.
 ///
-/// All three of those clears are gated on the ACTIVE PROFILE ITSELF owning the
-/// credential at fault — the expiry arm on the profile holding the expired
-/// access token, the two server arms on the profile holding the exact bearer
-/// the server rejected — and the server arms additionally on the request having
-/// gone to that profile's own API base. A `--token`/env bearer stays fatal (the
-/// stored credentials were never what the server rejected), and so does
-/// resolution's fallback from a credential-less named profile to `default`:
-/// clearing there would destroy the innocent profile and leave the credential
-/// actually at fault on disk.
+/// The profile's credentials are revoked and cleared ONLY when that profile
+/// supplied the bearer. With a `--token` / env bearer the server call is still
+/// made, but the stored credentials are left alone and the output says so. The
+/// two refusal arms additionally require the request to have gone to the
+/// profile's own API base.
+///
+/// A profile with no usable credential signs out locally without a server call.
 async fn signout(config: &Config, ctx: &CommandContext<'_>) -> Result<()> {
     let env_token = std::env::var("FASTIO_TOKEN").ok();
     let env_key = std::env::var("FASTIO_API_KEY").ok();
@@ -649,66 +647,42 @@ async fn signout_with_env(
     env_token: Option<&str>,
     env_key: Option<&str>,
 ) -> Result<()> {
+    let SignOutTarget {
+        bearer,
+        login,
+        from_profile: profile_supplied_bearer,
+    } = sign_out_target(ctx, env_token, env_key)?;
     // A stored token that is already expired client-side can never reach the
     // server (resolution refuses to send it) — the sign-out intent is still
     // satisfiable locally, so clear the profile instead of wedging it. The
     // `Auth` variant only ever originates from stored-profile expiry (flag
     // and env bearers return earlier in the precedence chain).
-    let resolved = match token::resolve_token_with_env(
-        ctx.flag_token,
-        env_token,
-        env_key,
-        ctx.profile_name,
-        ctx.config_dir,
-    ) {
+    let resolved = match bearer {
         Ok(r) => r,
-        Err(CliError::Auth(msg)) => {
-            let creds_file =
-                CredentialsFile::load(ctx.config_dir).context("failed to load credentials")?;
-            // The same ownership invariant the server-refusal arms below carry,
-            // and for a stronger reason: this path also REVOKES the profile's
-            // refresh token, which nothing can undo. Mere presence of the named
-            // profile is not ownership — a metadata-only entry is fallen
-            // THROUGH by resolution, so the expired token the error names can
-            // belong to `default` instead. Only an access token of this
-            // profile's own can have produced this error, so only that clears.
-            let profile_holds_the_expired_token = creds_file
-                .get(ctx.profile_name)
-                .is_some_and(|s| s.expose_token().is_some());
-            if !profile_holds_the_expired_token {
-                return Err(CliError::Auth(msg)).context("failed to resolve token");
-            }
+        Err(CliError::Auth(_)) => {
             // The ACCESS token lapsed, which is precisely when the refresh token
             // matters most: it is the long-lived half and it is still live.
             // Revocation is unauthenticated, so an expired bearer cannot block
             // it — this path must revoke too, or the expiry case silently keeps
             // a decade-valid credential alive.
-            let refresh_revoked = revoke_stored_refresh_token(ctx).await;
-            return clear_and_render(ctx, false, refresh_revoked, None);
+            let refresh_revoked = revoke_refresh_token(ctx, login.as_ref()).await;
+            return clear_and_render(ctx, login.as_ref(), false, refresh_revoked, None);
         }
         Err(e) => return Err(e).context("failed to resolve token"),
     };
-    let t = resolved
-        .ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))?;
-
-    // Provenance for the best-effort local clear below, which removes THIS
-    // profile's stored credentials and must therefore only fire when THIS
-    // profile is what supplied the bearer the server rejected.
-    //
-    // `bearer_from_store` rules out a `--token` / env bearer but not
-    // resolution's fallback from a credential-less named profile to `default`:
-    // under `--profile x` the bearer sent can be `default`'s, so a refusal
-    // would wipe the innocent profile `x` and leave the rejected credential in
-    // place. The conjunct `auth status` already uses settles it — the profile
-    // must itself hold the token or key that went out.
-    let profile_supplied_bearer = {
-        let creds_file =
-            CredentialsFile::load(ctx.config_dir).context("failed to load credentials")?;
-        stored_scopes_describe_bearer(
-            bearer_from_store(ctx.flag_token, env_token, env_key),
-            Some(t.as_str()),
-            creds_file.get(ctx.profile_name),
-        )
+    let Some(t) = resolved else {
+        let refresh_revoked = revoke_refresh_token(ctx, login.as_ref()).await;
+        return clear_and_render(
+            ctx,
+            login.as_ref(),
+            false,
+            refresh_revoked,
+            Some(&format!(
+                "warning: profile \"{}\" had no usable credentials, so there was no server-side \
+                 session to sign out of",
+                ctx.profile_name
+            )),
+        );
     };
 
     let client = ApiClient::new(ctx.api_base, Some(t)).context("failed to create API client")?;
@@ -730,11 +704,19 @@ async fn signout_with_env(
     // half leaves a signed-out profile with a long-lived refresh token alive
     // (the doc's own example expires ten years out).
     //
+    // The order matters for a browser login: sign-out does not end an OAuth
+    // grant, and refuses one with narrow scopes. Revoking first ends the login
+    // whatever its scopes, and the sign-out then answers that it is revoked.
+    //
     // Per RFC 7009 the endpoint always answers success and is unauthenticated,
     // so there is nothing to learn from the result and nothing to gate on it —
     // a failure here must NOT block the sign-out that follows (the published
     // API docs: clear local storage regardless of the response).
-    let refresh_revoked = revoke_stored_refresh_token(ctx).await;
+    let refresh_revoked = if profile_supplied_bearer {
+        revoke_refresh_token(ctx, login.as_ref()).await
+    } else {
+        None
+    };
 
     // A read-only credential is REFUSED (403) rather than found dead, and the
     // recovery differs enough to be worth its own sentence — so the warning
@@ -742,6 +724,14 @@ async fn signout_with_env(
     let mut local_only_warning: Option<String> = None;
     let server_signout_completed = match api::auth::sign_out(&client).await {
         Ok(_) => true,
+        // The revocation above ended this login, so there is none left to end.
+        Err(ref err)
+            if refresh_revoked == Some(true)
+                && dead_session_401(err)
+                && config.api_base(None, Some(ctx.profile_name)) == ctx.api_base =>
+        {
+            true
+        }
         Err(ref err)
             if (dead_session_401(err) || read_only_signout_refusal(err))
                 && profile_supplied_bearer
@@ -755,11 +745,70 @@ async fn signout_with_env(
         Err(e) => return Err(e).context("sign-out failed"),
     };
 
+    if !profile_supplied_bearer {
+        ctx.output.render(&json!({
+            "status": "signed_out",
+            "server_signout_completed": server_signout_completed,
+            "stored_credentials_cleared": false,
+            "message": stored_credentials_kept(ctx.profile_name),
+        }))?;
+        return Ok(());
+    }
+
     clear_and_render(
         ctx,
+        login.as_ref(),
         server_signout_completed,
         refresh_revoked,
         local_only_warning.as_deref(),
+    )
+}
+
+/// What a sign-out acts on.
+struct SignOutTarget {
+    /// The bearer to send, as [`token::resolve_token_with_env`] resolves it.
+    bearer: Result<Option<String>, CliError>,
+    /// The login the profile held. Only this one is revoked and removed, not
+    /// one that replaces it during the requests.
+    login: Option<StoredCredentials>,
+    /// Whether `bearer` is the credential of `login`.
+    from_profile: bool,
+}
+
+/// Resolve the bearer, its origin and the profile's login from one read of the
+/// credentials file. With two reads, a renewal in between would make the
+/// profile's own bearer look like someone else's.
+fn sign_out_target(
+    ctx: &CommandContext<'_>,
+    env_token: Option<&str>,
+    env_key: Option<&str>,
+) -> Result<SignOutTarget> {
+    let file = CredentialsFile::load(ctx.config_dir).context("failed to load credentials")?;
+    let from_profile = bearer_from_store(ctx.flag_token, env_token, env_key);
+    let bearer = if from_profile {
+        token::resolve_from_profile(&file, ctx.profile_name)
+    } else {
+        token::resolve_token_with_env(
+            ctx.flag_token,
+            env_token,
+            env_key,
+            ctx.profile_name,
+            ctx.config_dir,
+        )
+    };
+    Ok(SignOutTarget {
+        bearer,
+        login: file.get(ctx.profile_name).cloned(),
+        from_profile,
+    })
+}
+
+/// The output message for an operation that ran with a credential the profile
+/// did not supply.
+fn stored_credentials_kept(profile: &str) -> String {
+    format!(
+        "The credential used did not come from profile \"{profile}\", so that profile's stored \
+         credentials were not changed."
     )
 }
 
@@ -791,17 +840,18 @@ fn read_only_signout_warning(err: &CliError) -> String {
     warning
 }
 
-/// Revoke this profile's stored OAuth refresh token, best-effort.
+/// Revoke the OAuth refresh token of `login`, best-effort.
 ///
-/// Returns `None` when the profile has no refresh token (an API-key or
+/// Returns `None` when it has no refresh token (an API-key or
 /// password profile — nothing to revoke), `Some(true)` on a completed call and
 /// `Some(false)` when the call itself failed. The caller must NOT gate sign-out
 /// on the result: RFC 7009 makes the response uninformative by design, and a
 /// network failure here is no reason to leave the user signed in locally.
-async fn revoke_stored_refresh_token(ctx: &CommandContext<'_>) -> Option<bool> {
-    let creds_file = CredentialsFile::load(ctx.config_dir).ok()?;
-    let creds = creds_file.get(ctx.profile_name)?;
-    let refresh = creds.expose_refresh_token()?.to_owned();
+async fn revoke_refresh_token(
+    ctx: &CommandContext<'_>,
+    login: Option<&StoredCredentials>,
+) -> Option<bool> {
+    let refresh = login?.expose_refresh_token()?;
     if refresh.trim().is_empty() {
         return None;
     }
@@ -809,27 +859,24 @@ async fn revoke_stored_refresh_token(ctx: &CommandContext<'_>) -> Option<bool> {
     // bearer one, so a dead access token cannot stop the revocation.
     let client = ApiClient::new(ctx.api_base, None).ok()?;
     Some(
-        api::auth::oauth_revoke_token(&client, &refresh)
+        api::auth::oauth_revoke_token(&client, refresh)
             .await
             .is_ok(),
     )
 }
 
-/// Shared tail of the `signout` paths: drop the profile's stored credentials
-/// and render the outcome. `server_signout_completed: false` means local
+/// Shared tail of the `signout` paths: drop `login` from the profile, unless
+/// another login replaced it, and render the outcome. `server_signout_completed: false` means local
 /// credentials were cleared without a completed server-side sign-out (the
 /// credential was already dead or expired); a stderr warning says so.
 fn clear_and_render(
     ctx: &CommandContext<'_>,
+    login: Option<&StoredCredentials>,
     server_signout_completed: bool,
     refresh_revoked: Option<bool>,
     local_only_warning: Option<&str>,
 ) -> Result<()> {
-    let mut creds_file =
-        CredentialsFile::load(ctx.config_dir).context("failed to load credentials")?;
-    creds_file
-        .remove(ctx.profile_name, ctx.config_dir)
-        .context("failed to clear credentials")?;
+    let replaced = clear_login(ctx, login)?;
 
     if !server_signout_completed {
         // A caller-supplied line REPLACES the default: the default names the
@@ -849,7 +896,8 @@ fn clear_and_render(
     if refresh_revoked == Some(false) {
         eprintln!(
             "warning: the OAuth refresh token could not be revoked server-side; local \
-             credentials were still cleared. Revoke the session from `fastio auth oauth-sessions`."
+             credentials were still cleared. Sign in again, find the session with \
+             `fastio auth oauth list` and revoke it with `fastio auth oauth revoke <session_id>`."
         );
     }
 
@@ -863,8 +911,33 @@ fn clear_and_render(
     if let Some(revoked) = refresh_revoked {
         value["oauth_refresh_revoked"] = json!(revoked);
     }
+    if replaced {
+        value["stored_credentials_cleared"] = json!(false);
+        value["message"] = json!(newer_login_kept(ctx.profile_name));
+    }
     ctx.output.render(&value)?;
     Ok(())
+}
+
+/// Remove `login` from the profile. Returns whether the profile holds another
+/// login instead, which is kept.
+fn clear_login(ctx: &CommandContext<'_>, login: Option<&StoredCredentials>) -> Result<bool> {
+    if let Some(login) = login
+        && CredentialsFile::remove_login(ctx.config_dir, ctx.profile_name, login)
+            .context("failed to clear credentials")?
+    {
+        return Ok(false);
+    }
+    let file = CredentialsFile::load(ctx.config_dir).context("failed to load credentials")?;
+    Ok(file.get(ctx.profile_name).is_some())
+}
+
+/// The output message when the profile got another login during a sign-out.
+fn newer_login_kept(profile: &str) -> String {
+    format!(
+        "Profile \"{profile}\" was signed in again meanwhile, so its new stored credentials were \
+         kept."
+    )
 }
 
 /// Map a `check_token` failure to the `reason` (and optional `message`) that
@@ -886,7 +959,7 @@ fn status_reason(err: &CliError) -> (&'static str, Option<&'static str>) {
         CliError::Api(api) if api.code == 10_587 => (
             "account_not_validated",
             Some(
-                "Account email has not been verified. Run `fastio auth verify` to resend the verification email.",
+                "Account email has not been verified. Run `fastio auth verify --email <your-email>` to resend the verification email.",
             ),
         ),
         CliError::Api(api) if api.code == 10_175 => (
@@ -907,10 +980,12 @@ fn status_reason(err: &CliError) -> (&'static str, Option<&'static str>) {
 ///   (HTTP 200), deleted it, called again: `401` / `10011`.
 /// - `10001` — a malformed / unparseable bearer (garbage token), measured
 ///   earlier the same way.
+/// - `189723` — the browser login behind the token was revoked. The API
+///   documents it as final: sign in again, do not retry.
 ///
-/// Both mean "there is no live credential here", which is the only justification
+/// All mean "there is no live credential here", which is the only justification
 /// for destroying local state.
-const DEAD_BEARER_CODES: &[u32] = &[10_001, 10_011];
+const DEAD_BEARER_CODES: &[u32] = &[10_001, 10_011, 189_723];
 
 /// True when the API proved the bearer itself is dead — the gate on `signout`'s
 /// destructive local clear.
@@ -994,25 +1069,16 @@ fn bearer_from_store(
 /// Does the profile's stored grant describe the credential `auth status`
 /// actually reported on?
 ///
-/// [`bearer_from_store`] rules out a `--token` / env bearer, but two cases
-/// survive it and both would attribute one credential's authority to another:
-///
-/// - **Profile fallback.** `--profile x` where `x` holds metadata but no usable
-///   token falls back to the DEFAULT profile's token
-///   ([`token::resolve_token`]), while `status` reads profile `x`. Reporting
-///   `x`'s scopes next to the default profile's bearer describes a credential
-///   that was never used.
-/// - **No bearer at all.** With nothing to resolve, the payload is
-///   `authenticated: false`; a `scopes` key there claims a grant for a
-///   credential the command could not even find.
+/// [`bearer_from_store`] rules out a `--token` / env bearer. With nothing to
+/// resolve at all, the payload is `authenticated: false`, and a `scopes` key
+/// there would claim a grant for a credential the command could not find.
 ///
 /// So the grant is reported only when the profile itself supplied the bearer —
 /// and that is decided by IDENTITY, not by presence. "The profile holds some
 /// credential" is a weaker claim than "the profile holds THIS one": between
-/// resolution and this check another invocation can write a credential into a
-/// profile that was empty when the bearer was chosen, and a presence test would
-/// then attribute the fallback bearer to it. Comparing the resolved bearer
-/// against the record's own values closes that window.
+/// resolution and this check another invocation can replace the profile's
+/// credential. Comparing the resolved bearer against the record's own values
+/// closes that window.
 fn stored_scopes_describe_bearer(
     from_store: bool,
     resolved: Option<&str>,
@@ -1025,28 +1091,73 @@ fn stored_scopes_describe_bearer(
 }
 
 /// Invalidate every login session for the user (sign out everywhere), then
-/// clear local credentials for the active profile.
+/// clear the active profile's credentials if that profile supplied the bearer.
 async fn invalidate_all(ctx: &CommandContext<'_>) -> Result<()> {
-    let resolved = token::resolve_token(ctx.flag_token, ctx.profile_name, ctx.config_dir)
-        .context("failed to resolve token")?;
-    let t = resolved
-        .ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))?;
+    let env_token = std::env::var("FASTIO_TOKEN").ok();
+    let env_key = std::env::var("FASTIO_API_KEY").ok();
+    let mut target = sign_out_target(ctx, env_token.as_deref(), env_key.as_deref())?;
+    // Only this login is renewed and ended. Another account may sign in to the
+    // profile meanwhile.
+    if target.from_profile
+        && let Some(login) = &target.login
+        && login.api_key.is_none()
+        && login.token.is_some()
+        && let Some(refresh_token) = &login.refresh_token
+    {
+        let renewal = token::renew_login(
+            ctx.api_base,
+            ctx.profile_name,
+            ctx.config_dir,
+            refresh_token,
+        )
+        .await
+        .context("failed to renew the stored login")?;
+        match renewal {
+            token::LoginRenewal::Current { token, .. } => {
+                target.bearer = Ok(Some(
+                    secrecy::ExposeSecret::expose_secret(&token).to_owned(),
+                ));
+            }
+            token::LoginRenewal::Replaced => anyhow::bail!(
+                "profile \"{}\" was signed out or signed in again meanwhile, so no session was \
+                 ended. Run the command again to end the sessions of the login it holds now.",
+                ctx.profile_name
+            ),
+            // The stored token is used as it is: it may not have expired yet.
+            _ => {}
+        }
+    }
+    let t = target
+        .bearer
+        .context("failed to resolve token")?
+        .ok_or_else(|| anyhow::anyhow!(token::missing_credentials(ctx.profile_name)))?;
     let client = ApiClient::new(ctx.api_base, Some(t)).context("failed to create API client")?;
 
     api::auth::invalidate_all(&client)
         .await
         .context("session invalidation failed")?;
 
-    let mut creds_file =
-        CredentialsFile::load(ctx.config_dir).context("failed to load credentials")?;
-    creds_file
-        .remove(ctx.profile_name, ctx.config_dir)
-        .context("failed to clear credentials")?;
-
-    let value = json!({
+    let mut value = json!({
         "status": "all_sessions_invalidated",
         "profile": ctx.profile_name,
+        "still_valid": "API keys and the logins of connected apps, including `fastio` on other \
+                        computers. End those with `fastio auth api-key delete` and `fastio auth \
+                        oauth revoke-all`.",
     });
+    if target.from_profile {
+        // The call above does not reach this browser sign-in, which would stay
+        // valid on the server after its only copy is removed here.
+        if let Some(revoked) = revoke_refresh_token(ctx, target.login.as_ref()).await {
+            value["refresh_token_revoked"] = json!(revoked);
+        }
+        if clear_login(ctx, target.login.as_ref())? {
+            value["stored_credentials_cleared"] = json!(false);
+            value["message"] = json!(newer_login_kept(ctx.profile_name));
+        }
+    } else {
+        value["stored_credentials_cleared"] = json!(false);
+        value["message"] = json!(stored_credentials_kept(ctx.profile_name));
+    }
     ctx.output.render(&value)?;
     Ok(())
 }
@@ -1260,9 +1371,10 @@ async fn verify(ctx: &CommandContext<'_>, email: &str, code: Option<&str>) -> Re
 async fn two_fa(cmd: &TwoFaCommand, ctx: &CommandContext<'_>) -> Result<()> {
     let resolved = token::resolve_token(ctx.flag_token, ctx.profile_name, ctx.config_dir)
         .context("failed to resolve token")?;
-    let t = resolved
-        .ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))?;
-    let client = ApiClient::new(ctx.api_base, Some(t)).context("failed to create API client")?;
+    let t =
+        resolved.ok_or_else(|| anyhow::anyhow!(token::missing_credentials(ctx.profile_name)))?;
+    let client =
+        ApiClient::new(ctx.api_base, Some(t.clone())).context("failed to create API client")?;
 
     match cmd {
         TwoFaCommand::Setup { channel } => {
@@ -1284,26 +1396,27 @@ async fn two_fa(cmd: &TwoFaCommand, ctx: &CommandContext<'_>) -> Result<()> {
                 .await
                 .context("2FA verification failed")?;
 
-            // Update stored token with the full-scope one
-            let now = chrono::Utc::now().timestamp();
-            let mut creds_file =
-                CredentialsFile::load(ctx.config_dir).context("failed to load credentials")?;
-            if let Some(existing) = creds_file.get(ctx.profile_name).cloned() {
-                let updated = StoredCredentials {
-                    token: Some(SecretString::from(result.auth_token)),
-                    expires_at: Some(now + result.expires_in),
-                    ..existing
-                };
-                creds_file
-                    .set(ctx.profile_name, updated, ctx.config_dir)
-                    .context("failed to save credentials")?;
-            }
+            let expires_in = result.expires_in;
+            let saved = save_verified_session(
+                ctx,
+                !super::credential_given(ctx.flag_token),
+                &t,
+                result.auth_token,
+                expires_in,
+            )?;
 
-            let value = json!({
+            let mut value = json!({
                 "status": "authenticated",
                 "message": "2FA verification successful",
-                "expires_in": result.expires_in,
+                "expires_in": expires_in,
             });
+            if !saved {
+                value["session_saved"] = json!(false);
+                value["message"] = json!(format!(
+                    "2FA verification successful, but the new session was not saved. {}",
+                    stored_credentials_kept(ctx.profile_name)
+                ));
+            }
             ctx.output.render(&value)?;
         }
         TwoFaCommand::Disable { token: tfa_token } => {
@@ -1344,12 +1457,37 @@ async fn two_fa(cmd: &TwoFaCommand, ctx: &CommandContext<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Store the session a 2FA verification returned, but only in the profile
+/// whose own access token was verified. Returns whether it was saved.
+fn save_verified_session(
+    ctx: &CommandContext<'_>,
+    from_store: bool,
+    bearer: &str,
+    new_token: String,
+    expires_in: i64,
+) -> Result<bool> {
+    if !from_store {
+        return Ok(false);
+    }
+    let saved = CredentialsFile::update(ctx.config_dir, |file| {
+        let stored = file
+            .profiles
+            .get_mut(ctx.profile_name)
+            .filter(|stored| stored.expose_token() == Some(bearer))?;
+        stored.token = Some(SecretString::from(new_token));
+        stored.expires_at = Some(chrono::Utc::now().timestamp().saturating_add(expires_in));
+        Some(())
+    })
+    .context("failed to save credentials")?;
+    Ok(saved.is_some())
+}
+
 /// Handle API key subcommands.
 async fn api_key(cmd: &ApiKeyCommand, ctx: &CommandContext<'_>) -> Result<()> {
     let resolved = token::resolve_token(ctx.flag_token, ctx.profile_name, ctx.config_dir)
         .context("failed to resolve token")?;
-    let t = resolved
-        .ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))?;
+    let t =
+        resolved.ok_or_else(|| anyhow::anyhow!(token::missing_credentials(ctx.profile_name)))?;
     let client = ApiClient::new(ctx.api_base, Some(t)).context("failed to create API client")?;
 
     match cmd {
@@ -1486,8 +1624,8 @@ fn api_key_create_value(result: &api::types::ApiKeyCreateResponse) -> Value {
 async fn check(ctx: &CommandContext<'_>) -> Result<()> {
     let resolved = token::resolve_token(ctx.flag_token, ctx.profile_name, ctx.config_dir)
         .context("failed to resolve token")?;
-    let t = resolved
-        .ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))?;
+    let t =
+        resolved.ok_or_else(|| anyhow::anyhow!(token::missing_credentials(ctx.profile_name)))?;
     let client = ApiClient::new(ctx.api_base, Some(t)).context("failed to create API client")?;
 
     let result = api::auth::check_token(&client)
@@ -1505,8 +1643,8 @@ async fn check(ctx: &CommandContext<'_>) -> Result<()> {
 async fn session(ctx: &CommandContext<'_>) -> Result<()> {
     let resolved = token::resolve_token(ctx.flag_token, ctx.profile_name, ctx.config_dir)
         .context("failed to resolve token")?;
-    let t = resolved
-        .ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))?;
+    let t =
+        resolved.ok_or_else(|| anyhow::anyhow!(token::missing_credentials(ctx.profile_name)))?;
     let client = ApiClient::new(ctx.api_base, Some(t)).context("failed to create API client")?;
 
     let value = api::auth::session_info(&client)
@@ -1565,8 +1703,8 @@ async fn password_reset(
 async fn oauth(cmd: &OauthCommand, ctx: &CommandContext<'_>) -> Result<()> {
     let resolved = token::resolve_token(ctx.flag_token, ctx.profile_name, ctx.config_dir)
         .context("failed to resolve token")?;
-    let t = resolved
-        .ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))?;
+    let t =
+        resolved.ok_or_else(|| anyhow::anyhow!(token::missing_credentials(ctx.profile_name)))?;
     let client = ApiClient::new(ctx.api_base, Some(t)).context("failed to create API client")?;
 
     match cmd {
@@ -1607,10 +1745,8 @@ async fn oauth(cmd: &OauthCommand, ctx: &CommandContext<'_>) -> Result<()> {
         } => {
             let resolved = api::auth::resolve_key_scopes(scope_spec)
                 .context("could not build the requested scopes")?;
-            // A blank `--scopes ""` is not a narrowing request: forwarding it
-            // would send `scopes=` and ask the server to interpret an empty
-            // grant. Treat it as absent so the bail below explains what to
-            // supply.
+            // A blank `--scopes ""` is not a narrowing request. Treat it as
+            // absent so the bail below explains what to supply.
             let raw = scopes.as_deref().filter(|s| !s.trim().is_empty());
             let Some(scopes_json) = raw.or(resolved.as_deref()) else {
                 anyhow::bail!(
@@ -1826,10 +1962,12 @@ mod tests {
     #[test]
     fn dead_session_401_opens_only_for_measured_dead_bearer_codes() {
         // MEASURED 2026-08-24: a revoked key returns 10011; a malformed
-        // bearer returns 10001. These are the only codes that may destroy local
-        // state.
+        // bearer returns 10001. With 189723 below, these are the only codes that
+        // may destroy local state.
         assert!(dead_session_401(&api_err(10_011, 401)));
         assert!(dead_session_401(&api_err(10_001, 401)));
+        // Documented: the browser login behind the token was revoked for good.
+        assert!(dead_session_401(&api_err(189_723, 401)));
 
         // THE INVERSION — an allowlist, not a denylist. Clearing on EVERY 401
         // unless explicitly excluded means exclusions accumulate one at a time
@@ -2789,96 +2927,6 @@ mod admin_scope_tests {
         assert!(principal_lookup_needed(true, None));
     }
 
-    /// A credentials directory holding the two profiles the fallback test
-    /// needs: a metadata-only `x` (a recorded grant, no usable credential) and
-    /// a `default` that actually holds the token.
-    fn fallback_profile_dir(tag: &str) -> std::path::PathBuf {
-        use fastio_cli::auth::credentials::CredentialsFile;
-        use secrecy::SecretString;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "fastio-cli-status-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("create config dir");
-        let mut file = CredentialsFile::load(&dir).expect("load credentials");
-        file.set(
-            "x",
-            StoredCredentials {
-                scopes: Some(r#"["org:1:rwa"]"#.to_owned()),
-                ..StoredCredentials::default()
-            },
-            &dir,
-        )
-        .expect("write profile x");
-        file.set(
-            "default",
-            StoredCredentials {
-                token: Some(SecretString::from("default-token")),
-                ..StoredCredentials::default()
-            },
-            &dir,
-        )
-        .expect("write default profile");
-        dir
-    }
-
-    /// `--profile x` where `x` holds a recorded grant but NO usable credential
-    /// falls back to the default profile's token, so the bearer belongs to
-    /// `default` while `status` reads `x`. Reporting `x`'s scopes there would
-    /// describe a credential the command never used — a full-access default
-    /// bearer would appear narrowly scoped.
-    #[test]
-    fn status_omits_scopes_when_the_bearer_came_from_the_fallback_profile() {
-        use fastio_cli::auth::credentials::CredentialsFile;
-        use fastio_cli::auth::token;
-
-        let dir = fallback_profile_dir("fallback");
-        // Resolution takes its environment INJECTED, never from the ambient
-        // process environment: a `FASTIO_API_KEY` in the developer's shell
-        // would otherwise win precedence 3 and the fallback under test would
-        // never run, while the assertions below still passed.
-        let resolved = token::resolve_token_with_env(None, None, None, "x", &dir)
-            .expect("resolution succeeds");
-        // POSITIVE CONTROL: the fallback must actually have fired. Without
-        // this, a `resolve_token` returning `None` for any reason would satisfy
-        // every assertion below for the wrong reason.
-        assert_eq!(
-            resolved.as_deref(),
-            Some("default-token"),
-            "profile x has no usable credential, so the default profile's token must be the bearer"
-        );
-        let creds_file = CredentialsFile::load(&dir).expect("load credentials");
-        let stored = creds_file.get("x");
-        assert!(
-            stored.is_some_and(|s| s.scopes.is_some()),
-            "fixture: profile x must carry a recorded grant"
-        );
-
-        // The bearer-origin inputs are injected for the same reason.
-        // `bearer_from_store` has its own test for the env arms.
-        let describes = super::stored_scopes_describe_bearer(
-            super::bearer_from_store(None, None, None),
-            resolved.as_deref(),
-            stored,
-        );
-        assert!(
-            !describes,
-            "profile x supplied no bearer, so its grant must not be reported"
-        );
-
-        let mut value = json!({"authenticated": true});
-        apply_stored_scopes(&mut value, describes, stored);
-        assert!(
-            value.get("scopes").is_none(),
-            "a fallback bearer must not borrow the requested profile's grant: {value}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// With no bearer at all the payload is `authenticated: false`. A `scopes`
     /// key there claims a grant for a credential the command could not even
     /// find.
@@ -3422,77 +3470,345 @@ mod admin_scope_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A refusal earned by ANOTHER profile's bearer must never clear this one.
-    ///
-    /// `token::resolve_token` falls through a named profile that holds no
-    /// usable credential to `default`, so `--profile shadow auth signout` sends
-    /// `default`'s bearer. No flag and no env bearer means `bearer_from_store`
-    /// is true, and the api base matches, so without a provenance conjunct the
-    /// 403 would clear profile `shadow` — destroying an innocent profile, and
-    /// leaving the credential the server actually rejected on disk under
-    /// `default`, with exit 0.
-    #[tokio::test]
-    async fn signout_never_clears_a_profile_that_did_not_supply_the_bearer() {
-        let (addr, hits) =
-            spawn_counting_server("HTTP/1.1 403 Forbidden", SCOPE_WRITE_REQUIRED_BODY).await;
-        let base = format!("http://{addr}");
-        let (dir, mut config) = seeded_profile("readonly-shadow", &base);
-        // Exists, but holds neither a token nor a key: resolution falls through
-        // it to `default`.
+    /// Seed `default` with a live token and a refresh token.
+    fn seeded_with_refresh(slug: &str, base: &str) -> (std::path::PathBuf, Config) {
+        let (dir, config) = seeded_profile(slug, base);
         let mut creds = CredentialsFile::load(&dir).expect("load credentials");
-        creds
-            .set(
-                "shadow",
-                StoredCredentials {
-                    email: Some("shadow@example.invalid".to_owned()),
-                    auth_method: Some("api_key".to_owned()),
-                    ..StoredCredentials::default()
-                },
-                &dir,
-            )
-            .expect("seed the credential-less profile");
-        // The api-base conjunct must NOT be what fails, or the provenance gate
-        // under test is never reached and this passes while proving nothing.
-        let profile = config
-            .profiles
-            .get("default")
-            .expect("default profile")
-            .clone();
-        config.profiles.insert("shadow".to_owned(), profile);
+        let record = StoredCredentials {
+            refresh_token: Some(SecretString::from("stored-refresh")),
+            ..creds.get("default").cloned().expect("seeded")
+        };
+        creds.set("default", record, &dir).expect("seed refresh");
+        (dir, config)
+    }
 
+    /// A successful sign-out with a given bearer neither revokes nor clears
+    /// the stored profile.
+    #[tokio::test]
+    async fn signout_with_a_given_bearer_leaves_the_stored_profile_alone() {
+        for (tag, flag, env_token, env_key) in [
+            ("flag", Some("other"), None, None),
+            ("env-token", None, Some("other"), None),
+            ("env-key", None, None, Some("other")),
+        ] {
+            let (addr, hits) =
+                spawn_counting_server("HTTP/1.1 200 OK", r#"{"result":"yes"}"#).await;
+            let base = format!("http://{addr}");
+            let (dir, config) = seeded_with_refresh(tag, &base);
+            let output = OutputConfig::from_flags(Some("json"), None, true, true);
+            let ctx = CommandContext {
+                output: &output,
+                profile_name: "default",
+                api_base: &base,
+                flag_token: flag,
+                config_dir: &dir,
+            };
+            signout_with_env(&config, &ctx, env_token, env_key)
+                .await
+                .expect("sign-out succeeds");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "{tag}: only the sign-out may be sent, never a revocation"
+            );
+            let after = CredentialsFile::load(&dir).expect("reload credentials");
+            assert!(after.get("default").is_some(), "{tag}: profile must stay");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The profile's own bearer still revokes, signs out and clears.
+    #[tokio::test]
+    async fn signout_with_the_profiles_own_bearer_revokes_and_clears() {
+        let (addr, hits) = spawn_counting_server("HTTP/1.1 200 OK", r#"{"result":"yes"}"#).await;
+        let base = format!("http://{addr}");
+        let (dir, config) = seeded_with_refresh("own-bearer", &base);
         let output = OutputConfig::from_flags(Some("json"), None, true, true);
         let ctx = CommandContext {
             output: &output,
-            profile_name: "shadow",
+            profile_name: "default",
             api_base: &base,
             flag_token: None,
             config_dir: &dir,
         };
-
-        let err = signout_with_env(&config, &ctx, None, None)
+        signout_with_env(&config, &ctx, None, None)
             .await
-            .expect_err("a refusal earned by another profile's bearer stays fatal");
-        assert!(
-            format!("{err:#}").contains("sign-out failed"),
-            "the refusal must surface, not be swallowed: {err:#}"
-        );
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "the fallback bearer must really have been sent — otherwise the \
-             refusal never happened and the gate was never exercised"
-        );
+            .expect("sign-out succeeds");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "revocation and sign-out");
         let after = CredentialsFile::load(&dir).expect("reload credentials");
-        assert!(
-            after.get("shadow").is_some(),
-            "the profile that supplied nothing must survive a refusal it did \
-             not earn"
-        );
-        assert!(
-            after.get("default").is_some(),
-            "the profile whose bearer WAS rejected must not be silently left \
-             behind either — nothing was cleared on this path"
-        );
+        assert!(after.get("default").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Revoking a browser login ends its access token, so the sign-out that
+    /// follows is refused. That is a completed sign-out.
+    #[tokio::test]
+    async fn signout_accepts_that_its_revocation_ended_the_login() {
+        use crate::commands::upload::tests::{ok, routed_server};
+        let revoked = std::sync::atomic::AtomicBool::new(false);
+        let (base, log) = routed_server(move |r| {
+            if r.line.contains("/oauth/revoke/") {
+                revoked.store(true, Ordering::SeqCst);
+            } else if revoked.load(Ordering::SeqCst) {
+                let body = r#"{"result":false,"error":{"code":189723,"text":"revoked","params":{"reason":"oauth_session_revoked"}}}"#;
+                return Some((401, body.to_owned()));
+            }
+            ok(r#"{"result":true}"#)
+        })
+        .await;
+        let (dir, config) = seeded_with_refresh("revoked-first", &base);
+        let output = OutputConfig::from_flags(Some("json"), None, true, true);
+        let ctx = CommandContext {
+            output: &output,
+            profile_name: "default",
+            api_base: &base,
+            flag_token: None,
+            config_dir: &dir,
+        };
+        signout_with_env(&config, &ctx, None, None)
+            .await
+            .expect("signs out");
+        assert_eq!(log.lock().expect("log lock").len(), 2);
+        let after = CredentialsFile::load(&dir).expect("reload credentials");
+        assert!(after.get("default").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A renewal by another process between two reads of the credentials file
+    /// does not make the profile's own login look like someone else's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sign_out_during_a_renewal_still_ends_the_login() {
+        if crate::commands::credential_given(None) {
+            return; // the environment overrides the stored sign-in
+        }
+        for invalidate in [false, true] {
+            let (addr, hits) =
+                spawn_counting_server("HTTP/1.1 200 OK", r#"{"result":"yes"}"#).await;
+            let base = format!("http://{addr}");
+            let slug = if invalidate { "renewed-all" } else { "renewed" };
+            let (dir, config) = seeded_with_refresh(slug, &base);
+            // A pipe in place of the file gives each read the next version.
+            let path = CredentialsFile::path(&dir);
+            let first = std::fs::read_to_string(&path).expect("read");
+            let second = first.replace("live-token", "renewed-token");
+            std::fs::remove_file(&path).expect("remove");
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            assert!(made.expect("run mkfifo").success());
+            // `invalidate-all` reads the file once more, to renew the login.
+            let versions = if invalidate {
+                vec![first, second.clone(), second]
+            } else {
+                vec![first, second]
+            };
+            std::thread::spawn(move || {
+                for version in versions {
+                    if std::fs::write(&path, version).is_err() {
+                        break;
+                    }
+                    // Let the reader see the end before the next version.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            });
+            let output = OutputConfig::from_flags(Some("json"), None, true, true);
+            let ctx = CommandContext {
+                output: &output,
+                profile_name: "default",
+                api_base: &base,
+                flag_token: None,
+                config_dir: &dir,
+            };
+            let run = async {
+                if invalidate {
+                    super::invalidate_all(&ctx).await
+                } else {
+                    signout_with_env(&config, &ctx, None, None).await
+                }
+            };
+            run.await.expect("signs out");
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "{slug}");
+            // A regular file again: the removal replaced the pipe.
+            assert!(CredentialsFile::path(&dir).is_file(), "{slug}: not removed");
+            let after = CredentialsFile::load(&dir).expect("reload credentials");
+            assert!(after.get("default").is_none(), "{slug}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A login stored while `invalidate-all` renews its own is not touched.
+    #[tokio::test]
+    async fn invalidate_all_never_ends_the_sessions_of_another_login() {
+        use crate::commands::upload::tests::{ok, routed_server, write_sign_in};
+        if crate::commands::credential_given(None) {
+            return; // the environment overrides the stored sign-in
+        }
+        let (dir, _config) = seeded_profile("replaced-renewing", "http://127.0.0.1:1");
+        write_sign_in(&dir, "a", Some("refresh-a"), -60);
+        let store = dir.clone();
+        let (base, log) = routed_server(move |r| {
+            assert!(r.body.contains("refresh-a"), "only the renewal is sent");
+            write_sign_in(&store, "b", Some("refresh-b"), 86_400);
+            ok(r#"{"access_token":"a2","token_type":"Bearer","expires_in":3600}"#)
+        })
+        .await;
+        let output = OutputConfig::from_flags(Some("json"), None, true, true);
+        let ctx = CommandContext {
+            output: &output,
+            profile_name: "default",
+            api_base: &base,
+            flag_token: None,
+            config_dir: &dir,
+        };
+        let err = super::invalidate_all(&ctx).await.expect_err("stops");
+        assert!(err.to_string().contains("no session was"), "{err:#}");
+        assert_eq!(log.lock().expect("log lock").len(), 1);
+        let after = CredentialsFile::load(&dir).expect("reload credentials");
+        let kept = after.get("default").and_then(|c| c.expose_refresh_token());
+        assert_eq!(kept, Some("refresh-b"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Signing out of an empty profile succeeds and never uses another
+    /// profile's credential.
+    #[tokio::test]
+    async fn signout_of_an_empty_profile_touches_no_other_profile() {
+        let (addr, hits) = spawn_counting_server("HTTP/1.1 200 OK", r#"{"result":"yes"}"#).await;
+        let base = format!("http://{addr}");
+        let (dir, config) = seeded_with_refresh("empty", &base);
+        let output = OutputConfig::from_flags(Some("json"), None, true, true);
+        let ctx = CommandContext {
+            output: &output,
+            profile_name: "typo",
+            api_base: &base,
+            flag_token: None,
+            config_dir: &dir,
+        };
+        signout_with_env(&config, &ctx, None, None)
+            .await
+            .expect("an empty profile signs out");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing may be sent");
+        let after = CredentialsFile::load(&dir).expect("reload credentials");
+        assert!(after.get("default").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A login stored while a sign-out waits for the server is kept, whether or
+    /// not the first login's token had expired, and for `invalidate-all` too.
+    #[tokio::test]
+    async fn a_sign_out_keeps_a_login_that_replaced_its_own_meanwhile() {
+        use crate::commands::upload::tests::{ok, routed_server, write_sign_in};
+        if crate::commands::credential_given(None) {
+            return; // the environment overrides the stored sign-in
+        }
+        for (tag, expires_in) in [("live", 86_400), ("expired", -60), ("invalidate", 86_400)] {
+            let (dir, config) = seeded_profile(&format!("replaced-{tag}"), "http://127.0.0.1:1");
+            write_sign_in(&dir, "a", Some("refresh-a"), expires_in);
+            let store = dir.clone();
+            let (base, log) = routed_server(move |r| {
+                assert!(!r.body.contains("refresh-b"), "only its own is revoked");
+                write_sign_in(&store, "b", Some("refresh-b"), 86_400);
+                ok(r#"{"result":"yes"}"#)
+            })
+            .await;
+            let output = OutputConfig::from_flags(Some("json"), None, true, true);
+            let ctx = CommandContext {
+                output: &output,
+                profile_name: "default",
+                api_base: &base,
+                flag_token: None,
+                config_dir: &dir,
+            };
+            if tag == "invalidate" {
+                super::invalidate_all(&ctx).await.expect("invalidates");
+            } else {
+                signout_with_env(&config, &ctx, None, None)
+                    .await
+                    .expect("signs out");
+            }
+            let revoked = log
+                .lock()
+                .expect("log lock")
+                .iter()
+                .any(|r| r.body.contains("refresh-a"));
+            assert!(revoked, "{tag}: its own login is revoked");
+            let after = CredentialsFile::load(&dir).expect("reload credentials");
+            let kept = after.get("default").expect("the newer login is kept");
+            assert_eq!(kept.expose_token(), Some("b"), "{tag}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidate_all_with_a_given_bearer_keeps_the_stored_profile() {
+        let (addr, _hits) = spawn_counting_server("HTTP/1.1 200 OK", r#"{"result":"yes"}"#).await;
+        let base = format!("http://{addr}");
+        let (dir, _config) = seeded_profile("invalidate-given", &base);
+        let output = OutputConfig::from_flags(Some("json"), None, true, true);
+        let ctx = CommandContext {
+            output: &output,
+            profile_name: "default",
+            api_base: &base,
+            flag_token: Some("other"),
+            config_dir: &dir,
+        };
+        super::invalidate_all(&ctx).await.expect("invalidates");
+        let after = CredentialsFile::load(&dir).expect("reload credentials");
+        assert!(after.get("default").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A verification made with a given bearer must not write its session into
+    /// the stored profile.
+    #[tokio::test]
+    async fn two_fa_verify_with_a_given_bearer_keeps_the_stored_profile() {
+        let (addr, _hits) = spawn_counting_server(
+            "HTTP/1.1 200 OK",
+            r#"{"result":"yes","response":{"auth_token":"new-token","expires_in":3600}}"#,
+        )
+        .await;
+        let base = format!("http://{addr}");
+        let (dir, config) = seeded_with_refresh("2fa-given", &base);
+        let output = OutputConfig::from_flags(Some("json"), None, true, true);
+        let ctx = CommandContext {
+            output: &output,
+            profile_name: "default",
+            api_base: &base,
+            flag_token: Some("other"),
+            config_dir: &dir,
+        };
+        let verify = AuthCommand::TwoFa(super::TwoFaCommand::Verify {
+            code: "123456".to_owned(),
+        });
+        execute(&verify, &config, &ctx).await.expect("verifies");
+        let after = CredentialsFile::load(&dir).expect("reload credentials");
+        let record = after.get("default").expect("profile stays");
+        assert_eq!(record.expose_token(), Some("live-token"));
+        assert_eq!(record.expose_refresh_token(), Some("stored-refresh"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_verified_session_is_saved_only_over_the_token_it_replaces() {
+        let (dir, _config) = seeded_with_refresh("2fa-own", "http://127.0.0.1:1");
+        let output = OutputConfig::from_flags(Some("json"), None, true, true);
+        let ctx = CommandContext {
+            output: &output,
+            profile_name: "default",
+            api_base: "http://127.0.0.1:1",
+            flag_token: None,
+            config_dir: &dir,
+        };
+        let save = |from_store, bearer| {
+            super::save_verified_session(&ctx, from_store, bearer, "new-token".to_owned(), 3600)
+                .expect("credentials file is writable")
+        };
+        assert!(!save(false, "live-token"));
+        assert!(!save(true, "replaced-meanwhile"));
+        assert!(save(true, "live-token"));
+        let after = CredentialsFile::load(&dir).expect("reload credentials");
+        let record = after.get("default").expect("profile stays");
+        assert_eq!(record.expose_token(), Some("new-token"));
+        assert_eq!(record.expose_refresh_token(), Some("stored-refresh"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3557,90 +3873,9 @@ mod admin_scope_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A client-side expiry clears local credentials too — but only for the
-    /// profile whose OWN access token lapsed.
-    ///
-    /// `--profile shadow` where `shadow` holds metadata but no access token is
-    /// fallen through by resolution, so the expiry error names `default`.
-    /// Ungated, this arm would clear `shadow` and REVOKE its refresh token
-    /// server-side — an irreversible side effect the 403 path does not even
-    /// have — while leaving the expired credential on disk under `default`,
-    /// with exit 0.
-    #[tokio::test]
-    async fn signout_expiry_never_clears_a_profile_that_did_not_hold_the_expired_token() {
-        let (addr, hits) = spawn_counting_server("HTTP/1.1 200 OK", r#"{"result":"yes"}"#).await;
-        let base = format!("http://{addr}");
-        let (dir, config) = seeded_profile("expiry-shadow", &base);
-        let mut creds = CredentialsFile::load(&dir).expect("load credentials");
-        // The credential the error will actually name: expired, and on a
-        // profile the command was not asked about.
-        creds
-            .set(
-                "default",
-                StoredCredentials {
-                    token: Some(SecretString::from("stale-token")),
-                    expires_at: Some(1_000_000_000),
-                    auth_method: Some("api_key".to_owned()),
-                    ..StoredCredentials::default()
-                },
-                &dir,
-            )
-            .expect("seed the expired default");
-        // The refresh token is the MUTATION CONTROL: ungated, this profile's
-        // revocation goes out and the counter reads 1 instead of 0.
-        creds
-            .set(
-                "shadow",
-                StoredCredentials {
-                    email: Some("shadow@example.invalid".to_owned()),
-                    refresh_token: Some(SecretString::from("shadow-refresh")),
-                    ..StoredCredentials::default()
-                },
-                &dir,
-            )
-            .expect("seed the credential-less profile");
-
-        let output = OutputConfig::from_flags(Some("json"), None, true, true);
-        let ctx = CommandContext {
-            output: &output,
-            profile_name: "shadow",
-            api_base: &base,
-            flag_token: None,
-            config_dir: &dir,
-        };
-
-        let err = signout_with_env(&config, &ctx, None, None)
-            .await
-            .expect_err("another profile's expiry must not be swallowed as success");
-        assert!(
-            format!("{err:#}").contains("expired"),
-            "the expiry must surface rather than be silently absorbed: {err:#}"
-        );
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            0,
-            "nothing may leave — least of all a revocation of a refresh token \
-             belonging to a profile whose credential did not expire"
-        );
-        let after = CredentialsFile::load(&dir).expect("reload credentials");
-        assert!(
-            after.get("shadow").is_some(),
-            "the profile that held no expired token must survive"
-        );
-        assert!(
-            after.get("default").is_some(),
-            "and the profile that DID must not be silently left behind either — \
-             nothing was cleared on this path"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// POSITIVE CONTROL for the same arm: the profile whose own access token
-    /// expired is still cleared, and its refresh token still revoked.
-    ///
-    /// Without this, an arm that simply never cleared on expiry would satisfy
-    /// the test above — and would re-open the wedge the arm exists to prevent,
-    /// since an expired token can never reach the server to be signed out.
+    /// A profile whose own access token expired is cleared and its refresh
+    /// token revoked: an expired token can never reach the server to be signed
+    /// out, so failing here would leave the profile stuck.
     #[tokio::test]
     async fn signout_expiry_clears_the_profile_whose_own_token_expired() {
         let (addr, hits) = spawn_counting_server("HTTP/1.1 200 OK", r#"{"result":"yes"}"#).await;
@@ -3695,12 +3930,9 @@ mod admin_scope_tests {
     ///
     /// The bearer is resolved once and the profile record is loaded again for
     /// the gate; between the two, a concurrent `auth login --profile x` can put
-    /// a credential into a profile that was empty when the fallback bearer was
-    /// chosen. A presence test would then read that new credential as proof
+    /// a different credential into the profile. A presence test would then read that new credential as proof
     /// that `x` supplied the rejected bearer, and clear it. Only an exact match
-    /// against the record's own values rules that out — and the race has no
-    /// seam to stage end to end, so it is pinned here, at the predicate both
-    /// `signout` and `status` call.
+    /// against the record's own values rules that out.
     #[test]
     fn stored_scopes_never_describe_a_bearer_the_profile_does_not_hold() {
         let token_profile = StoredCredentials {

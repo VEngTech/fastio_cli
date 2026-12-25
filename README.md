@@ -53,10 +53,10 @@ fastio workspace create --org <org_id> "My Workspace"
 fastio upload file --workspace <workspace_id> ./document.pdf
 
 # Download a file
-fastio download file --workspace <workspace_id> <node_id> --output ./downloads/
+fastio download file --workspace <workspace_id> <node_id> --output ./document.pdf
 
 # Ask the AI about your workspace
-fastio ai chat --workspace <workspace_id> "What files do I have?"
+fastio ripley chat --workspace <workspace_id> "What files do I have?"
 
 # Log out
 fastio auth logout
@@ -69,7 +69,10 @@ The CLI supports multiple authentication methods, checked in this order:
 1. `--token` flag (one-off bearer token)
 2. `FASTIO_TOKEN` environment variable
 3. `FASTIO_API_KEY` environment variable
-4. Stored credentials from `--profile` (or default profile)
+4. Stored credentials of the active profile: `--profile`, or the default profile
+
+Only the active profile is used. A profile without credentials never borrows
+another profile's; sign in to it with `fastio --profile <name> auth login`.
 
 ### Browser Login (Recommended)
 
@@ -88,7 +91,7 @@ fastio auth login --account-settings
 and receives the result on a short-lived local callback. Tokens are stored locally and automatically
 refreshed.
 
-`--admin` and `--read-only` request a **ceiling**, not a role: the consent page may grant less than you asked for. Run `fastio auth scopes` afterwards for the live view of what the credential may do — `fastio auth status` only shows the scopes cached when the profile signed in.
+`--admin` and `--read-only` request a **ceiling**, not a role: the consent page may grant less than you asked for. Run `fastio auth scopes` afterwards for the live view of what the credential may do — `fastio auth status` only shows the scopes cached at sign-in or at the last token refresh.
 
 No browser on this machine? Use `--no-browser`:
 
@@ -148,8 +151,8 @@ fastio auth 2fa status
 # Enable 2FA
 fastio auth 2fa setup --channel totp
 
-# Verify a pending 2FA code
-fastio auth 2fa verify --code <CODE>
+# Confirm the authenticator app with a code from it
+fastio auth 2fa verify-setup --token <CODE>
 ```
 
 2FA during `auth login` is handled on the browser sign-in page, not in the CLI — these commands are
@@ -157,7 +160,7 @@ for managing your 2FA settings (enrollment, status, disabling).
 
 ## Output Formats
 
-All commands support `--format` to control output:
+Most commands support `--format` to control output (`event watch`, `watch listen` and `webhook listen` always write JSON lines):
 
 ```bash
 # Table format (default for terminals)
@@ -206,8 +209,8 @@ Pipelines that need machine-parseable output can opt back in with
 
 | Group | Description |
 |-------|-------------|
-| `auth` | Login, logout, 2FA, API keys, OAuth sessions |
-| `user` | User profile, search, assets, invitations |
+| `auth` | Login, logout, 2FA, API keys, OAuth sessions, password reset (`FASTIO_NEW_PASSWORD` keeps the new password off the command line) |
+| `user` | User profile, password and email changes (`FASTIO_NEW_PASSWORD`, `FASTIO_CURRENT_PASSWORD` and `FASTIO_EMAIL_CHANGE_TOKEN` keep these secrets off the command line), search, assets, invitations |
 | `configure` | CLI profiles and settings |
 
 ### Organizations & Workspaces
@@ -215,7 +218,7 @@ Pipelines that need machine-parseable output can opt back in with
 | Group | Description |
 |-------|-------------|
 | `org` | Org CRUD, billing (incl. `billing payment-method`, the card on file), members, ownership transfer, discovery, assets |
-| `workspace` | Workspace CRUD, search, limits, `jobs-status` (poll async jobs) |
+| `workspace` | Workspace CRUD, search, `jobs-status` (poll async jobs). For usage against the plan's allowance use `org billing usage` |
 | `member` | Workspace/share member management. Removing someone drops their direct access only; the result shows any access an organization role still gives them. Updating sets the direct level only; a higher level from a role still applies |
 | `role` | Organization roles — named groups of members that you assign to workspaces and shares at a level: `list`, `available`, `create`, `details`, `update`, `delete`, `members list\|add\|remove`, `groups`, `link-group`, `unlink-group`, `assignments`, `locations`, `assign`, `unassign`. Changes to who has access take exactly one of `--preview`, `--plan-token <token>` or `--yes`. Not the per-person `--role` permission level |
 | `service-account` | Workspace service accounts — non-human members that use API keys (alias `sa`): list, create, info, update, disable, enable, delete, and `key list/create/revoke`. Admin/owner only; secrets are shown once |
@@ -230,14 +233,14 @@ Pipelines that need machine-parseable output can opt back in with
 | `files` | List, create folders, move, copy, rename, delete, trash, versions, search (flat file list, `--workspace` or `--share`), `content` (a file's extracted text as addressable chunks — relevance `--query`, `--page`, `--chunk-from/--chunk-to`, or `--nodes` to score up to 10 files at once), `count` (files, folders, notes and links at every depth below a folder), lock |
 | `upload` | File upload (chunked with progress), text upload, URL import, session management |
 | `download` | File download (streaming with progress), folder ZIP, batch |
-| `lock` | Acquire, check status, heartbeat, release file locks |
+| `lock` | Acquire, check status, heartbeat, release file locks (`--lock-token-file` or `FASTIO_LOCK_TOKEN` keeps the lock token off the command line) |
 | `metadata` | Metadata extraction and search: `eligible`, `details`, `search`, and async single-file `extract` (SPENDS AI CREDITS — needs `--confirm-ai-spend`; `--wait` polls to a terminal state) |
 
 ### Shares & Collaboration
 
 | Group | Description |
 |-------|-------------|
-| `share` | Share CRUD, files, members, password auth |
+| `share` | Share CRUD, files, members, password auth (`FASTIO_SHARE_PASSWORD` keeps a share password off the command line) |
 | `fileshare` | File Shares — durable single-file link shares (replaces the retired QuickShare): create/list/info/update/delete, grants, download/versions/preview, upload write-back, activity, ws-token |
 | `comment` | Comments, replies, reactions, attachments; thread `resolve` / `reopen` / `assign` / `unassign`; list filters `--status`, `--for-me`, `--kind`, `--include-suggestions`, `--threads`; `--quote` anchors to a passage of a note |
 | `suggestion` | Suggested edits on notes: `create` (`--quote` with `--replacement` or `--delete`), `list`, `reply`, `edit`, `withdraw`, `accept`, `reject`. `accept` rewrites the note and exits `5` when it can only be accepted in the editor |
@@ -248,7 +251,7 @@ Pipelines that need machine-parseable output can opt back in with
 | `destination` | Where watches deliver (per org): webhook or Anthropic session destinations — `create`, `list`, `info`, `update`, `pause`, `resume`, `rotate`, `replace-key`, `test`, `delete`. Webhook signing secrets are shown once (or written to a new `--secret-file`); Anthropic keys are read only from `--anthropic-key-file` |
 | `webhook` | Webhooks: signed event deliveries from an org, workspace or share to your own HTTPS endpoint — `create`, `list`, `events`, `limits`, `details`, `update`, `delete`, `verify` (or `--code=<challenge>` paste-back), `rotate-secret`, `test`, `pause`, `resume`, `deliveries list\|stats\|details\|resend`, and `listen` — a local receiver on 127.0.0.1 that answers the verification check and prints each verified event as a JSON line. Signing secrets are shown once (or written to a new `--secret-file`); check what a scope allows with `webhook limits --org\|--workspace\|--share <id>` |
 | `preview` | File preview URLs and transforms |
-| `asset` | Org/workspace/user asset management |
+| `asset` | Org/workspace/share asset management (your own: `user asset`) |
 
 ### AI
 
@@ -260,8 +263,8 @@ Pipelines that need machine-parseable output can opt back in with
 
 | Group | Description |
 |-------|-------------|
-| `apps` | App listing, details, launching |
-| `import` | Cloud import providers, identities, sources, jobs, writebacks |
+| `apps` | List the app installations registered to your account |
+| `import` | Cloud import providers, identities, sources, jobs, writebacks. Not generally available: refused unless `FASTIO_ENABLE_CLOUD_IMPORT=1` is set |
 | `intents` | Agent Intents — announce what you are doing so peers see it before they collide: `allocate`, `list`, `fill`, `get`, `release` |
 | `mcp` | Start built-in MCP server for AI agents |
 | `completions` | Generate shell completions (bash, zsh, fish, PowerShell) |
@@ -284,7 +287,7 @@ The CLI includes a built-in [Model Context Protocol](https://modelcontextprotoco
 fastio mcp
 ```
 
-This exposes the CLI's action-routed tool surface as MCP tools over stdio, compatible with Claude Desktop, VS Code, and other MCP-compatible clients. A few high-risk or local-byte operations (fileshare upload write-back and ws-token, and service account management, which mints secrets) remain CLI-only. Likewise watch destinations: the MCP `watch` tool manages watches and lists destinations, but creating or changing a destination is CLI-only. Webhooks have two MCP tools: `webhook` (read-only) and `webhook_manage`. `create` and `rotate-secret` return the signing secret once, in that result only; `webhook listen` stays CLI-only. Organization roles have two as well: `role` (read-only, includes `preview`) and `role_manage`, where every change to who has access requires the `plan_token` of a preview.
+This exposes the CLI's action-routed tool surface as MCP tools over stdio, compatible with Claude Desktop, VS Code, and other MCP-compatible clients. Some operations (`convert`, `intents`, `knowledge`, `metadata filters`, fileshare upload write-back and ws-token, creating API keys, and service account management, which mints secrets) remain CLI-only. Likewise watch destinations: the MCP `watch` tool manages watches and lists destinations, but creating or changing a destination is CLI-only. Webhooks have two MCP tools: `webhook` (read-only) and `webhook_manage`. `create` and `rotate-secret` return the signing secret once, in that result only; `webhook listen` stays CLI-only. Organization roles have two as well: `role` (read-only, includes `preview`) and `role_manage`, where every change to who has access requires the `plan_token` of a preview.
 
 Tool responses are rendered as GitHub-flavored Markdown by default,
 byte-equivalent to the Fastio API's `?output=markdown` output.
@@ -303,6 +306,8 @@ status response.
 }
 ```
 
+In VS Code's `mcp.json`, use `servers` instead of `mcpServers`.
+
 Filter which tools are available:
 
 ```bash
@@ -314,6 +319,23 @@ global `--api-base`, `--token`, and `--profile` flags (and the `FASTIO_TOKEN` /
 `FASTIO_API_KEY` env vars), so you can point it at a non-default backend or
 profile — e.g. `fastio --profile staging mcp` or
 `fastio --api-base https://api.example/current mcp`.
+
+### Local files
+
+MCP tools read and write local files only inside these directories:
+
+- `.fastio/downloads` in the directory the server was started in; a bare file
+  name goes there
+- `~/Downloads`
+- the system temp directory
+- the directories in `FASTIO_MCP_FILE_DIRS`: absolute paths, separated by `:`
+  (`;` on Windows)
+
+Hidden files and folders are refused, symbolic links cannot lead outside, and
+an existing file is never replaced. To let tools write elsewhere in your project,
+add its directory to `FASTIO_MCP_FILE_DIRS`. A profile photo may also be read from
+the directory the server was started in. CLI commands
+are not limited this way.
 
 ## Shell Completions
 
@@ -338,8 +360,8 @@ fastio completions powershell > _fastio.ps1
 Manage multiple accounts with named profiles:
 
 ```bash
-# Set up a profile interactively
-fastio configure init
+# Create or update a profile
+fastio configure init --name work
 
 # Log in to a specific profile
 fastio auth login --profile work
@@ -352,17 +374,24 @@ fastio configure set-default work
 
 # List all profiles
 fastio configure list
+
+# Delete a profile and its stored credentials (not the default profile)
+fastio configure delete old-profile
 ```
+
+Running `fastio configure init` for an existing profile changes only the values
+you pass. Deleting a profile removes its credentials from this machine; run
+`fastio --profile <name> auth signout` first to end the session on the server too.
 
 ## Global Options
 
 | Flag | Description |
 |------|-------------|
-| `--format json\|table\|csv\|markdown` | Output format (markdown is the default when piped) |
+| `--format json\|table\|csv\|markdown` | Output format (markdown is the default when piped). In CSV, text that a spreadsheet would run as a formula (such as `=SUM(A1)`) is prefixed with `'`; use `json` for exact values |
 | `--fields name,id,...` | Filter output fields |
 | `--detail terse\|standard\|full` | Server-side response verbosity via `?output=<detail>`; when omitted the server returns its `full` shape |
 | `--no-color` | Disable colored output |
-| `--quiet` / `-q` | Suppress all output |
+| `--quiet` / `-q` | Suppress normal output; errors are still printed. Refused by commands whose output would be lost, such as `event watch` |
 | `--verbose` / `-v` | Increase verbosity; repeatable (`-v` info, `-vv` debug, `-vvv` trace API calls) |
 | `--profile <name>` | Use named profile |
 | `--token <jwt>` | One-off bearer token |

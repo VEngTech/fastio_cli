@@ -1,6 +1,6 @@
 //! Wire-level pins for what is left after a member removal or a leave, for
-//! folder counts, and for reading the payment method: the real binary against
-//! a loopback stub.
+//! folder counts, for reading the payment method, and for how a paged list and
+//! an error are printed: the real binary against a loopback stub.
 //!
 //! The isolation measures for the binary runs follow
 //! `tests/service_account_wire.rs`.
@@ -159,6 +159,64 @@ fn json_out(output: &Output) -> Value {
 /// A stub that answers every request with `replies` in order.
 async fn stub(replies: Vec<Reply>) -> (String, Seen) {
     spawn_stub(vec![("/".to_owned(), replies)]).await
+}
+
+// ─── Paged lists and printed errors ───────────────────────────────────────────
+
+const LIST: &[&str] = &["files", "list", "--workspace", WS];
+
+fn paged_list() -> Value {
+    json!({
+        "result": true,
+        "nodes": {"count": 1, "items": [{"id": "n1", "name": "=1+1", "size": -5}]},
+        "pagination": {"has_more": true, "next_cursor": "c\u{9b}2", "page_size": 100}
+    })
+}
+
+#[tokio::test]
+async fn a_partial_table_or_csv_list_names_the_next_page_on_stderr() {
+    for format in ["csv", "table"] {
+        for fields in [&[][..], &["--fields", "id,name"]] {
+            let (addr, _) = stub(vec![reply(200, &paged_list())]).await;
+            let args = [LIST, &["--format", format], fields].concat();
+            let out = run(&addr, &args).await;
+            assert!(out.status.success(), "{}", stderr(&out));
+            assert_eq!(
+                stderr(&out),
+                "more results are available; next page: --cursor c2\n"
+            );
+            assert!(!stdout(&out).contains("more"), "{}", stdout(&out));
+            if format == "csv" {
+                assert!(stdout(&out).contains("n1,'=1+1"), "{}", stdout(&out));
+            }
+        }
+    }
+    let (addr, _) = stub(vec![reply(200, &paged_list())]).await;
+    let out = run(&addr, &[LIST, &["--format", "csv", "--quiet"]].concat()).await;
+    assert_eq!((stdout(&out), stderr(&out)), (String::new(), String::new()));
+}
+
+#[tokio::test]
+async fn json_fields_keep_the_cursor_and_escape_hidden_characters() {
+    let (addr, _) = stub(vec![reply(200, &paged_list())]).await;
+    let out = run(
+        &addr,
+        &[LIST, &["--format", "json", "--fields", "id"]].concat(),
+    )
+    .await;
+    assert_eq!(json_out(&out)["pagination"], paged_list()["pagination"]);
+    assert!(stdout(&out).contains("c\\u009b2"), "{}", stdout(&out));
+    assert_eq!(stderr(&out), "");
+}
+
+#[tokio::test]
+async fn a_server_error_cannot_send_escape_sequences() {
+    let body = json!({"result": false, "error": {"code": 1, "text": "x\u{1b}[2Jy"}});
+    let (addr, _) = stub(vec![reply(400, &body)]).await;
+    let out = run(&addr, LIST).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("x[2Jy"), "{:?}", stderr(&out));
+    assert!(!stderr(&out).contains('\u{1b}'), "{:?}", stderr(&out));
 }
 
 // ─── Removal and leave ────────────────────────────────────────────────────────
@@ -700,6 +758,73 @@ async fn a_stalled_session_renewal_does_not_outlast_the_timeout() {
     let lines = seen.lines();
     assert_eq!(lines.len(), 3, "two renewals around one count: {lines:?}");
     assert!(lines[2].contains("/oauth/token/"), "{lines:?}");
+}
+
+/// `invalidate-all` renews an expired login first, then ends and removes the
+/// renewed one.
+// Needs a config directory that follows HOME.
+#[cfg(unix)]
+#[tokio::test]
+async fn invalidate_all_renews_an_expired_login_first() {
+    let renewed = json!({
+        "access_token": "second", "token_type": "Bearer",
+        "expires_in": 3600, "refresh_token": "refresh-1"
+    });
+    let (addr, seen) = spawn_stub(vec![
+        ("/oauth/token/".to_owned(), vec![reply(200, &renewed)]),
+        (
+            "/".to_owned(),
+            vec![reply(200, &json!({"result": true, "response": {}}))],
+        ),
+    ])
+    .await;
+
+    let home = std::env::temp_dir().join(format!("fastio-invalidate-wire-{}", std::process::id()));
+    let stored = json!({"profiles": {
+        "default": {
+            "token": "first", "refresh_token": "refresh-1",
+            "expires_at": 1, "auth_method": "pkce"
+        },
+        "other": {"api_key": "other-key"}
+    }});
+    // The config directory of Linux, then of macOS.
+    let files = [".config", "Library/Application Support"].map(|dir| {
+        let dir = home.join(dir).join("fastio-cli");
+        std::fs::create_dir_all(&dir).expect("create config dir");
+        let file = dir.join("credentials.json");
+        std::fs::write(&file, stored.to_string()).expect("write");
+        file
+    });
+
+    let out = binary(&addr, &home)
+        .args(["--format", "json", "auth", "invalidate-all"])
+        .output()
+        .await
+        .expect("run the fastio binary");
+    let left: Vec<Value> = files
+        .iter()
+        .map(|file| std::fs::read_to_string(file).expect("read"))
+        .map(|text| serde_json::from_str(&text).expect("JSON"))
+        .filter(|left| *left != stored)
+        .collect();
+    let _ = std::fs::remove_dir_all(&home);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json_out(&out)["refresh_token_revoked"], true);
+    let sent = seen.all();
+    let lines = seen.lines();
+    assert_eq!(
+        lines,
+        [
+            "POST /oauth/token/",
+            "POST /user/auth/invalidate-all/",
+            "POST /oauth/revoke/"
+        ]
+    );
+    assert!(sent[2].1.contains("token=refresh-1"), "{sent:?}");
+    assert_eq!(left.len(), 1, "one file is the one in use");
+    assert!(left[0]["profiles"].get("default").is_none(), "{left:?}");
+    assert_eq!(left[0]["profiles"]["other"]["api_key"], "other-key");
 }
 
 #[tokio::test]

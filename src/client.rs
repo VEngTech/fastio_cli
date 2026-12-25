@@ -35,7 +35,10 @@ pub const UNPARSEABLE_RESPONSE_PREFIX: &str = "failed to parse API response";
 
 /// The [`CliError::Parse`] for an envelope body that could not be read or
 /// parsed, carrying the response's HTTP status.
-fn unparseable_response(status: reqwest::StatusCode, cause: &dyn std::fmt::Display) -> CliError {
+pub(crate) fn unparseable_response(
+    status: reqwest::StatusCode,
+    cause: &dyn std::fmt::Display,
+) -> CliError {
     CliError::Parse(format!(
         "{UNPARSEABLE_RESPONSE_PREFIX} (HTTP {}): {cause}",
         status.as_u16()
@@ -57,6 +60,50 @@ pub fn unparseable_response_status(err: &CliError) -> Option<u16> {
     status.parse().ok()
 }
 
+/// Turn the failure of a request that must not be repeated into
+/// [`CliError::OutcomeUnknown`], unless it proves the request was not applied.
+///
+/// Definite failures pass through unchanged: a request that was never sent, and
+/// an answer that is a refusal (see [`answer_leaves_outcome_open`]).
+pub(crate) fn unless_refused(err: CliError, check: &'static str) -> CliError {
+    let unknown = match &err {
+        CliError::Http(e) => !e.is_builder() && !e.is_connect(),
+        // Any other parse error is about an answer that did arrive.
+        CliError::Parse(_) => answer_leaves_outcome_open(&err).unwrap_or(true),
+        _ => answer_leaves_outcome_open(&err).unwrap_or(false),
+    };
+    if unknown {
+        CliError::OutcomeUnknown {
+            cause: Box::new(err),
+            check,
+        }
+    } else {
+        err
+    }
+}
+
+/// Codes of the 503 answers that are documented to mean nothing was stored: the
+/// upload or chunk is busy, or upload storage is unavailable.
+const REFUSING_503_CODES: [u32; 2] = [10513, 125_940];
+
+/// Whether the server may have carried out a request although it answered with
+/// `err`. `None` when `err` is not a server answer.
+///
+/// A 4xx is a refusal, and so is a 503 with one of [`REFUSING_503_CODES`].
+/// Every other server error, a redirect, and a success that is unreadable or
+/// carries neither an acknowledgment nor an error code leave the outcome open.
+pub(crate) fn answer_leaves_outcome_open(err: &CliError) -> Option<bool> {
+    match err {
+        CliError::Api(api) => Some(match api.http_status {
+            200..=299 => api.code == 0 && api.error_code.is_none(),
+            400..=499 => false,
+            503 => !REFUSING_503_CODES.contains(&api.code),
+            _ => true,
+        }),
+        other => unparseable_response_status(other).map(|status| !(400..500).contains(&status)),
+    }
+}
+
 /// Connection timeout (seconds) for the dedicated streaming-download client.
 ///
 /// The streaming client carries this connect timeout but **no** overall body
@@ -64,6 +111,216 @@ pub fn unparseable_response_status(err: &CliError) -> Option<u16> {
 /// as long as the connection stays alive. Mirrors the dedicated-client pattern
 /// in `crate::api::download`.
 const STREAM_CONNECT_TIMEOUT_SECS: u64 = 30;
+
+/// How long a streaming download may go without receiving any bytes, response
+/// headers included. It restarts on every read, so it never limits the total
+/// transfer time.
+pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Longest output file name, in bytes, that a temp name embeds in full. A
+/// longer one is shortened so the temp name stays within file-system limits.
+const MAX_TEMP_BASE_BYTES: usize = 200;
+
+/// What a download does when something already exists at its output path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingFile {
+    /// Replace it once the new file is complete.
+    Replace,
+    /// Leave it alone and fail with an `AlreadyExists` I/O error.
+    Keep,
+}
+
+/// A file this process created. It is removed on drop, so an abandoned or
+/// cancelled download leaves nothing behind, unless [`Self::keep`] is called.
+///
+/// On Unix, a different file that has since been put at the path is left alone.
+struct CreatedFile {
+    path: Option<std::path::PathBuf>,
+    /// Device and inode, when they could be read.
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+}
+
+/// Device and inode of a file.
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (meta.dev(), meta.ino())
+}
+
+impl CreatedFile {
+    /// Create `path`, failing if anything is already there. On Unix, `mode`
+    /// limits the new file's permissions.
+    ///
+    /// The file and its guard are made together on the blocking pool, so a
+    /// caller cancelled in between still has the file removed.
+    async fn create(
+        path: &std::path::Path,
+        mode: Option<u32>,
+    ) -> std::io::Result<(Self, tokio::fs::File)> {
+        let path = path.to_path_buf();
+        let (guard, file) = tokio::task::spawn_blocking(move || {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            if let Some(mode) = mode {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(mode);
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            let file = options.open(&path)?;
+            let created = Self {
+                path: Some(path),
+                #[cfg(unix)]
+                identity: file.metadata().ok().as_ref().map(file_identity),
+            };
+            Ok::<_, std::io::Error>((created, file))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok((guard, tokio::fs::File::from_std(file)))
+    }
+
+    /// Leave the file in place.
+    fn keep(mut self) {
+        self.path = None;
+    }
+
+    /// Whether another file is known to have taken this one's place.
+    #[cfg(unix)]
+    fn was_replaced(&self, path: &std::path::Path) -> bool {
+        self.identity.is_some_and(|identity| {
+            std::fs::symlink_metadata(path).is_ok_and(|now| file_identity(&now) != identity)
+        })
+    }
+
+    /// Whether another file is known to have taken this one's place.
+    #[cfg(not(unix))]
+    #[allow(clippy::unused_self)]
+    fn was_replaced(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+}
+
+impl Drop for CreatedFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && !self.was_replaced(&path)
+            && let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                "could not remove the unfinished file {}: {e}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Whether `path` names this process's standard output.
+#[must_use]
+pub fn is_stdout_path(path: &std::path::Path) -> bool {
+    ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"]
+        .iter()
+        .any(|name| path == std::path::Path::new(name))
+}
+
+/// Whether `path` is an existing device, pipe or socket, or names one of this
+/// process's open descriptors, where a sibling temp file makes no sense.
+pub(crate) fn is_device_or_pipe(path: &std::path::Path) -> bool {
+    path == std::path::Path::new("/dev/stdout")
+        || path.starts_with("/dev/fd")
+        || std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir())
+}
+
+/// Refuse a device or pipe as the output of a download that is checked before
+/// it is saved.
+pub(crate) fn ensure_regular_output(output_path: &std::path::Path) -> Result<(), CliError> {
+    if is_device_or_pipe(output_path) {
+        return Err(CliError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "this download is checked before it is saved, so the output must be a regular file",
+        )));
+    }
+    Ok(())
+}
+
+/// Most symbolic links followed to find the file an output path stands for.
+const MAX_OUTPUT_LINKS: usize = 40;
+
+/// The path that replacing the file at `path` writes to: the end of its chain
+/// of symbolic links, which need not exist, or `path` itself when it is none.
+async fn follow_links(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let mut target = path.to_path_buf();
+    for _ in 0..MAX_OUTPUT_LINKS {
+        let is_link = tokio::fs::symlink_metadata(&target)
+            .await
+            .is_ok_and(|m| m.is_symlink());
+        if !is_link || is_device_or_pipe(&target) {
+            return Ok(target);
+        }
+        let link = tokio::fs::read_link(&target).await?;
+        // A relative link starts at the directory that holds it; an absolute
+        // one replaces the whole path.
+        target = match target.parent() {
+            Some(dir) => dir.join(link),
+            None => link,
+        };
+    }
+    Err(std::io::Error::other(
+        "the output path has too many levels of symbolic links",
+    ))
+}
+
+/// The object size that a 206 response declares, when its range covers the
+/// entire object.
+fn whole_range_len(resp: &reqwest::Response) -> Option<u64> {
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let range = resp.headers().get(reqwest::header::CONTENT_RANGE)?;
+    whole_object_len(range.to_str().ok()?)
+}
+
+/// Refuse a successful response whose body is not a whole file: anything but
+/// a 200 or 203, or a 206 whose range covers the entire object and does not
+/// contradict its declared length.
+fn ensure_whole_file(resp: &reqwest::Response) -> Result<(), CliError> {
+    let whole = match resp.status().as_u16() {
+        200 | 203 => true,
+        206 => whole_range_len(resp)
+            .is_some_and(|total| resp.content_length().is_none_or(|len| len == total)),
+        _ => false,
+    };
+    if whole {
+        return Ok(());
+    }
+    Err(CliError::Parse(format!(
+        "the server answered with HTTP {} instead of the complete file; nothing was written",
+        resp.status().as_u16()
+    )))
+}
+
+/// The size of the object that a `Content-Range` value spans completely
+/// (`bytes 0-9/10`), or `None` when it is only a part. The case of the unit
+/// does not matter.
+fn whole_object_len(content_range: &str) -> Option<u64> {
+    let (first, last, total) = content_range
+        .trim()
+        .split_once(' ')
+        .filter(|(unit, _)| unit.eq_ignore_ascii_case("bytes"))
+        .and_then(|(_, v)| v.split_once('/'))
+        .and_then(|(range, total)| Some((range.split_once('-')?, total)))
+        .and_then(|((first, last), total)| {
+            Some((
+                first.trim().parse::<u64>().ok()?,
+                last.trim().parse::<u64>().ok()?,
+                total.trim().parse::<u64>().ok()?,
+            ))
+        })?;
+    (first == 0 && last.checked_add(1) == Some(total)).then_some(total)
+}
 
 /// Threshold below which a rate-limit warning is emitted.
 const RATE_LIMIT_LOW_THRESHOLD: u64 = 5;
@@ -178,6 +435,8 @@ const SECRET_LOG_KEYS: &[&str] = &[
     // Email-verification one-time code (`email_token` on `/user/email/validate/`);
     // the same one-time-credential class as `code` (api/auth.rs `email_verify`).
     "email_token",
+    // Authenticator enrolment URI: it embeds the TOTP seed.
+    "binding_uri",
     // Storage/file lock ownership token (form field).
     "lock_token",
     // Confirmation token of a previewed role change (form field, DELETE query
@@ -413,7 +672,7 @@ pub struct ApiClient {
     detail: Option<OutputDetail>,
     /// Eagerly-built client used only by [`Self::download_file_stream`].
     ///
-    /// Unlike [`Self::inner`], it carries a connect timeout but **no** overall
+    /// Unlike [`Self::inner`], it carries connect and idle timeouts but **no** overall
     /// request timeout, so large signed-PDF / audit-bundle downloads are not
     /// killed by [`DEFAULT_TIMEOUT_SECS`] mid-stream. Built once at construction
     /// (the only builder failure mode is a TLS-backend init issue that would
@@ -440,7 +699,7 @@ pub struct ApiClient {
     /// (`download_file_stream_with_password` /
     /// `download_preview_following_redirect`, including the token-bearing follow).
     ///
-    /// Same timeout profile as [`Self::streaming_client`] (connect timeout only,
+    /// Same timeout profile as [`Self::streaming_client`] (connect and idle timeouts,
     /// **no** overall body timeout, so a large download is not killed mid-stream)
     /// PLUS [`reqwest::redirect::Policy::none`] so a 3xx is NEVER auto-followed.
     /// That no-redirect policy is the load-bearing safety property for
@@ -566,7 +825,7 @@ impl ApiClient {
     /// 2024), so the opt-out has to be built into the client.
     #[doc(hidden)]
     pub fn new_without_proxy(base_url: &str, token: Option<String>) -> Result<Self, CliError> {
-        Self::build(base_url, token, None, true)
+        Self::build(base_url, token, None, true, STREAM_IDLE_TIMEOUT)
     }
 
     /// Create a new client with an explicit server-verbosity [`OutputDetail`].
@@ -580,18 +839,20 @@ impl ApiClient {
         token: Option<String>,
         detail: Option<OutputDetail>,
     ) -> Result<Self, CliError> {
-        Self::build(base_url, token, detail, false)
+        Self::build(base_url, token, detail, false, STREAM_IDLE_TIMEOUT)
     }
 
     /// Shared constructor: build every inner client and assemble the struct.
     ///
     /// `no_proxy` disables system-proxy discovery on all four clients (see
     /// [`Self::new_without_proxy`]); production construction passes `false`.
+    /// `idle_timeout` applies to the two streaming clients.
     fn build(
         base_url: &str,
         token: Option<String>,
         detail: Option<OutputDetail>,
         no_proxy: bool,
+        idle_timeout: Duration,
     ) -> Result<Self, CliError> {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(CLIENT_USER_AGENT));
@@ -614,9 +875,10 @@ impl ApiClient {
         // ENVELOPE client carries the ordinary request timeout (bounded JSON/form
         // responses); the no-redirect STREAMING client omits the body timeout
         // (multi-MB downloads).
-        let streaming_client = Self::build_streaming_client(no_proxy)?;
+        let streaming_client = Self::build_streaming_client(no_proxy, idle_timeout)?;
         let no_redirect_envelope_client = Self::build_no_redirect_envelope_client(no_proxy)?;
-        let no_redirect_streaming_client = Self::build_no_redirect_streaming_client(no_proxy)?;
+        let no_redirect_streaming_client =
+            Self::build_no_redirect_streaming_client(no_proxy, idle_timeout)?;
 
         Ok(Self {
             inner,
@@ -631,19 +893,23 @@ impl ApiClient {
 
     /// Build the dedicated streaming-download client.
     ///
-    /// Carries [`STREAM_CONNECT_TIMEOUT_SECS`] connect timeout but no overall
-    /// request timeout (see [`Self::streaming_client`]). Returns the builder
+    /// Carries [`STREAM_CONNECT_TIMEOUT_SECS`] connect timeout and an idle
+    /// (per-read) timeout but no overall request timeout (see [`Self::streaming_client`]). Returns the builder
     /// error verbatim — there is NO fall-back to [`Self::inner`]; the only
     /// documented failure mode is a TLS-backend init issue that would already
     /// have failed `inner`, so surfacing it is correct rather than substituting
     /// a differently-configured client.
-    fn build_streaming_client(no_proxy: bool) -> Result<reqwest::Client, CliError> {
+    pub(crate) fn build_streaming_client(
+        no_proxy: bool,
+        idle_timeout: Duration,
+    ) -> Result<reqwest::Client, CliError> {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(CLIENT_USER_AGENT));
         Self::apply_no_proxy(
             reqwest::Client::builder()
                 .default_headers(headers)
                 .connect_timeout(Duration::from_secs(STREAM_CONNECT_TIMEOUT_SECS))
+                .read_timeout(idle_timeout)
                 .pool_idle_timeout(Duration::from_secs(POOL_IDLE_TIMEOUT_SECS))
                 .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST),
             no_proxy,
@@ -699,7 +965,7 @@ impl ApiClient {
 
     /// Build the dedicated no-redirect STREAMING client.
     ///
-    /// Same connect-timeout / NO-body-timeout profile as
+    /// Same connect-timeout / idle-timeout / NO-body-timeout profile as
     /// [`Self::build_streaming_client`] (so a multi-MB download is not killed
     /// mid-stream) but with [`reqwest::redirect::Policy::none`] so a 3xx is
     /// surfaced rather than auto-followed (see
@@ -707,7 +973,10 @@ impl ApiClient {
     /// verbatim and NEVER falls back to a redirect-following client —
     /// substituting one here would re-introduce the exact leak this client
     /// exists to prevent (forwarding `x-ve-password` to a `Location` target).
-    fn build_no_redirect_streaming_client(no_proxy: bool) -> Result<reqwest::Client, CliError> {
+    fn build_no_redirect_streaming_client(
+        no_proxy: bool,
+        idle_timeout: Duration,
+    ) -> Result<reqwest::Client, CliError> {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(CLIENT_USER_AGENT));
         Self::apply_no_proxy(
@@ -715,6 +984,7 @@ impl ApiClient {
                 .default_headers(headers)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(STREAM_CONNECT_TIMEOUT_SECS))
+                .read_timeout(idle_timeout)
                 .pool_idle_timeout(Duration::from_secs(POOL_IDLE_TIMEOUT_SECS))
                 .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST),
             no_proxy,
@@ -780,9 +1050,9 @@ impl ApiClient {
     ///
     /// This is the single place that decision is made for the generic
     /// (no-extra-params) envelope GET path; the injection itself is delegated
-    /// to [`Self::inject_output_query`].
-    fn build_get(&self, path: &str) -> reqwest::RequestBuilder {
-        let mut req = self.inject_output_query(self.inner.get(self.url(path)), path, false);
+    /// to [`Self::inject_output_query`]. `url` is [`Self::url`] of `path`.
+    fn build_get(&self, url: &str, path: &str) -> reqwest::RequestBuilder {
+        let mut req = self.inject_output_query(self.inner.get(url), path, false);
         if let Some(auth) = self.auth_header() {
             req = req.header(AUTHORIZATION, auth);
         }
@@ -810,6 +1080,11 @@ impl ApiClient {
             .map(secrecy::ExposeSecret::expose_secret)
     }
 
+    /// The `?output=` detail level added to envelope GETs, if any.
+    pub(crate) fn detail(&self) -> Option<OutputDetail> {
+        self.detail
+    }
+
     /// An independent handle with the same base URL, token, detail level and
     /// connection pools.
     ///
@@ -834,9 +1109,10 @@ impl ApiClient {
         &self.base_url
     }
 
-    /// Build the full URL for a relative path.
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base_url)
+    /// Build the full URL for a relative path, refusing a path whose segments
+    /// could resolve to a different route.
+    fn url(&self, path: &str) -> Result<String, CliError> {
+        crate::request_path::request_url(&self.base_url, path)
     }
 
     /// Perform a GET request that asks the server for a markdown-rendered
@@ -870,6 +1146,7 @@ impl ApiClient {
         params: Option<&HashMap<String, String>>,
         detail: Option<OutputDetail>,
     ) -> Result<String, CliError> {
+        let url = self.url(path)?;
         let output_value = match detail {
             Some(d) => format!("{},markdown", d.as_str()),
             None => "markdown".to_owned(),
@@ -886,7 +1163,7 @@ impl ApiClient {
         self.send_raw_text_with_retry(|| {
             let mut req = self
                 .inner
-                .get(self.url(path))
+                .get(&url)
                 .query(&[("output", output_value.as_str())]);
             if let Some(ref p) = filtered_params {
                 req = req.query(p);
@@ -919,9 +1196,10 @@ impl ApiClient {
         path: &str,
         params: Option<&HashMap<String, String>>,
     ) -> Result<String, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "GET", path, "api request (raw text)");
         self.send_raw_text_with_retry(|| {
-            let mut req = self.inner.get(self.url(path));
+            let mut req = self.inner.get(&url);
             if let Some(p) = params {
                 req = req.query(p);
             }
@@ -953,8 +1231,9 @@ impl ApiClient {
     /// sends a message, mints a token or credential, preauthorizes, creates
     /// something — use [`Self::get_side_effecting`] instead.
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "GET", path = %redact_path_for_log(path), "api request");
-        self.send_with_retry(|| self.build_get(path)).await
+        self.send_with_retry(|| self.build_get(&url, path)).await
     }
 
     /// [`Self::get`] for a pure read whose refusals say how long to wait.
@@ -970,6 +1249,7 @@ impl ApiClient {
         &self,
         path: &str,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "GET",
             path = %redact_path_for_log(path),
@@ -980,7 +1260,7 @@ impl ApiClient {
         loop {
             let sent = self
                 .send_request_with_retry_inner(
-                    &|| self.build_get(path),
+                    &|| self.build_get(&url, path),
                     false,
                     next_attempt,
                     replay,
@@ -1107,12 +1387,13 @@ impl ApiClient {
     ///   expects one, so this is latent rather than live; an actionful GET that
     ///   started redirecting would bypass the gate.
     pub async fn get_side_effecting<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "GET",
             path = %redact_path_for_log(path),
             "api request (side-effecting)"
         );
-        self.send_with_retry_no_replay(|| self.build_get(path))
+        self.send_with_retry_no_replay(|| self.build_get(&url, path))
             .await
     }
 
@@ -1125,6 +1406,7 @@ impl ApiClient {
         path: &str,
         params: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "GET",
             path,
@@ -1133,7 +1415,7 @@ impl ApiClient {
         );
         let has_output = Self::params_have_output(params);
         self.send_with_retry(|| {
-            let req = self.inner.get(self.url(path)).query(params);
+            let req = self.inner.get(&url).query(params);
             let mut req = self.inject_output_query(req, path, has_output);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
@@ -1156,6 +1438,7 @@ impl ApiClient {
         path: &str,
         params: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "GET",
             path,
@@ -1164,7 +1447,7 @@ impl ApiClient {
         );
         let has_output = Self::params_have_output(params);
         self.send_with_retry_no_replay(|| {
-            let req = self.inner.get(self.url(path)).query(params);
+            let req = self.inner.get(&url).query(params);
             let mut req = self.inject_output_query(req, path, has_output);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
@@ -1186,10 +1469,11 @@ impl ApiClient {
         path: &str,
         auth_value: &str,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "GET", path, "api request (custom auth)");
         let auth_owned = auth_value.to_owned();
         self.send_with_retry(|| {
-            let req = self.inject_output_query(self.inner.get(self.url(path)), path, false);
+            let req = self.inject_output_query(self.inner.get(&url), path, false);
             req.header(AUTHORIZATION, auth_owned.clone())
         })
         .await
@@ -1203,6 +1487,7 @@ impl ApiClient {
         auth_value: &str,
         params: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "GET",
             path,
@@ -1214,7 +1499,7 @@ impl ApiClient {
         self.send_with_retry(|| {
             let req = self
                 .inner
-                .get(self.url(path))
+                .get(&url)
                 .header(AUTHORIZATION, auth_owned.clone())
                 .query(params);
             self.inject_output_query(req, path, has_output)
@@ -1228,6 +1513,7 @@ impl ApiClient {
         path: &str,
         params: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "GET",
             path,
@@ -1236,7 +1522,7 @@ impl ApiClient {
         );
         let has_output = Self::params_have_output(params);
         self.send_with_retry(|| {
-            let req = self.inner.get(self.url(path)).query(params);
+            let req = self.inner.get(&url).query(params);
             self.inject_output_query(req, path, has_output)
         })
         .await
@@ -1255,6 +1541,7 @@ impl ApiClient {
         path: &str,
         params: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "GET",
             path,
@@ -1263,7 +1550,7 @@ impl ApiClient {
         );
         let has_output = Self::params_have_output(params);
         self.send_with_retry_no_replay(|| {
-            let req = self.inner.get(self.url(path)).query(params);
+            let req = self.inner.get(&url).query(params);
             self.inject_output_query(req, path, has_output)
         })
         .await
@@ -1275,6 +1562,7 @@ impl ApiClient {
         path: &str,
         form: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "POST",
             path = %redact_path_for_log(path),
@@ -1282,7 +1570,7 @@ impl ApiClient {
             "api request"
         );
         self.send_with_retry(|| {
-            let mut req = self.inner.post(self.url(path)).form(form);
+            let mut req = self.inner.post(&url).form(form);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1297,14 +1585,119 @@ impl ApiClient {
         path: &str,
         form: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "POST",
             path = %redact_path_for_log(path),
             form = ?redact_form_for_log(form),
             "api request (no auth)"
         );
-        self.send_with_retry(|| self.inner.post(self.url(path)).form(form))
+        self.send_with_retry(|| self.inner.post(&url).form(form))
             .await
+    }
+
+    /// [`Self::post`] for a request that creates an object or repeats a side
+    /// effect each time it is applied: once it may have reached the server it
+    /// is never sent again. Only a connect failure is retried.
+    ///
+    /// A failure that leaves the outcome open is a
+    /// [`CliError::OutcomeUnknown`] whose hint is `check`. Redirects are not
+    /// followed, since following a 307/308 would send the body again.
+    pub async fn post_no_replay<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: &HashMap<String, String>,
+        check: &'static str,
+    ) -> Result<T, CliError> {
+        self.post_form_no_replay(path, form, self.auth_header(), check)
+            .await
+    }
+
+    /// [`Self::post_no_replay`] for an endpoint that may answer `202` with no
+    /// body at all, which is returned as `None`. A body that could not be read
+    /// or parsed is still a [`CliError::OutcomeUnknown`].
+    pub async fn post_no_replay_or_empty<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: &HashMap<String, String>,
+        check: &'static str,
+    ) -> Result<Option<T>, CliError> {
+        let auth = self.auth_header();
+        let buffered = self
+            .send_form_no_replay(path, form, auth.as_deref(), check)
+            .await?;
+        if buffered.status == reqwest::StatusCode::ACCEPTED
+            && buffered.body.as_ref().is_ok_and(Bytes::is_empty)
+        {
+            return Ok(None);
+        }
+        Self::handle_envelope_body(buffered.status, buffered.body)
+            .map(Some)
+            .map_err(|e| unless_refused(e, check))
+    }
+
+    /// [`Self::post_no_auth_raw`] sent once, with [`Self::post_no_replay`]'s
+    /// treatment of an open outcome. For exchanges that spend a one-time code.
+    pub async fn post_no_auth_raw_no_replay<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: &HashMap<String, String>,
+        check: &'static str,
+    ) -> Result<T, CliError> {
+        let buffered = self.send_form_no_replay(path, form, None, check).await?;
+        Self::handle_raw_body(buffered.status, buffered.body).map_err(|e| unless_refused(e, check))
+    }
+
+    /// [`Self::post_no_replay`] without authentication.
+    pub async fn post_no_auth_no_replay<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: &HashMap<String, String>,
+        check: &'static str,
+    ) -> Result<T, CliError> {
+        self.post_form_no_replay(path, form, None, check).await
+    }
+
+    /// Shared body of the envelope `*_no_replay` form POSTs.
+    async fn post_form_no_replay<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: &HashMap<String, String>,
+        auth: Option<String>,
+        check: &'static str,
+    ) -> Result<T, CliError> {
+        let buffered = self
+            .send_form_no_replay(path, form, auth.as_deref(), check)
+            .await?;
+        Self::handle_envelope_body(buffered.status, buffered.body)
+            .map_err(|e| unless_refused(e, check))
+    }
+
+    /// Send a form POST once and read its answer. A path that is refused here,
+    /// before anything is sent, keeps its own error.
+    async fn send_form_no_replay(
+        &self,
+        path: &str,
+        form: &HashMap<String, String>,
+        auth: Option<&str>,
+        check: &'static str,
+    ) -> Result<BufferedResponse, CliError> {
+        tracing::trace!(
+            method = "POST",
+            path = %redact_path_for_log(path),
+            form = ?redact_form_for_log(form),
+            "api request (no replay)"
+        );
+        let url = self.url(path)?;
+        self.send_no_replay_no_redirect(|| {
+            let req = self.no_redirect_envelope_client.post(&url).form(form);
+            match auth {
+                Some(auth) => req.header(AUTHORIZATION, auth),
+                None => req,
+            }
+        })
+        .await
+        .map_err(|e| unless_refused(e, check))
     }
 
     /// Perform an AUTHENTICATED form-encoded POST with NO retry loop — exactly
@@ -1321,6 +1714,7 @@ impl ApiClient {
         path: &str,
         form: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "POST",
             path = %redact_path_for_log(path),
@@ -1329,7 +1723,7 @@ impl ApiClient {
         );
         let resp = self
             .send_request_once(|| {
-                let mut req = self.inner.post(self.url(path)).form(form);
+                let mut req = self.inner.post(&url).form(form);
                 if let Some(auth) = self.auth_header() {
                     req = req.header(AUTHORIZATION, auth);
                 }
@@ -1360,7 +1754,7 @@ impl ApiClient {
             form = ?redact_form_for_log(form),
             "api request (single-attempt, no redirect)"
         );
-        let url = self.url(path);
+        let url = self.url(path)?;
         let resp = self
             .send_request_once(|| {
                 let mut req = self.no_redirect_envelope_client.post(&url).form(form);
@@ -1390,6 +1784,7 @@ impl ApiClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "GET",
             path = %redact_path_for_log(path),
@@ -1398,7 +1793,7 @@ impl ApiClient {
         let buffered = self
             .send_and_read_with_retry(
                 || {
-                    let mut req = self.inner.get(self.url(path)).query(query);
+                    let mut req = self.inner.get(&url).query(query);
                     if let Some(auth) = self.auth_header() {
                         req = req.header(AUTHORIZATION, auth);
                     }
@@ -1425,6 +1820,7 @@ impl ApiClient {
         form: &HashMap<String, String>,
         attempts: Attempts,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "POST",
             path = %redact_path_for_log(path),
@@ -1436,7 +1832,7 @@ impl ApiClient {
                 let buffered = self
                     .send_and_read_with_retry(
                         || {
-                            let mut req = self.inner.post(self.url(path)).form(form);
+                            let mut req = self.inner.post(&url).form(form);
                             if let Some(auth) = self.auth_header() {
                                 req = req.header(AUTHORIZATION, auth);
                             }
@@ -1454,7 +1850,6 @@ impl ApiClient {
                 )
             }
             Attempts::Once => {
-                let url = self.url(path);
                 let resp = self
                     .send_request_once(|| {
                         let mut req = self.no_redirect_envelope_client.post(&url).form(form);
@@ -1486,6 +1881,7 @@ impl ApiClient {
         &self,
         path: &str,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "DELETE",
             path = %redact_path_for_log(path),
@@ -1494,7 +1890,7 @@ impl ApiClient {
         let buffered = self
             .send_and_read_with_retry(
                 || {
-                    let mut req = self.inner.delete(self.url(path));
+                    let mut req = self.inner.delete(&url);
                     if let Some(auth) = self.auth_header() {
                         req = req.header(AUTHORIZATION, auth);
                     }
@@ -1518,8 +1914,9 @@ impl ApiClient {
         path: &str,
         form: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "POST", path, form = ?redact_form_for_log(form), "api request (no auth, raw)");
-        self.send_with_retry_raw(|| self.inner.post(self.url(path)).form(form))
+        self.send_with_retry_raw(|| self.inner.post(&url).form(form))
             .await
     }
 
@@ -1530,9 +1927,10 @@ impl ApiClient {
         path: &str,
         body: &Value,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "POST", path, body = %redact_secret_values_for_log(body), "api request (json)");
         self.send_with_retry(|| {
-            let mut req = self.inner.post(self.url(path)).json(body);
+            let mut req = self.inner.post(&url).json(body);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1556,26 +1954,45 @@ impl ApiClient {
     /// second application. A 3xx is a terminal [`CliError::Parse`] — whether
     /// the server acted before redirecting is unknown, so it is reported like
     /// a lost response and never followed or retried.
+    ///
+    /// With `check`, a failure that leaves the outcome open is a
+    /// [`CliError::OutcomeUnknown`] carrying it, as for
+    /// [`Self::post_no_replay`]. Pass `None` where repeating the call is safe.
     pub async fn post_json_no_replay<T: DeserializeOwned>(
         &self,
         path: &str,
         body: &Value,
+        check: Option<&'static str>,
     ) -> Result<T, CliError> {
         tracing::trace!(method = "POST", path, body = %redact_secret_values_for_log(body), "api request (json, no replay)");
-        let url = self.url(path);
+        let url = self.url(path)?;
+        self.send_no_replay_no_redirect(|| {
+            let mut req = self.no_redirect_envelope_client.post(&url).json(body);
+            if let Some(auth) = self.auth_header() {
+                req = req.header(AUTHORIZATION, auth);
+            }
+            req
+        })
+        .await
+        .and_then(|b| Self::handle_envelope_body(b.status, b.body))
+        .map_err(|e| match check {
+            Some(check) => unless_refused(e, check),
+            None => e,
+        })
+    }
+
+    /// Send under [`ReplayPolicy::Never`] and read the answer. A 3xx is a
+    /// terminal [`CliError::Parse`]; `build_request` must use
+    /// [`Self::no_redirect_envelope_client`].
+    async fn send_no_replay_no_redirect<F>(
+        &self,
+        build_request: F,
+    ) -> Result<BufferedResponse, CliError>
+    where
+        F: Fn() -> reqwest::RequestBuilder,
+    {
         let buffered = self
-            .send_and_read_with_retry(
-                || {
-                    let mut req = self.no_redirect_envelope_client.post(&url).json(body);
-                    if let Some(auth) = self.auth_header() {
-                        req = req.header(AUTHORIZATION, auth);
-                    }
-                    req
-                },
-                false,
-                ReplayPolicy::Never,
-                false,
-            )
+            .send_and_read_with_retry(build_request, false, ReplayPolicy::Never, false)
             .await?;
         if buffered.status.is_redirection() {
             return Err(CliError::Parse(
@@ -1584,7 +2001,7 @@ impl ApiClient {
                     .to_owned(),
             ));
         }
-        Self::handle_envelope_body(buffered.status, buffered.body)
+        Ok(buffered)
     }
 
     /// Perform a JSON POST and return the raw JSON body **without** the
@@ -1604,9 +2021,10 @@ impl ApiClient {
         path: &str,
         body: &Value,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "POST", path, body = %redact_secret_values_for_log(body), "api request (json, raw)");
         self.send_with_retry_raw(|| {
-            let mut req = self.inner.post(self.url(path)).json(body);
+            let mut req = self.inner.post(&url).json(body);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1631,9 +2049,10 @@ impl ApiClient {
     /// Callers are responsible for inspecting the returned 2xx body for any
     /// application-level error fields.
     pub async fn post_empty_raw<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "POST", path, "api request (empty body, raw)");
         self.send_with_retry_raw(|| {
-            let mut req = self.inner.post(self.url(path));
+            let mut req = self.inner.post(&url);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1659,9 +2078,10 @@ impl ApiClient {
     /// is stale), where sending `{}` with `Content-Type: application/json` would
     /// diverge from the documented bodyless contract.
     pub async fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "POST", path, "api request (empty body)");
         self.send_with_retry(|| {
-            let mut req = self.inner.post(self.url(path));
+            let mut req = self.inner.post(&url);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1683,9 +2103,10 @@ impl ApiClient {
         path: &str,
         body: &Value,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "PATCH", path, body = %redact_secret_values_for_log(body), "api request (json)");
         self.send_with_retry(|| {
-            let mut req = self.inner.patch(self.url(path)).json(body);
+            let mut req = self.inner.patch(&url).json(body);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1704,9 +2125,10 @@ impl ApiClient {
         path: &str,
         body: &Value,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "PUT", path, body = %redact_secret_values_for_log(body), "api request (json)");
         self.send_with_retry(|| {
-            let mut req = self.inner.put(self.url(path)).json(body);
+            let mut req = self.inner.put(&url).json(body);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1727,9 +2149,10 @@ impl ApiClient {
         path: &str,
         form: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "PATCH", path, form = ?redact_form_for_log(form), "api request");
         self.send_with_retry(|| {
-            let mut req = self.inner.patch(self.url(path)).form(form);
+            let mut req = self.inner.patch(&url).form(form);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1749,9 +2172,10 @@ impl ApiClient {
         path: &str,
         form: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "PUT", path, form = ?redact_form_for_log(form), "api request");
         self.send_with_retry(|| {
-            let mut req = self.inner.put(self.url(path)).form(form);
+            let mut req = self.inner.put(&url).form(form);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1771,9 +2195,10 @@ impl ApiClient {
     /// 5xx responses are still converted to `CliError::Api` via the
     /// standard error envelope.
     pub async fn get_partial_envelope(&self, path: &str) -> Result<(u16, Value), CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "GET", path, "api request (partial envelope)");
         self.send_with_retry_partial(|| {
-            let mut req = self.inject_output_query(self.inner.get(self.url(path)), path, false);
+            let mut req = self.inject_output_query(self.inner.get(&url), path, false);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1784,9 +2209,10 @@ impl ApiClient {
 
     /// Perform a DELETE request and unwrap the API envelope.
     pub async fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "DELETE", path = %redact_path_for_log(path), "api request");
         self.send_with_retry(|| {
-            let mut req = self.inner.delete(self.url(path));
+            let mut req = self.inner.delete(&url);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1801,6 +2227,7 @@ impl ApiClient {
         path: &str,
         params: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "DELETE",
             path,
@@ -1808,7 +2235,7 @@ impl ApiClient {
             "api request"
         );
         self.send_with_retry(|| {
-            let mut req = self.inner.delete(self.url(path)).query(params);
+            let mut req = self.inner.delete(&url).query(params);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1829,6 +2256,7 @@ impl ApiClient {
         path: &str,
         params: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(
             method = "DELETE",
             path,
@@ -1836,7 +2264,7 @@ impl ApiClient {
             "api request"
         );
         self.send_with_retry_scrubbed(|| {
-            let mut req = self.inner.delete(self.url(path)).query(params);
+            let mut req = self.inner.delete(&url).query(params);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1865,7 +2293,7 @@ impl ApiClient {
             params = ?redact_form_for_log(params),
             "api request (single-attempt, no redirect)"
         );
-        let url = self.url(path);
+        let url = self.url(path)?;
         let resp = self
             .send_request_once(|| {
                 let mut req = self.no_redirect_envelope_client.delete(&url).query(params);
@@ -1907,9 +2335,10 @@ impl ApiClient {
         path: &str,
         form: &HashMap<String, String>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "DELETE", path, form = ?redact_form_for_log(form), "api request");
         self.send_with_retry(|| {
-            let mut req = self.inner.delete(self.url(path)).form(form);
+            let mut req = self.inner.delete(&url).form(form);
             if let Some(auth) = self.auth_header() {
                 req = req.header(AUTHORIZATION, auth);
             }
@@ -1937,14 +2366,13 @@ impl ApiClient {
     /// bytes written.
     ///
     /// This is the canonical helper for large authenticated binary/streamed
-    /// downloads (signed PDFs, audit bundles). Unlike `read_user_asset`, which
-    /// buffers the whole body via `resp.bytes().await`, this streams the body
+    /// downloads (signed PDFs, audit bundles). It streams the body
     /// in chunks via [`reqwest::Response::bytes_stream`] and writes them with
     /// [`tokio::io::AsyncWriteExt`], so memory stays bounded regardless of
     /// file size.
     ///
     /// **Timeout:** uses the dedicated [`Self::streaming_client`] (connect
-    /// timeout only, no overall body timeout) so a multi-MB download is never
+    /// and idle timeouts, no overall body timeout) so a multi-MB download is never
     /// killed mid-stream by the pooled client's [`DEFAULT_TIMEOUT_SECS`].
     ///
     /// **Error detection:** a non-2xx status is treated as an error — the
@@ -1958,10 +2386,12 @@ impl ApiClient {
     /// **Atomicity:** the body streams to a sibling `<output_path>.partial`
     /// temp file in the same directory, is flushed and `sync_all`'d, then
     /// atomically [`tokio::fs::rename`]d onto `output_path` only on full
-    /// success. On *any* error during streaming/write/flush/rename the temp
-    /// file is removed (best effort) and the error returned, so a mid-stream
-    /// failure never leaves a truncated file at `output_path` and never
-    /// clobbers a pre-existing file there.
+    /// success. On *any* error or cancellation during streaming/write/flush/
+    /// rename the temp file is removed (best effort), so a mid-stream failure
+    /// never leaves a truncated file at `output_path` and never clobbers a
+    /// pre-existing file there. A symbolic link at `output_path` keeps pointing
+    /// where it did and its target is replaced; a device or pipe is written to
+    /// directly.
     ///
     /// Uses the bearer token directly (no envelope unwrap, no retry layer):
     /// the body is consumed exactly once as a stream, which the retry path
@@ -1971,8 +2401,9 @@ impl ApiClient {
         path: &str,
         output_path: &std::path::Path,
     ) -> Result<u64, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "GET", path, "api request (stream download)");
-        let mut req = self.streaming_client.get(self.url(path));
+        let mut req = self.streaming_client.get(&url);
         if let Some(auth) = self.auth_header() {
             req = req.header(AUTHORIZATION, auth);
         }
@@ -1985,20 +2416,7 @@ impl ApiClient {
             return Err(Self::stream_error(resp).await);
         }
 
-        // Stream to a UNIQUE sibling temp file, then atomically rename on
-        // success so a mid-stream failure never leaves a partial at
-        // `output_path` and two concurrent downloads of the same target never
-        // collide on (or clobber) each other's temp.
-        //
-        // FIX E: create the temp as a DISTINCT first step. If `create_new`
-        // fails (the unique path is somehow already taken, a permission error,
-        // etc.) we return immediately WITHOUT any cleanup — we must never
-        // `remove_file` a path this invocation did not create. Only once the
-        // temp is confirmed ours do we enter the cleanup-bearing finalize path.
-        let temp_path = Self::partial_path(output_path);
-        let file = Self::create_temp(&temp_path).await?;
-        let written = Self::stream_to_temp(resp, file).await;
-        Self::finalize_download(written, &temp_path, output_path).await
+        Self::save_response(resp, output_path, ExistingFile::Replace, |_, _| {}).await
     }
 
     // ─── File Share consumption (optional `x-ve-password`) ──────────────────
@@ -2040,17 +2458,17 @@ impl ApiClient {
         path: &str,
         password: Option<&SecretString>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "GET", path, "api request (optional password)");
         let Some(password) = password else {
             // No password → preserve the existing redirect-following behavior
             // exactly.
-            return self.send_with_retry(|| self.build_get(path)).await;
+            return self.send_with_retry(|| self.build_get(&url, path)).await;
         };
         // Password present → parse once (fail fast on a bad value) and send on
         // the no-redirect ENVELOPE client (it carries the ordinary request
         // timeout), failing closed on any 3xx.
         let password_header = build_password_header(password)?;
-        let url = self.url(path);
         self.send_no_redirect(|| {
             // Apply `?output=<detail>` injection on the no-redirect GET BEFORE
             // attaching auth/password headers, honoring the deny-substring
@@ -2083,13 +2501,14 @@ impl ApiClient {
         form: &HashMap<String, String>,
         password: Option<&SecretString>,
     ) -> Result<T, CliError> {
+        let url = self.url(path)?;
         tracing::trace!(method = "POST", path, form = ?redact_form_for_log(form), "api request (optional password)");
         let Some(password) = password else {
             // No password → preserve the existing redirect-following behavior
             // exactly (identical to `post`).
             return self
                 .send_with_retry(|| {
-                    let mut req = self.inner.post(self.url(path)).form(form);
+                    let mut req = self.inner.post(&url).form(form);
                     if let Some(auth) = self.auth_header() {
                         req = req.header(AUTHORIZATION, auth);
                     }
@@ -2098,7 +2517,6 @@ impl ApiClient {
                 .await;
         };
         let password_header = build_password_header(password)?;
-        let url = self.url(path);
         // Send on the no-redirect ENVELOPE client (it carries the ordinary
         // request timeout), failing closed on any 3xx.
         self.send_no_redirect(|| {
@@ -2109,6 +2527,37 @@ impl ApiClient {
             req.header(PASSWORD_HEADER, password_header.clone())
         })
         .await
+    }
+
+    /// [`Self::post_no_replay`] with an optional `x-ve-password` header.
+    pub async fn post_with_password_no_replay<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: &HashMap<String, String>,
+        password: Option<&SecretString>,
+        check: &'static str,
+    ) -> Result<T, CliError> {
+        let Some(password) = password else {
+            return self.post_no_replay(path, form, check).await;
+        };
+        tracing::trace!(
+            method = "POST",
+            path = %redact_path_for_log(path),
+            form = ?redact_form_for_log(form),
+            "api request (password, no replay)"
+        );
+        let url = self.url(path)?;
+        let password_header = build_password_header(password)?;
+        self.send_no_replay_no_redirect(|| {
+            let mut req = self.no_redirect_envelope_client.post(&url).form(form);
+            if let Some(auth) = self.auth_header() {
+                req = req.header(AUTHORIZATION, auth);
+            }
+            req.header(PASSWORD_HEADER, password_header.clone())
+        })
+        .await
+        .and_then(|b| Self::handle_envelope_body(b.status, b.body))
+        .map_err(|e| unless_refused(e, check))
     }
 
     /// Perform a form-encoded POST whose form body may carry a sensitive value
@@ -2133,7 +2582,7 @@ impl ApiClient {
         form: &HashMap<String, String>,
     ) -> Result<T, CliError> {
         tracing::trace!(method = "POST", path, form = ?redact_form_for_log(form), "api request (sensitive form, fail-closed)");
-        let url = self.url(path);
+        let url = self.url(path)?;
         self.send_no_redirect(|| {
             let mut req = self.no_redirect_envelope_client.post(&url).form(form);
             if let Some(auth) = self.auth_header() {
@@ -2166,6 +2615,30 @@ impl ApiClient {
         output_path: &std::path::Path,
         password: Option<&SecretString>,
     ) -> Result<u64, CliError> {
+        self.download_with_password_inner(path, output_path, password, ExistingFile::Replace)
+            .await
+    }
+
+    /// [`Self::download_file_stream_with_password`] that never replaces an
+    /// existing file: it fails with an `AlreadyExists` I/O error instead.
+    pub async fn download_file_stream_with_password_no_clobber(
+        &self,
+        path: &str,
+        output_path: &std::path::Path,
+        password: Option<&SecretString>,
+    ) -> Result<u64, CliError> {
+        self.download_with_password_inner(path, output_path, password, ExistingFile::Keep)
+            .await
+    }
+
+    /// Shared body of the optional-password downloads.
+    async fn download_with_password_inner(
+        &self,
+        path: &str,
+        output_path: &std::path::Path,
+        password: Option<&SecretString>,
+        existing: ExistingFile,
+    ) -> Result<u64, CliError> {
         tracing::trace!(
             method = "GET",
             path,
@@ -2181,7 +2654,7 @@ impl ApiClient {
             ),
             None => (&self.streaming_client, None),
         };
-        let url = self.url(path);
+        let url = self.url(path)?;
         // Route the initial response through the shared 429 → RateLimit +
         // 502-504-retry seam BEFORE streaming the body. The body is not
         // consumed on any error path, so re-issuing the GET per retry is safe.
@@ -2218,10 +2691,87 @@ impl ApiClient {
             return Err(Self::stream_error(resp).await);
         }
 
-        let temp_path = Self::partial_path(output_path);
-        let file = Self::create_temp(&temp_path).await?;
-        let written = Self::stream_to_temp(resp, file).await;
-        Self::finalize_download(written, &temp_path, output_path).await
+        Self::save_response(resp, output_path, existing, |_, _| {}).await
+    }
+
+    /// Save a successful response body at `output_path` as `existing` allows,
+    /// returning the bytes written.
+    ///
+    /// When replacing, a device or pipe is written to directly. Everything
+    /// else goes through [`Self::save_body`].
+    pub(crate) async fn save_response<F>(
+        resp: reqwest::Response,
+        output_path: &std::path::Path,
+        existing: ExistingFile,
+        progress: F,
+    ) -> Result<u64, CliError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        if existing == ExistingFile::Replace && is_device_or_pipe(output_path) {
+            ensure_whole_file(&resp)?;
+            let mut target = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(output_path)
+                .await?;
+            return Self::write_body(resp, &mut target, progress).await;
+        }
+        Self::save_body(resp, output_path, existing, |_| Ok(()), progress)
+            .await
+            .map(|(written, ())| written)
+    }
+
+    /// Save a successful response body at `output_path` through a unique
+    /// sibling temp file, reporting `(bytes so far, declared total)` to
+    /// `progress`.
+    ///
+    /// The temp file is synced, passed to `check`, and only then moved into
+    /// place as `existing` allows. On any failure, one from `check` included,
+    /// and on cancellation, the temp file is removed and `output_path` is left
+    /// as it was. Returns the byte count and what `check` returned.
+    ///
+    /// Replacing a symbolic link replaces the file it points to, not the link.
+    /// `output_path` must not be a device or pipe.
+    pub(crate) async fn save_body<T, E, C, F>(
+        resp: reqwest::Response,
+        output_path: &std::path::Path,
+        existing: ExistingFile,
+        check: C,
+        progress: F,
+    ) -> Result<(u64, T), E>
+    where
+        T: Send + 'static,
+        E: From<CliError> + Send + 'static,
+        C: FnOnce(&std::path::Path) -> Result<T, E> + Send + 'static,
+        F: FnMut(u64, Option<u64>),
+    {
+        ensure_whole_file(&resp)?;
+        let target = match existing {
+            ExistingFile::Replace => follow_links(output_path).await.map_err(CliError::Io)?,
+            ExistingFile::Keep => output_path.to_path_buf(),
+        };
+        let temp_path = Self::partial_path(&target);
+        let (temp, file) = Self::create_temp(&temp_path, &target).await?;
+        let written = Self::stream_to_temp(resp, file, progress).await?;
+        let checked_path = temp_path.clone();
+        let checked = tokio::task::spawn_blocking(move || check(&checked_path))
+            .await
+            .unwrap_or_else(|join| {
+                Err(CliError::Parse(format!("checking the download failed: {join}")).into())
+            })?;
+        match existing {
+            ExistingFile::Replace => {
+                Self::finalize_download(&temp_path, &target).await?;
+                // The temp file is the output now.
+                temp.keep();
+            }
+            // The output is a second link or a copy; dropping `temp` removes
+            // the temp name.
+            ExistingFile::Keep => {
+                Self::finalize_download_no_clobber(&temp_path, &target).await?;
+            }
+        }
+        Ok((written, checked))
     }
 
     /// Stream a bearer-authenticated binary GET to disk, refusing anything that
@@ -2249,7 +2799,8 @@ impl ApiClient {
         path: &str,
         output_path: &std::path::Path,
     ) -> Result<u64, CliError> {
-        self.download_strict_inner(path, output_path, false).await
+        self.download_strict_inner(path, output_path, ExistingFile::Replace)
+            .await
     }
 
     /// [`Self::download_file_stream_strict`] that never replaces an existing
@@ -2261,20 +2812,21 @@ impl ApiClient {
         path: &str,
         output_path: &std::path::Path,
     ) -> Result<u64, CliError> {
-        self.download_strict_inner(path, output_path, true).await
+        self.download_strict_inner(path, output_path, ExistingFile::Keep)
+            .await
     }
 
-    /// Shared body of the strict downloads; `no_clobber` picks how the temp
+    /// Shared body of the strict downloads; `existing` picks how the temp
     /// file is moved into place.
     async fn download_strict_inner(
         &self,
         path: &str,
         output_path: &std::path::Path,
-        no_clobber: bool,
+        existing: ExistingFile,
     ) -> Result<u64, CliError> {
         tracing::trace!(method = "GET", path, "api request (strict stream download)");
         let client = &self.no_redirect_streaming_client;
-        let url = self.url(path);
+        let url = self.url(path)?;
         let resp = self
             .send_streaming_with_retry(
                 || {
@@ -2302,14 +2854,7 @@ impl ApiClient {
             return Err(Self::json_instead_of_file(resp).await);
         }
 
-        let temp_path = Self::partial_path(output_path);
-        let file = Self::create_temp(&temp_path).await?;
-        let written = Self::stream_to_temp(resp, file).await;
-        if no_clobber {
-            Self::finalize_download_no_clobber(written, &temp_path, output_path).await
-        } else {
-            Self::finalize_download(written, &temp_path, output_path).await
-        }
+        Self::save_response(resp, output_path, existing, |_, _| {}).await
     }
 
     /// Stream a bearer-authenticated file GET to disk, accepting only the
@@ -2332,6 +2877,7 @@ impl ApiClient {
     ///   server's `error.params`) instead of retrying blindly, so the caller
     ///   can honour `retry_after_seconds`. A numeric `Retry-After` header is
     ///   copied into `params.retry_after_seconds` when the body lacks one;
+    /// - refuses a device or pipe as `output_path` before sending anything;
     /// - runs `verify` on the complete temp file. Only `Ok` renames it onto
     ///   `output_path`; an `Err` deletes the temp file and is returned, so a
     ///   file that fails verification never reaches `output_path` and any file
@@ -2362,8 +2908,9 @@ impl ApiClient {
             path,
             "api request (verified stream download)"
         );
+        ensure_regular_output(output_path)?;
         let client = &self.no_redirect_streaming_client;
-        let url = self.url(path);
+        let url = self.url(path)?;
         let resp = self
             .send_streaming_with_retry_inner(
                 || {
@@ -2432,29 +2979,10 @@ impl ApiClient {
             .into());
         }
 
-        let temp_path = Self::partial_path(output_path);
-        let file = Self::create_temp(&temp_path).await?;
-        let written = Self::stream_to_temp(resp, file).await;
-        if let Err(e) = written {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(e.into());
-        }
-        let verify_path = temp_path.clone();
-        let outcome = tokio::task::spawn_blocking(move || verify(&verify_path))
-            .await
-            .unwrap_or_else(|join| {
-                Err(CliError::Parse(format!("verifying the download failed: {join}")).into())
-            });
-        let verified = match outcome {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                return Err(e);
-            }
-        };
-        // The byte count `finalize_download` passes through is not used here:
-        // `verify` may have shortened the file, and owns what it reports.
-        Self::finalize_download(Ok(0), &temp_path, output_path).await?;
+        // `verify` may shorten the file, and owns what it reports, so the byte
+        // count is not returned.
+        let (_, verified) =
+            Self::save_body(resp, output_path, ExistingFile::Replace, verify, |_, _| {}).await?;
         Ok(verified)
     }
 
@@ -2522,12 +3050,12 @@ impl ApiClient {
     /// Turn a non-2xx streaming response into its error, reading the body
     /// under [`ERROR_BODY_CAP`] and [`ERROR_BODY_DEADLINE`].
     ///
-    /// BOUNDED. The streaming clients carry a CONNECT timeout only and no
+    /// BOUNDED. The streaming clients carry connect and idle timeouts only and no
     /// overall body timeout, so an unbounded `resp.json()` would hang forever
     /// on a non-2xx that dribbles chunked bytes and never terminates, and a
     /// fast enormous body would be buffered whole. The 429 path guards the
     /// identical hang with the same bounded reader.
-    async fn stream_error(resp: reqwest::Response) -> CliError {
+    pub(crate) async fn stream_error(resp: reqwest::Response) -> CliError {
         let http_status = resp.status().as_u16();
         let read = tokio::time::timeout(
             ERROR_BODY_DEADLINE,
@@ -2597,12 +3125,36 @@ impl ApiClient {
         output_path: &std::path::Path,
         password: Option<&SecretString>,
     ) -> Result<u64, CliError> {
+        self.download_preview_inner(path, output_path, password, ExistingFile::Replace)
+            .await
+    }
+
+    /// [`Self::download_preview_following_redirect`] that never replaces an
+    /// existing file: it fails with an `AlreadyExists` I/O error instead.
+    pub async fn download_preview_following_redirect_no_clobber(
+        &self,
+        path: &str,
+        output_path: &std::path::Path,
+        password: Option<&SecretString>,
+    ) -> Result<u64, CliError> {
+        self.download_preview_inner(path, output_path, password, ExistingFile::Keep)
+            .await
+    }
+
+    /// Shared body of the preview downloads.
+    async fn download_preview_inner(
+        &self,
+        path: &str,
+        output_path: &std::path::Path,
+        password: Option<&SecretString>,
+        existing: ExistingFile,
+    ) -> Result<u64, CliError> {
         tracing::trace!(
             method = "GET",
             path,
             "api request (preview, manual redirect)"
         );
-        let request_url = self.url(path);
+        let request_url = self.url(path)?;
         // Parse the password ONCE (fail fast, no panic) so the retry closure is
         // non-fallible and just clones the sensitive header per attempt.
         let password_header = password.map(build_password_header).transpose()?;
@@ -2639,11 +3191,11 @@ impl ApiClient {
                 .send_streaming_with_retry(|| self.build_follow_request(follow_url.clone()), true)
                 .await?;
             return self
-                .finalize_streamed_response(follow_resp, output_path, true)
+                .finalize_streamed_response(follow_resp, output_path, existing, true)
                 .await;
         }
 
-        self.finalize_streamed_response(resp, output_path, false)
+        self.finalize_streamed_response(resp, output_path, existing, false)
             .await
     }
 
@@ -2671,7 +3223,8 @@ impl ApiClient {
     /// logic is unit-testable without a live server. Reads the `Location`
     /// header, resolves a relative reference against `request_url` via
     /// [`reqwest::Url::join`] (an absolute `Location` replaces it wholesale),
-    /// and rejects any scheme other than `http`/`https`. Returns
+    /// and rejects any scheme other than `http`/`https`, and `http` when the
+    /// request itself used `https`. Returns
     /// [`CliError::Parse`] when the header is missing, unreadable, unparseable,
     /// or carries a disallowed scheme.
     fn resolve_redirect_location(
@@ -2697,7 +3250,10 @@ impl ApiClient {
                 "could not resolve the preview redirect target: {e}"
             ))
         })?;
-        if !matches!(resolved.scheme(), "http" | "https") {
+        // An encrypted request never continues over plain HTTP.
+        if !matches!(resolved.scheme(), "http" | "https")
+            || (base.scheme() == "https" && resolved.scheme() != "https")
+        {
             return Err(CliError::Parse(format!(
                 "preview redirect target uses an unsupported scheme: {}",
                 resolved.scheme()
@@ -2718,6 +3274,7 @@ impl ApiClient {
         &self,
         resp: reqwest::Response,
         output_path: &std::path::Path,
+        existing: ExistingFile,
         is_follow: bool,
     ) -> Result<u64, CliError> {
         let status = resp.status();
@@ -2758,7 +3315,7 @@ impl ApiClient {
             }
             // BOUNDED, and an unreadable body is MARKED rather than silently
             // becoming a bodyless-looking error. Same reasoning as
-            // `download_file_stream`: this client has a CONNECT timeout only, so
+            // `download_file_stream`: this client has no overall body timeout, so
             // an unbounded `resp.json()` could hang forever on a chunked body
             // that never terminates. The same pattern applies to every non-2xx
             // read in this file; all of them must stay bounded.
@@ -2788,130 +3345,68 @@ impl ApiClient {
             }
             return Err(Self::extract_error(&body, http_status).into());
         }
-        let temp_path = Self::partial_path(output_path);
-        let file = Self::create_temp(&temp_path).await?;
-        let mut written = Self::stream_to_temp(resp, file).await;
+        let saved = Self::save_response(resp, output_path, existing, |_, _| {}).await;
         // On the FOLLOW response the body streams from the redirect target,
         // whose URL embeds a short-lived download_token. A mid-stream
         // `reqwest::Error` carries that URL in its Display, so scrub it before it
         // can reach stderr / logs (H3 streaming-path audit). The primary
         // (non-follow) response streams from the API path, which carries no
         // secret in its URL, so it is left intact.
-        if is_follow && let Err(CliError::Http(e)) = written {
-            written = Err(CliError::Http(e.without_url()));
+        match saved {
+            Ok(written) => Ok(written),
+            Err(CliError::Http(e)) if is_follow => Err(CliError::Http(e.without_url())),
+            Err(e) => Err(e),
         }
-        Self::finalize_download(written, &temp_path, output_path).await
     }
 
-    /// Resolve a streaming download to its final state.
-    ///
-    /// On a streaming success, atomically replaces `output_path` with
-    /// `temp_path` (see [`Self::atomic_replace`]) and returns the byte count.
-    /// On *any* streaming or rename failure, removes `temp_path` (best effort)
-    /// and returns the error, guaranteeing no partial/truncated file is left at
-    /// `output_path`. By contract this is only ever called AFTER
-    /// [`Self::create_temp`] has succeeded (FIX E), so `temp_path` is always a
-    /// file THIS invocation created — the cleanup never touches a stale or
-    /// unrelated file. Split out so the rename/cleanup contract is unit-testable
-    /// without a live server.
+    /// Replace `output_path` with the complete `temp_path` (see
+    /// [`Self::atomic_replace`]), keeping the permissions of the file it
+    /// replaces. On failure `temp_path` is left for its [`CreatedFile`] guard.
     async fn finalize_download(
-        streamed: Result<u64, CliError>,
         temp_path: &std::path::Path,
         output_path: &std::path::Path,
-    ) -> Result<u64, CliError> {
-        match streamed {
-            Ok(written) => match Self::atomic_replace(temp_path, output_path).await {
-                Ok(()) => Ok(written),
-                Err(e) => {
-                    // Rename failed (e.g. cross-device, permissions): clean up
-                    // the temp and surface the error.
-                    let _ = tokio::fs::remove_file(temp_path).await;
-                    Err(CliError::Io(e))
-                }
-            },
-            Err(e) => {
-                // Streaming/write/flush failed: remove the partial (best
-                // effort) so no truncated file is left behind.
-                let _ = tokio::fs::remove_file(temp_path).await;
-                Err(e)
-            }
-        }
+    ) -> Result<(), CliError> {
+        #[cfg(unix)]
+        Self::copy_mode(output_path, temp_path).await;
+        Self::atomic_replace(temp_path, output_path)
+            .await
+            .map_err(CliError::Io)
     }
 
     /// [`Self::finalize_download`] that never replaces an existing file.
     ///
     /// The temp file is hard-linked to `output_path`, which fails if anything
-    /// is already there, and then removed (a failure to remove it is logged as
-    /// a warning naming both paths). Where hard links are unsupported, the
-    /// bytes are copied into a file created with `create_new`, which also
-    /// refuses an existing file. On every failure the temp file is removed.
+    /// is already there, a symbolic link included. Where hard links are
+    /// unsupported, the bytes are copied into a file created with
+    /// `create_new`, which refuses the same. The temp file is left for its
+    /// [`CreatedFile`] guard.
     async fn finalize_download_no_clobber(
-        streamed: Result<u64, CliError>,
         temp_path: &std::path::Path,
         output_path: &std::path::Path,
-    ) -> Result<u64, CliError> {
-        let written = match streamed {
-            Ok(written) => written,
-            Err(e) => {
-                Self::remove_temp_or_warn(temp_path, output_path).await;
-                return Err(e);
-            }
-        };
+    ) -> Result<(), CliError> {
         match tokio::fs::hard_link(temp_path, output_path).await {
-            Ok(()) => {
-                Self::remove_temp_or_warn(temp_path, output_path).await;
-                Ok(written)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Self::remove_temp_or_warn(temp_path, output_path).await;
-                Err(CliError::Io(e))
-            }
-            Err(_) => {
-                let copied = Self::copy_into_new_file(temp_path, output_path).await;
-                Self::remove_temp_or_warn(temp_path, output_path).await;
-                copied.map(|()| written).map_err(CliError::Io)
-            }
-        }
-    }
-
-    /// Remove a download's temp file, logging a warning that names both
-    /// paths when that fails.
-    async fn remove_temp_or_warn(temp_path: &std::path::Path, output_path: &std::path::Path) {
-        if let Err(e) = tokio::fs::remove_file(temp_path).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                "could not remove the temporary file {} (download target {}): {e}",
-                temp_path.display(),
-                output_path.display()
-            );
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(CliError::Io(e)),
+            Err(_) => Self::copy_into_new_file(temp_path, output_path)
+                .await
+                .map_err(CliError::Io),
         }
     }
 
     /// Copy `temp_path` into a NEW file at `output_path` (`create_new`, so an
     /// existing file is refused and left alone), then sync it. If the copy or
-    /// sync fails, the file this call created is removed. The temp file is
-    /// left for the caller.
+    /// sync fails or is cancelled, the file this call created is removed. The
+    /// temp file is left for the caller.
     async fn copy_into_new_file(
         temp_path: &std::path::Path,
         output_path: &std::path::Path,
     ) -> std::io::Result<()> {
-        let mut dest = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(output_path)
-            .await?;
-        let copied = async {
-            let mut src = tokio::fs::File::open(temp_path).await?;
-            tokio::io::copy(&mut src, &mut dest).await?;
-            dest.sync_all().await
-        }
-        .await;
-        if copied.is_err() {
-            drop(dest);
-            let _ = tokio::fs::remove_file(output_path).await;
-        }
-        copied
+        let (created, mut dest) = CreatedFile::create(output_path, None).await?;
+        let mut src = tokio::fs::File::open(temp_path).await?;
+        tokio::io::copy(&mut src, &mut dest).await?;
+        dest.sync_all().await?;
+        created.keep();
+        Ok(())
     }
 
     /// Portably move `temp` onto `dest`, replacing any existing `dest` WITHOUT
@@ -3016,48 +3511,117 @@ impl ApiClient {
     fn partial_path(output_path: &std::path::Path) -> std::path::PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let suffix = format!(".{}.{n}.partial", std::process::id());
+        if let Some(base) = output_path.file_name()
+            && base.len() > MAX_TEMP_BASE_BYTES
+        {
+            let mut short = String::new();
+            for c in base.to_string_lossy().chars() {
+                if short.len() + c.len_utf8() > MAX_TEMP_BASE_BYTES {
+                    break;
+                }
+                short.push(c);
+            }
+            return output_path.with_file_name(short + &suffix);
+        }
         let mut name = output_path.as_os_str().to_owned();
-        name.push(format!(".{}.{n}.partial", std::process::id()));
+        name.push(suffix);
         std::path::PathBuf::from(name)
     }
 
     /// Create the streaming temp file with `create_new(true)`.
     ///
-    /// Kept as a DISTINCT step (FIX E) so the caller can establish temp
-    /// ownership BEFORE entering any cleanup-bearing path. `create_new(true)`
-    /// fails (rather than truncating) if a file already exists at the unique
-    /// path; on that — or any other open error — the caller returns the error
-    /// immediately and must NOT remove the path, because this invocation never
-    /// created it. Only after this returns `Ok` does the temp belong to us and
-    /// become eligible for cleanup.
-    async fn create_temp(temp_path: &std::path::Path) -> Result<tokio::fs::File, CliError> {
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temp_path)
+    /// It fails (rather than truncating) if a file already exists at the unique
+    /// path, and that file is left alone: only a file this call created gets
+    /// the [`CreatedFile`] guard that removes it.
+    ///
+    /// On Unix, when `output_path` is an existing file, the temp file is
+    /// created with no group or other access that file lacks.
+    async fn create_temp(
+        temp_path: &std::path::Path,
+        output_path: &std::path::Path,
+    ) -> Result<(CreatedFile, tokio::fs::File), CliError> {
+        #[cfg(unix)]
+        // The owner keeps access until the exact mode is set at the end.
+        let mode = Self::existing_mode(output_path).await.map(|m| m | 0o600);
+        #[cfg(not(unix))]
+        let mode = {
+            let _ = output_path;
+            None
+        };
+        CreatedFile::create(temp_path, mode)
             .await
             .map_err(CliError::Io)
     }
 
-    /// Stream a (already validated 2xx) response body into the already-created
-    /// temp `file`, returning the byte count. The caller owns rename/cleanup of
-    /// the temp path.
-    ///
-    /// The temp is created up-front by [`Self::create_temp`] and passed in here,
-    /// so this function never touches the filesystem namespace — it only writes
-    /// to a handle the caller already confirmed it owns (FIX E).
-    async fn stream_to_temp(
+    /// Permission bits of the regular file at `path`, or `None` without one.
+    #[cfg(unix)]
+    async fn existing_mode(path: &std::path::Path) -> Option<u32> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = tokio::fs::metadata(path).await.ok()?;
+        meta.is_file().then(|| meta.permissions().mode() & 0o777)
+    }
+
+    /// Give `temp_path` the permission bits of the file it is about to
+    /// replace. Best effort, since some file systems have none.
+    #[cfg(unix)]
+    async fn copy_mode(output_path: &std::path::Path, temp_path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Some(mode) = Self::existing_mode(output_path).await
+            && let Err(e) =
+                tokio::fs::set_permissions(temp_path, std::fs::Permissions::from_mode(mode)).await
+        {
+            tracing::warn!(
+                "could not keep the permissions of {}: {e}",
+                output_path.display()
+            );
+        }
+    }
+
+    /// Write a response body to `file` and flush it, reporting
+    /// `(bytes so far, declared total)` to `progress` after every chunk. A 206
+    /// body that is not as long as its range says is an error.
+    pub(crate) async fn write_body<F>(
         resp: reqwest::Response,
-        mut file: tokio::fs::File,
-    ) -> Result<u64, CliError> {
+        file: &mut tokio::fs::File,
+        mut progress: F,
+    ) -> Result<u64, CliError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        let total = resp.content_length();
+        let range_len = whole_range_len(&resp);
         let mut written: u64 = 0;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(CliError::Http)?;
             file.write_all(&chunk).await.map_err(CliError::Io)?;
             written = written.saturating_add(chunk.len() as u64);
+            progress(written, total);
         }
+        // A buffered write reports its error only here.
         file.flush().await.map_err(CliError::Io)?;
+        if let Some(expected) = range_len
+            && written != expected
+        {
+            return Err(CliError::Parse(format!(
+                "the server sent {written} of the {expected} bytes it announced; the download \
+                 is incomplete"
+            )));
+        }
+        Ok(written)
+    }
+
+    /// [`Self::write_body`] into a temp file, then sync it.
+    async fn stream_to_temp<F>(
+        resp: reqwest::Response,
+        mut file: tokio::fs::File,
+        progress: F,
+    ) -> Result<u64, CliError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        let written = Self::write_body(resp, &mut file, progress).await?;
         // Cheap durability barrier before the atomic rename so the renamed
         // file's contents are on disk, not just in the page cache.
         file.sync_all().await.map_err(CliError::Io)?;
@@ -4156,7 +4720,7 @@ impl ApiClient {
     /// streaming clients
     /// ([`Self::build_streaming_client`] /
     /// [`Self::build_no_redirect_streaming_client`]) are deliberately built with
-    /// a CONNECT timeout only and no overall body timeout, so a 429 using
+    /// connect and idle timeouts only and no overall body timeout, so a 429 using
     /// chunked transfer-encoding that dribbles a byte occasionally and never
     /// terminates would block a download **forever**. A fast multi-gigabyte body
     /// is the same class.
@@ -4938,7 +5502,10 @@ mod tests {
         )
         .expect("client builds");
         let req = client
-            .build_get("/org/123/details/")
+            .build_get(
+                &client.url("/org/123/details/").expect("valid path"),
+                "/org/123/details/",
+            )
             .build()
             .expect("request builds");
         assert_eq!(req.method(), reqwest::Method::GET);
@@ -4955,13 +5522,19 @@ mod tests {
         .expect("client builds");
         // download path must never get `?output=`.
         let dl = client
-            .build_get("/storage/n/read/")
+            .build_get(
+                &client.url("/storage/n/read/").expect("valid path"),
+                "/storage/n/read/",
+            )
             .build()
             .expect("request builds");
         assert!(dl.url().query().is_none(), "download path must not inject");
         // oauth path must never get `?output=`.
         let oauth = client
-            .build_get("/oauth/authorize/")
+            .build_get(
+                &client.url("/oauth/authorize/").expect("valid path"),
+                "/oauth/authorize/",
+            )
             .build()
             .expect("request builds");
         assert!(oauth.url().query().is_none(), "oauth must not inject");
@@ -4972,7 +5545,10 @@ mod tests {
         let client =
             ApiClient::new("https://api.example/current", Some("tok".to_owned())).expect("builds");
         let req = client
-            .build_get("/org/123/details/")
+            .build_get(
+                &client.url("/org/123/details/").expect("valid path"),
+                "/org/123/details/",
+            )
             .build()
             .expect("request builds");
         assert!(req.url().query().is_none(), "no --detail → no output param");
@@ -5005,7 +5581,7 @@ mod tests {
         let has_output = ApiClient::params_have_output(&params);
         let req = client
             .inner
-            .get(client.url("/storage/search/"))
+            .get(client.url("/storage/search/").expect("valid path"))
             .query(&params);
         let req = client
             .inject_output_query(req, "/storage/search/", has_output)
@@ -5035,7 +5611,7 @@ mod tests {
         let has_output = ApiClient::params_have_output(&params);
         let req = client
             .inner
-            .get(client.url("/storage/search/"))
+            .get(client.url("/storage/search/").expect("valid path"))
             .query(&params);
         let req = client
             .inject_output_query(req, "/storage/search/", has_output)
@@ -5062,7 +5638,10 @@ mod tests {
             "/workspace/ws/metadata/templates/tid/nodes/",
             "/workspace/ws/storage/abc,def/metadata/details/",
         ] {
-            let req = client.build_get(path).build().expect("request builds");
+            let req = client
+                .build_get(&client.url(path).expect("valid path"), path)
+                .build()
+                .expect("request builds");
             let query = req.url().query().unwrap_or_default();
             assert!(
                 query.contains("output=terse"),
@@ -5084,7 +5663,7 @@ mod tests {
         let has_output = ApiClient::params_have_output(&params);
         let req = client
             .inner
-            .get(client.url("/storage/n/read/"))
+            .get(client.url("/storage/n/read/").expect("valid path"))
             .query(&params);
         let req = client
             .inject_output_query(req, "/storage/n/read/", has_output)
@@ -5109,8 +5688,9 @@ mod tests {
             .await
             .expect("write temp");
 
-        let res = ApiClient::finalize_download(Ok(14), &temp, &output).await;
-        assert_eq!(res.expect("ok"), 14);
+        ApiClient::finalize_download(&temp, &output)
+            .await
+            .expect("ok");
         // Output now holds the bytes; the .partial temp is gone.
         let contents = tokio::fs::read(&output).await.expect("read output");
         assert_eq!(contents, b"streamed-bytes");
@@ -5122,51 +5702,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finalize_download_leaves_no_partial_on_mid_stream_error() {
-        let dir = std::env::temp_dir().join(format!("fastio-dl-err-{}", std::process::id()));
+    async fn an_unfinished_file_is_removed_and_a_kept_one_stays() {
+        let dir = std::env::temp_dir().join(format!("fastio-dl-guard-{}", std::process::id()));
         let _ = tokio::fs::create_dir_all(&dir).await;
-        let output = dir.join("file.bin");
-        let temp = ApiClient::partial_path(&output);
-        // Simulate a partially-written temp from a stream that then failed.
-        tokio::fs::write(&temp, b"partial")
-            .await
-            .expect("write temp");
+        let path = dir.join("f");
+        drop(CreatedFile::create(&path, None).await.expect("created"));
+        assert!(!path.exists(), "removed on drop");
 
-        let streamed = Err(CliError::Parse("simulated mid-stream failure".to_owned()));
-        let res = ApiClient::finalize_download(streamed, &temp, &output).await;
-        assert!(res.is_err(), "error must propagate");
-        // No truncated file at output_path, and the temp is cleaned up.
+        let (guard, _file) = CreatedFile::create(&path, None).await.expect("created");
         assert!(
-            tokio::fs::metadata(&output).await.is_err(),
-            "output must NOT exist after a mid-stream error"
+            CreatedFile::create(&path, None).await.is_err(),
+            "taken by the first"
         );
-        assert!(
-            tokio::fs::metadata(&temp).await.is_err(),
-            "partial temp must be removed"
-        );
+        assert!(path.exists(), "a refused create removes nothing");
+        guard.keep();
+        assert!(path.exists(), "kept");
+
+        #[cfg(unix)]
+        {
+            let shared = dir.join("shared");
+            let ours = CreatedFile::create(&shared, None).await.expect("created");
+            let other = dir.join("other");
+            std::fs::write(&other, b"theirs").expect("write");
+            std::fs::rename(&other, &shared).expect("replace");
+            drop(ours);
+            let left = std::fs::read(&shared).expect("another file is left alone");
+            assert_eq!(left, b"theirs");
+        }
+
+        // A caller that goes away before the file is handed over.
+        let late = dir.join("late");
+        let creating = CreatedFile::create(&late, None);
+        let _ = tokio::time::timeout(Duration::ZERO, creating).await;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if !late.exists() {
+                break;
+            }
+        }
+        assert!(!late.exists(), "removed although nobody received it");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    #[tokio::test]
-    async fn finalize_download_error_does_not_clobber_existing_output() {
-        let dir = std::env::temp_dir().join(format!("fastio-dl-keep-{}", std::process::id()));
-        let _ = tokio::fs::create_dir_all(&dir).await;
-        let output = dir.join("file.bin");
-        let temp = ApiClient::partial_path(&output);
-        tokio::fs::write(&output, b"pre-existing")
-            .await
-            .expect("write output");
-        tokio::fs::write(&temp, b"junk").await.expect("write temp");
-
-        let streamed = Err(CliError::Parse("boom".to_owned()));
-        let _ = ApiClient::finalize_download(streamed, &temp, &output).await;
-        // The pre-existing file is untouched.
-        let contents = tokio::fs::read(&output).await.expect("read output");
-        assert_eq!(
-            contents, b"pre-existing",
-            "existing file must not be clobbered"
-        );
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+    #[test]
+    fn only_a_range_over_the_whole_object_counts_as_whole() {
+        for whole in ["bytes 0-9/10", "bytes 0-0/1", "Bytes 0-9/10"] {
+            assert!(whole_object_len(whole).is_some(), "{whole}");
+        }
+        for partial in [
+            "bytes 0-9/100",
+            "bytes 1-9/10",
+            "bytes 0-9/*",
+            "bytes */10",
+            "0-9/10",
+            "",
+        ] {
+            assert!(whole_object_len(partial).is_none(), "{partial}");
+        }
+        let max = u64::MAX;
+        assert_eq!(whole_object_len(&format!("bytes 0-{max}/{max}")), None);
     }
 
     #[test]
@@ -5230,10 +5824,10 @@ mod tests {
         );
 
         // Finalize both; each only ever touches its own temp.
-        ApiClient::finalize_download(Ok(4), &temp_a, &output)
+        ApiClient::finalize_download(&temp_a, &output)
             .await
             .expect("finalize a");
-        ApiClient::finalize_download(Ok(4), &temp_b, &output)
+        ApiClient::finalize_download(&temp_b, &output)
             .await
             .expect("finalize b");
         // A valid (4-byte) result is at the target; no temps remain.
@@ -5292,7 +5886,7 @@ mod tests {
             .await
             .expect("write pre-existing temp");
 
-        let res = ApiClient::create_temp(&temp).await;
+        let res = ApiClient::create_temp(&temp, &output).await;
         assert!(res.is_err(), "create_temp must fail when the path exists");
         if let Err(CliError::Io(e)) = &res {
             assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
@@ -5749,7 +6343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_clobber_finalize_keeps_an_existing_file_and_cleans_the_temp() {
+    async fn no_clobber_finalize_keeps_an_existing_file() {
         let dir = std::env::temp_dir().join(format!("fastio-dl-noclob-{}", std::process::id()));
         let _ = tokio::fs::create_dir_all(&dir).await;
         let output = dir.join("file.bin");
@@ -5758,7 +6352,7 @@ mod tests {
             .expect("write output");
         let temp = ApiClient::partial_path(&output);
         tokio::fs::write(&temp, b"new").await.expect("write temp");
-        let res = ApiClient::finalize_download_no_clobber(Ok(3), &temp, &output).await;
+        let res = ApiClient::finalize_download_no_clobber(&temp, &output).await;
         assert!(
             matches!(&res, Err(CliError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists),
             "{res:?}"
@@ -5767,17 +6361,138 @@ mod tests {
             tokio::fs::read(&output).await.expect("read"),
             b"pre-existing"
         );
-        assert!(tokio::fs::metadata(&temp).await.is_err(), "temp removed");
 
         // And with nothing in the way, the file lands and the temp is gone.
         let fresh = dir.join("fresh.bin");
         let temp = ApiClient::partial_path(&fresh);
         tokio::fs::write(&temp, b"bytes").await.expect("write temp");
-        let res = ApiClient::finalize_download_no_clobber(Ok(5), &temp, &fresh).await;
-        assert_eq!(res.expect("placed"), 5);
+        let res = ApiClient::finalize_download_no_clobber(&temp, &fresh).await;
+        res.expect("placed");
         assert_eq!(tokio::fs::read(&fresh).await.expect("read"), b"bytes");
-        assert!(tokio::fs::metadata(&temp).await.is_err(), "temp removed");
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn password_download_no_clobber_keeps_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("fastio-dl-pwkeep-{}", std::process::id()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let out = dir.join("Makefile");
+        tokio::fs::write(&out, b"mine").await.expect("seed");
+        let addr = spawn_one_shot_server("200 OK", "application/octet-stream", b"theirs").await;
+        let client =
+            ApiClient::new_without_proxy(&format!("http://{addr}"), None).expect("client builds");
+        let res = client
+            .download_file_stream_with_password_no_clobber("/f/", &out, None)
+            .await;
+        assert!(
+            matches!(&res, Err(CliError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{res:?}"
+        );
+        assert_eq!(tokio::fs::read(&out).await.expect("read"), b"mine");
+        assert!(!dir_has_partial(&dir).await);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn streaming_clients_time_out_when_no_bytes_arrive() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nx")
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+        let client = ApiClient::build(
+            &format!("http://{addr}"),
+            None,
+            None,
+            true,
+            Duration::from_millis(200),
+        )
+        .expect("client builds");
+        let dir = std::env::temp_dir().join(format!("fastio-dl-idle-{}", std::process::id()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let out = dir.join("x.bin");
+        let both = async {
+            let following = client.download_file_stream("/f/", &out).await;
+            let strict = client.download_file_stream_strict("/f/", &out).await;
+            (following, strict)
+        };
+        let (following, strict) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("must not hang");
+        assert!(matches!(following, Err(CliError::Http(_))), "{following:?}");
+        assert!(matches!(strict, Err(CliError::Http(_))), "{strict:?}");
+        assert!(tokio::fs::metadata(&out).await.is_err());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacing_a_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode_of = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let dir = std::env::temp_dir().join(format!("fastio-dl-mode-{}", std::process::id()));
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        // The mode a plain new file gets under the current umask.
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"x").expect("write");
+        let default_mode = mode_of(&plain);
+
+        for (name, mode) in [
+            ("private", Some(0o600)),
+            ("read-only", Some(0o400)),
+            ("open", Some(0o666)),
+            ("new", None),
+        ] {
+            let out = dir.join(name);
+            if let Some(mode) = mode {
+                std::fs::write(&out, b"old").expect("seed");
+                std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode))
+                    .expect("chmod");
+            }
+            // The temp file never grants access the target lacks.
+            let temp = ApiClient::partial_path(&out);
+            let created = ApiClient::create_temp(&temp, &out).await.expect("temp");
+            let allowed = mode.unwrap_or(default_mode) | 0o600;
+            assert_eq!(mode_of(&temp) & !allowed, 0, "{name}: temp too open");
+            drop(created);
+
+            let addr = spawn_one_shot_server("200 OK", "application/pdf", b"new").await;
+            let client = ApiClient::new_without_proxy(&format!("http://{addr}"), None)
+                .expect("client builds");
+            client
+                .download_file_stream("/f/", &out)
+                .await
+                .expect("downloaded");
+            assert_eq!(mode_of(&out), mode.unwrap_or(default_mode), "{name}");
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn partial_path_stays_within_file_name_limits() {
+        let long = "\u{e9}".repeat(127);
+        let temp = ApiClient::partial_path(&std::path::Path::new("dir").join(&long));
+        assert_eq!(temp.parent(), Some(std::path::Path::new("dir")));
+        assert!(temp.file_name().is_some_and(|n| n.len() <= 255));
+        assert!(temp.to_string_lossy().ends_with(".partial"));
     }
 
     #[tokio::test]
@@ -6004,7 +6719,7 @@ mod tests {
         let body = serde_json::json!({"name": "x"});
         let req = client
             .inner
-            .patch(client.url("/workflows/1/"))
+            .patch(client.url("/workflows/1/").expect("valid path"))
             .json(&body)
             .build()
             .expect("builds");
@@ -6023,7 +6738,7 @@ mod tests {
         let body = serde_json::json!({"v": 1});
         let req = client
             .inner
-            .put(client.url("/org/1/billing/"))
+            .put(client.url("/org/1/billing/").expect("valid path"))
             .json(&body)
             .build()
             .expect("builds");
@@ -6041,7 +6756,11 @@ mod tests {
         form.insert("output".to_owned(), "{\"k\":1}".to_owned());
         let req = client
             .inner
-            .patch(client.url("/workflows/1/steps/2/output/"))
+            .patch(
+                client
+                    .url("/workflows/1/steps/2/output/")
+                    .expect("valid path"),
+            )
             .form(&form)
             .build()
             .expect("builds");
@@ -6081,7 +6800,7 @@ mod tests {
         form.insert("k".to_owned(), "v".to_owned());
         let req = client
             .inner
-            .put(client.url("/x/"))
+            .put(client.url("/x/").expect("valid path"))
             .form(&form)
             .build()
             .expect("builds");
@@ -6102,7 +6821,9 @@ mod tests {
     #[test]
     fn post_empty_raw_builds_bodyless_authed_post() {
         let client = parity_client();
-        let mut req = client.inner.post(client.url("/x/ai/agent/c/cancel/"));
+        let mut req = client
+            .inner
+            .post(client.url("/x/ai/agent/c/cancel/").expect("valid path"));
         if let Some(auth) = client.auth_header() {
             req = req.header(AUTHORIZATION, auth);
         }
@@ -6449,6 +7170,18 @@ mod tests {
             "https://api.fast.io/current/fileshare/1/storage/preview/pdf/read/",
         )
         .expect_err("non-http scheme must be rejected");
+        assert!(matches!(err, CliError::Parse(_)));
+
+        // An encrypted request is not continued over plain HTTP.
+        headers.insert(
+            reqwest::header::LOCATION,
+            HeaderValue::from_static("http://cdn.example.com/dl/token/file/a.pdf"),
+        );
+        let err = ApiClient::resolve_redirect_location(
+            &headers,
+            "https://api.fast.io/current/fileshare/1/storage/preview/pdf/read/",
+        )
+        .expect_err("a downgrade to http must be rejected");
         assert!(matches!(err, CliError::Parse(_)));
 
         // A missing Location header is also a clear error, not a panic.
@@ -7242,6 +7975,382 @@ mod tests {
             1,
             "the user must receive exactly ONE code"
         );
+    }
+
+    /// Every call whose repeat would create a second object or send a second
+    /// message, by name.
+    #[allow(clippy::too_many_lines)]
+    async fn duplicating_calls(client: &ApiClient) -> Vec<(&'static str, Result<(), CliError>)> {
+        use crate::api::{
+            auth, comment, fileshare, member, org, share, storage, upload, workspace,
+        };
+        let note = comment::AddCommentParams {
+            entity_type: "workspace",
+            entity_id: "1",
+            node_id: "n1",
+            body: "hello",
+            parent_id: None,
+            reference: None,
+            properties: None,
+            target_id: None,
+            target_ids: None,
+            reopen: false,
+        };
+        let reference = serde_json::json!({"type": "document", "exact": "x"});
+        let suggestion = comment::AddSuggestionParams {
+            entity_type: "workspace",
+            entity_id: "1",
+            node_id: "n1",
+            reference: &reference,
+            change: comment::SuggestionChange::Replace("y"),
+            note: None,
+        };
+        let file_share = fileshare::CreateFileShareParams::new().node(Some("n1".to_owned()));
+        vec![
+            (
+                "copy_node",
+                storage::copy_node(client, "workspace", "1", "n1", "root")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "restore_node",
+                storage::restore_node(client, "workspace", "1", "n1")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "add_file",
+                storage::add_file(client, "workspace", "1", "root", "a", "{}")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "add_link",
+                storage::add_link(client, "1", "root", "2").await.map(drop),
+            ),
+            (
+                "update_node with a name",
+                storage::rename_node(client, "workspace", "1", "n1", "b")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "update_node with content",
+                storage::update_node(
+                    client,
+                    "share",
+                    "1",
+                    "n1",
+                    None,
+                    Some("{}"),
+                    None,
+                    None,
+                    Some("v1"),
+                )
+                .await
+                .map(drop),
+            ),
+            (
+                "update_note",
+                workspace::update_note(client, "1", "n1", None, Some("text"), Some("v1"))
+                    .await
+                    .map(drop),
+            ),
+            (
+                "add_suggestion",
+                comment::add_suggestion(client, &suggestion).await.map(drop),
+            ),
+            (
+                "email_change_confirm",
+                auth::email_change_confirm(client, "tok").await.map(drop),
+            ),
+            (
+                "pkce_token_exchange",
+                auth::pkce_token_exchange(client, "code", "verifier", "id", "uri")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "transfer_node",
+                storage::transfer_node(client, "1", "n1", "2", "root")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "version_restore",
+                storage::version_restore(client, "workspace", "1", "n1", "v1")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "create_folder with force",
+                storage::create_folder(client, "workspace", "1", "root", "docs", true)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "create_note",
+                workspace::create_note(client, "1", "root", "a.md", "text")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "api_key_create",
+                auth::api_key_create(client, None, None, None, None)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "password_reset_request",
+                auth::password_reset_request(client, "a@example.com")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "two_factor_enable",
+                auth::two_factor_enable(client, "sms").await.map(drop),
+            ),
+            (
+                "add_comment",
+                comment::add_comment(client, &note).await.map(drop),
+            ),
+            (
+                "add_member",
+                member::add_member(client, "workspace", "1", "a@example.com", None)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "invite_org_member",
+                org::invite_org_member(client, "1", "a@example.com", "member")
+                    .await
+                    .map(drop),
+            ),
+            (
+                "billing_create",
+                org::billing_create(client, "1", Some("plan"))
+                    .await
+                    .map(drop),
+            ),
+            (
+                "create_fileshare",
+                fileshare::create_fileshare(client, "1", &file_share)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "web_import",
+                upload::web_import(client, "1", "root", "https://example.com/a", None)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "create_share",
+                share::create_share(
+                    client,
+                    &share::CreateShareParams {
+                        workspace_id: "1",
+                        title: "Docs",
+                        share_type: None,
+                        description: None,
+                        access_options: None,
+                        invite: None,
+                        storage_mode: None,
+                        folder_node_id: None,
+                        create_folder: None,
+                        folder_name: None,
+                        password: None,
+                        expires: None,
+                        notify: None,
+                        comments_enabled: None,
+                        download_security: None,
+                        guest_chat_enabled: None,
+                        display_type: None,
+                        workspace_style: None,
+                        anonymous_uploads_enabled: None,
+                        deep_indexing: false,
+                        accent_color: None,
+                        background_color1: None,
+                        background_color2: None,
+                        background_image: None,
+                        link_1: None,
+                        link_2: None,
+                        link_3: None,
+                        owner_defined: None,
+                    },
+                )
+                .await
+                .map(drop),
+            ),
+            (
+                "add_share_member",
+                share::add_share_member(
+                    client,
+                    &share::AddShareMemberParams {
+                        share_id: "1",
+                        email_or_user_id: "a@example.com",
+                        permissions: None,
+                        notify_options: None,
+                        expires: None,
+                        force_notification: None,
+                        message: None,
+                        invitation_expires: None,
+                    },
+                )
+                .await
+                .map(drop),
+            ),
+        ]
+    }
+
+    /// A gateway error leaves the outcome unknown: one request, and an error
+    /// that says so.
+    #[tokio::test]
+    async fn duplicating_calls_are_sent_once_on_a_gateway_error() {
+        let (addr, seen) = spawn_gateway_error_server(usize::MAX, b"{}").await;
+        let client = ApiClient::new(&format!("http://{addr}"), Some("tok".to_owned()))
+            .expect("client builds");
+        let results = duplicating_calls(&client).await;
+        let calls = results.len();
+        for (name, result) in results {
+            let err = result.expect_err(name);
+            assert!(
+                matches!(err, CliError::OutcomeUnknown { .. }),
+                "{name}: {err:?}"
+            );
+            assert!(err.to_string().contains("outcome is unknown"), "{name}");
+            assert!(
+                err.suggestion()
+                    .is_some_and(|s| s.contains("before you retry")),
+                "{name}: the error must say what to check"
+            );
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), calls, "one request per call");
+    }
+
+    #[tokio::test]
+    async fn a_duplicating_call_is_sent_once_when_the_connection_drops() {
+        let (addr, seen) = spawn_dropping_server(usize::MAX, b"{}").await;
+        let client = ApiClient::new(&format!("http://{addr}"), Some("tok".to_owned()))
+            .expect("client builds");
+        let err = crate::api::storage::copy_node(&client, "workspace", "1", "n1", "root")
+            .await
+            .expect_err("no answer");
+        assert!(matches!(err, CliError::OutcomeUnknown { .. }), "{err:?}");
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    /// Calls whose repeat changes nothing keep their retries.
+    #[tokio::test]
+    async fn repeatable_calls_are_still_retried() {
+        let reply = br#"{"result":"yes","access_token":"a","token_type":"bearer","expires_in":60}"#;
+        let (addr, seen) = spawn_gateway_error_server(1, reply).await;
+        let client = ApiClient::new(&format!("http://{addr}"), Some("tok".to_owned()))
+            .expect("client builds");
+        crate::api::storage::update_node(
+            &client,
+            "workspace",
+            "1",
+            "n1",
+            None,
+            None,
+            Some("Title"),
+            None,
+            None,
+        )
+        .await
+        .expect("a metadata-only update is retried");
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+
+        let (addr, seen) = spawn_gateway_error_server(1, reply).await;
+        let client = ApiClient::new(&format!("http://{addr}"), None).expect("client builds");
+        crate::api::auth::pkce_refresh(&client, "refresh", "id")
+            .await
+            .expect("a token refresh is retried");
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    /// An ID refused before anything is sent is not an open outcome.
+    #[tokio::test]
+    async fn a_locally_refused_path_is_not_an_unknown_outcome() {
+        let client =
+            ApiClient::new("http://127.0.0.1:9", Some("tok".to_owned())).expect("client builds");
+        let json = client
+            .post_json_no_replay::<Value>("/a/../b/", &Value::Null, Some("check"))
+            .await
+            .expect_err("refused");
+        let form = client
+            .post_no_replay::<Value>("/a/../b/", &HashMap::new(), "check")
+            .await
+            .expect_err("refused");
+        let raw = client
+            .post_no_auth_raw_no_replay::<Value>("/a/../b/", &HashMap::new(), "check")
+            .await
+            .expect_err("refused");
+        for err in [json, form, raw] {
+            assert!(matches!(err, CliError::Parse(_)), "{err:?}");
+        }
+    }
+
+    /// Failures that prove the request was not applied keep their own error.
+    #[tokio::test]
+    async fn definite_failures_are_not_reported_as_unknown() {
+        let api = |http_status, code| {
+            CliError::Api(ApiError {
+                code,
+                error_code: None,
+                message: "refused".to_owned(),
+                http_status,
+                details: None,
+            })
+        };
+        for (status, code) in [
+            (400, 1605),
+            (404, 1609),
+            (409, 0),
+            (503, 10513),
+            (503, 125_940),
+        ] {
+            assert!(
+                matches!(unless_refused(api(status, code), "check"), CliError::Api(_)),
+                "HTTP {status} code {code}"
+            );
+        }
+        for (status, code) in [
+            (200, 0),
+            (307, 1),
+            (500, 1654),
+            (502, 0),
+            (502, 90215),
+            (503, 0),
+            (503, 503),
+            (503, 1664),
+            (500, 10513),
+            (503, 90213),
+            (503, 90215),
+            (504, 504),
+        ] {
+            assert!(
+                matches!(
+                    unless_refused(api(status, code), "check"),
+                    CliError::OutcomeUnknown { .. }
+                ),
+                "HTTP {status} code {code}"
+            );
+        }
+        let refused = CliError::Http(real_connect_error().await);
+        assert!(matches!(
+            unless_refused(refused, "check"),
+            CliError::Http(_)
+        ));
+    }
+
+    #[test]
+    fn a_binding_uri_is_redacted_in_logs() {
+        let body = serde_json::json!({"totp": {"binding_uri": "otpauth://totp/x?secret=S"}});
+        let logged = redact_secret_values_for_log(&body).to_string();
+        assert!(!logged.contains("otpauth"), "{logged}");
     }
 
     #[tokio::test]

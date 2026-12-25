@@ -276,6 +276,11 @@ pub async fn execute(command: &ImportCommand, ctx: &CommandContext<'_>) -> Resul
             .await
             .context("failed to provision identity")?;
             ctx.output.render(&v)?;
+            if !ctx.output.quiet
+                && let Some(hint) = api::import::missing_sign_in_link_hint(&v)
+            {
+                eprintln!("Note: {hint}");
+            }
             // Being handed an existing connection is a 200 that looks like
             // progress, so an ignored `--account-type` leaves no trace in the
             // rendered output. Say so on stderr; stdout stays a data stream.
@@ -466,6 +471,7 @@ pub async fn execute(command: &ImportCommand, ctx: &CommandContext<'_>) -> Resul
                 .await
                 .context("failed to list jobs")?;
             ctx.output.render(&v)?;
+            note_full_page(ctx, &v, "jobs");
         }
         ImportCommand::JobDetails { source_id, job_id } => {
             let v = api::import::job_details(&client, source_id, job_id)
@@ -495,6 +501,7 @@ pub async fn execute(command: &ImportCommand, ctx: &CommandContext<'_>) -> Resul
             .await
             .context("failed to list writebacks")?;
             ctx.output.render(&v)?;
+            note_full_page(ctx, &v, "writebacks");
         }
         ImportCommand::WritebackDetails {
             source_id,
@@ -510,6 +517,7 @@ pub async fn execute(command: &ImportCommand, ctx: &CommandContext<'_>) -> Resul
                 .await
                 .context("failed to push writeback")?;
             ctx.output.render(&v)?;
+            check_writeback(&v)?;
         }
         ImportCommand::RetryWriteback {
             source_id,
@@ -519,6 +527,7 @@ pub async fn execute(command: &ImportCommand, ctx: &CommandContext<'_>) -> Resul
                 .await
                 .context("failed to retry writeback")?;
             ctx.output.render(&v)?;
+            check_writeback(&v)?;
         }
         ImportCommand::ResolveConflict {
             source_id,
@@ -529,6 +538,7 @@ pub async fn execute(command: &ImportCommand, ctx: &CommandContext<'_>) -> Resul
                 .await
                 .context("failed to resolve conflict")?;
             ctx.output.render(&v)?;
+            check_writeback(&v)?;
         }
         ImportCommand::CancelWriteback {
             source_id,
@@ -541,6 +551,23 @@ pub async fn execute(command: &ImportCommand, ctx: &CommandContext<'_>) -> Resul
         }
     }
     Ok(())
+}
+
+/// Say on stderr that a full page of jobs or write-backs may not be the last.
+fn note_full_page(ctx: &CommandContext<'_>, value: &serde_json::Value, key: &str) {
+    if !ctx.output.quiet
+        && let Some(notice) = api::import::full_page_notice(value, key)
+    {
+        eprintln!("Note: {notice} (--offset).");
+    }
+}
+
+/// Fail when the write-back a command asked for was not queued.
+fn check_writeback(value: &serde_json::Value) -> Result<()> {
+    match api::import::writeback_failure(value) {
+        Some(failure) => Err(anyhow::anyhow!(failure)),
+        None => Ok(()),
+    }
 }
 
 /// Explain an `--account-type` the server did not apply.

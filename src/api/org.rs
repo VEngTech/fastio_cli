@@ -55,7 +55,13 @@ pub async fn create_org(
     if let Some(v) = billing_email {
         form.insert("billing_email".to_owned(), v.to_owned());
     }
-    client.post("/org/create/", &form).await
+    client
+        .post_no_replay(
+            "/org/create/",
+            &form,
+            "List your organizations before you retry.",
+        )
+        .await
 }
 
 /// Get organization details.
@@ -157,11 +163,13 @@ fn billing_details_path(org_id: &str) -> String {
     format!("/org/{}/billing/details/", urlencoding::encode(org_id))
 }
 
-/// Get billing details.
+/// Get billing details, without the payment secrets the response can carry.
 ///
 /// `GET /org/{org_id}/billing/details/`
 pub async fn get_billing_details(client: &ApiClient, org_id: &str) -> Result<Value, CliError> {
-    client.get(&billing_details_path(org_id)).await
+    let mut value = client.get(&billing_details_path(org_id)).await?;
+    remove_payment_secrets(&mut value);
+    Ok(value)
 }
 
 /// Build the path for the payment-method endpoint.
@@ -286,24 +294,23 @@ pub async fn list_org_members(
 
 /// Invite a member to an organization.
 ///
-/// `POST /org/{org_id}/members/{email}/`
+/// `POST /org/{org_id}/members/{email}/`. The server requires the role.
 pub async fn invite_org_member(
     client: &ApiClient,
     org_id: &str,
     email: &str,
-    role: Option<&str>,
+    role: &str,
 ) -> Result<Value, CliError> {
     let mut form = HashMap::new();
-    form.insert(
-        "permissions".to_owned(),
-        role.unwrap_or("member").to_owned(),
-    );
+    form.insert("permissions".to_owned(), role.to_owned());
     let path = format!(
         "/org/{}/members/{}/",
         urlencoding::encode(org_id),
         urlencoding::encode(email),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(&path, &form, "Check the member and invitation lists before you retry: a repeated invitation is emailed again.")
+        .await
 }
 
 /// Remove a member from an organization.
@@ -363,23 +370,15 @@ pub async fn transfer_org_ownership(
 /// Discover available organizations (ones the user can join).
 ///
 /// `GET /orgs/available/`
+///
+/// The endpoint always answers in full; `limit` and `offset` are applied here.
 pub async fn discover_orgs(
     client: &ApiClient,
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> Result<Value, CliError> {
-    let mut params = HashMap::new();
-    if let Some(l) = limit {
-        params.insert("limit".to_owned(), l.to_string());
-    }
-    if let Some(o) = offset {
-        params.insert("offset".to_owned(), o.to_string());
-    }
-    if params.is_empty() {
-        client.get("/orgs/available/").await
-    } else {
-        client.get_with_params("/orgs/available/", &params).await
-    }
+    let body = client.get("/orgs/available/").await?;
+    super::slice_list(body, "orgs", limit, offset)
 }
 
 /// Get public org details (no membership required).
@@ -527,9 +526,22 @@ pub async fn billing_members(
     }
 }
 
-/// Create a billing subscription.
+/// Code of the `406` for a subscription change that could not be completed.
+const SUBSCRIPTION_UPDATE_FAILED: u32 = 10183;
+
+/// What to check when a subscription change may have been applied.
+const CHECK_BILLING_BEFORE_RETRY: &str = "Check the billing details (`fastio org billing details`) \
+     and limits (`fastio org billing usage`) before you retry.";
+
+/// Create a billing subscription, or change the plan of a paying org.
 ///
-/// `POST /org/{org_id}/billing/`
+/// `POST /org/{org_id}/billing/`. A plan change that settles at once is
+/// answered `202` with no body, which is returned as `{"result": true}`; one
+/// that waits for a payment is a `202` with a body, returned as it is.
+/// The request can start a payment, so it is never sent again once it may have
+/// arrived. A `406` with code `10183` can follow a payment confirmation that was
+/// already started, so it is an unknown outcome too.
+/// Pass the result through [`sanitize_subscribe_response`] before showing it.
 pub async fn billing_create(
     client: &ApiClient,
     org_id: &str,
@@ -539,12 +551,127 @@ pub async fn billing_create(
     if let Some(p) = plan_id {
         form.insert("billing_plan".to_owned(), p.to_owned());
     }
-    client.post(&billing_root_path(org_id), &form).await
+    let settled = client
+        .post_no_replay_or_empty(
+            &billing_root_path(org_id),
+            &form,
+            CHECK_BILLING_BEFORE_RETRY,
+        )
+        .await
+        .map_err(|e| match e {
+            CliError::Api(api)
+                if api.http_status == 406 && api.code == SUBSCRIPTION_UPDATE_FAILED =>
+            {
+                CliError::OutcomeUnknown {
+                    cause: Box::new(CliError::Api(api)),
+                    check: CHECK_BILLING_BEFORE_RETRY,
+                }
+            }
+            other => other,
+        })?;
+    Ok(settled.unwrap_or_else(|| serde_json::json!({"result": true})))
+}
+
+/// Where a new subscription's payment is completed.
+pub const ONBOARDING_URL: &str = "https://go.fast.io/onboarding";
+
+/// The payment a subscribe response still asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubscribePaymentDue {
+    /// `true` when a plan change waits for the payment, `false` when the
+    /// subscription itself is new or unpaid.
+    pub change_pending: bool,
+    /// Where to pay, when the response names a place or a new subscription
+    /// needs its first payment method.
+    pub url: Option<String>,
+}
+
+impl SubscribePaymentDue {
+    /// The state and what to do about it, as one sentence for a person.
+    #[must_use]
+    pub fn notice(&self) -> String {
+        let state = if self.change_pending {
+            "The plan change is pending and the plan has not changed yet: complete payment to \
+             apply it"
+        } else {
+            "The subscription is not active yet: complete payment to activate it"
+        };
+        match &self.url {
+            Some(url) => format!("{state}: {}", crate::output::one_line(url)),
+            None => format!("{state} in the organization's billing settings in the web app."),
+        }
+    }
+}
+
+/// Remove the payment secrets from a [`billing_create`] response and report
+/// the payment it still asks for, if any.
+///
+/// Every `client_secret` and `public_key` is removed at any depth. The payment
+/// state is read from `billing_status`, or from the top level when the
+/// response has no such object.
+pub fn sanitize_subscribe_response(value: &mut Value) -> Option<SubscribePaymentDue> {
+    remove_payment_secrets(value);
+    let status = value
+        .get("billing_status")
+        .filter(|s| s.is_object())
+        .unwrap_or(value);
+    let filled = |key: &str| {
+        status.get(key).filter(|v| match v {
+            Value::Object(o) => !o.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            _ => false,
+        })
+    };
+    let active = ["active", "is_active"]
+        .iter()
+        .any(|key| status.get(*key).and_then(Value::as_bool) == Some(true));
+
+    let recovery = filled("payment_recovery");
+    if recovery.is_some() || filled("payment_intent").is_some() {
+        // The recovery's status is the subscription's own: a running one waits
+        // for a plan change, any other for its first or an overdue payment.
+        let change_pending = recovery
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_str)
+            .map_or(active, |status| matches!(status, "active" | "trialing"));
+        let invoice_url = recovery
+            .and_then(|r| r.pointer("/invoice/hosted_invoice_url"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        return Some(SubscribePaymentDue {
+            change_pending,
+            url: invoice_url.or_else(|| (!change_pending).then(|| ONBOARDING_URL.to_owned())),
+        });
+    }
+    let setup = filled("setup_intent")?;
+    if setup.get("status").and_then(Value::as_str) == Some("succeeded") {
+        return None;
+    }
+    Some(SubscribePaymentDue {
+        change_pending: false,
+        url: Some(ONBOARDING_URL.to_owned()),
+    })
+}
+
+/// Remove every `client_secret` and `public_key`, at any depth.
+fn remove_payment_secrets(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("client_secret");
+            map.remove("public_key");
+            map.values_mut().for_each(remove_payment_secrets);
+        }
+        Value::Array(items) => items.iter_mut().for_each(remove_payment_secrets),
+        _ => {}
+    }
 }
 
 /// List org invitations.
 ///
 /// `GET /org/{org_id}/members/invitations/list/`
+///
+/// The endpoint always answers in full; `limit` and `offset` are applied here.
 pub async fn list_invitations(
     client: &ApiClient,
     org_id: &str,
@@ -564,18 +691,8 @@ pub async fn list_invitations(
             urlencoding::encode(org_id),
         )
     };
-    let mut params = HashMap::new();
-    if let Some(l) = limit {
-        params.insert("limit".to_owned(), l.to_string());
-    }
-    if let Some(o) = offset {
-        params.insert("offset".to_owned(), o.to_string());
-    }
-    if params.is_empty() {
-        client.get(&path).await
-    } else {
-        client.get_with_params(&path, &params).await
-    }
+    let body = client.get(&path).await?;
+    super::slice_list(body, "invitations", limit, offset)
 }
 
 /// Update an org invitation.
@@ -588,6 +705,7 @@ pub async fn update_invitation(
     state: Option<&str>,
     role: Option<&str>,
 ) -> Result<Value, CliError> {
+    super::invitation::check_new_state(state)?;
     let mut form = HashMap::new();
     if let Some(s) = state {
         form.insert("state".to_owned(), s.to_owned());
@@ -704,24 +822,105 @@ pub async fn list_workspaces(
     }
 }
 
-/// List shares in an org.
+/// Page size used to read the whole share list, the largest the API accepts.
+const SHARE_WALK_PAGE: usize = 500;
+/// Most pages [`list_org_shares`] reads before it gives up.
+const SHARE_WALK_MAX_PAGES: usize = 200;
+
+/// List the shares of one org that the caller can reach.
 ///
-/// `GET /shares/all/` (filtered by org)
+/// `GET /shares/all/`, which lists the shares of every org. All its pages are
+/// read, the rows of `org_id` kept, and `limit` and `offset` applied to those.
+/// The API names a share's org only to people who are more than a guest of the
+/// share; rows of some org it does not name are left out and counted in
+/// `shares_of_unknown_org`.
 pub async fn list_org_shares(
     client: &ApiClient,
     org_id: &str,
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> Result<Value, CliError> {
-    let mut params = HashMap::new();
-    params.insert("org_id".to_owned(), org_id.to_owned());
-    if let Some(l) = limit {
-        params.insert("limit".to_owned(), l.to_string());
+    let org_id = org_id.trim();
+    if org_id.is_empty() || !org_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CliError::Parse(format!(
+            "'{org_id}' is not an organization ID: shares are matched by the numeric ID"
+        )));
     }
-    if let Some(o) = offset {
-        params.insert("offset".to_owned(), o.to_string());
+    let mut kept: Vec<Value> = Vec::new();
+    let mut unknown = 0_u64;
+    let mut seen = 0_usize;
+    let mut complete = false;
+    for _ in 0..SHARE_WALK_MAX_PAGES {
+        let mut params = HashMap::from([
+            ("limit".to_owned(), SHARE_WALK_PAGE.to_string()),
+            ("offset".to_owned(), seen.to_string()),
+        ]);
+        // The terse row does not name the org.
+        if client.detail() == Some(crate::output::OutputDetail::Terse) {
+            params.insert("output".to_owned(), "standard".to_owned());
+        }
+        let mut body: Value = client.get_with_params("/shares/all/", &params).await?;
+        let has_more = body
+            .pointer("/pagination/has_more")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let Some(Value::Array(rows)) = body.get_mut("shares").map(Value::take) else {
+            return Err(CliError::Parse(
+                "the share list could not be read: the response has no `shares` list".to_owned(),
+            ));
+        };
+        let received = rows.len();
+        seen = seen.saturating_add(received);
+        for row in rows {
+            match row.get("parent_org") {
+                Some(Value::String(id)) if id == org_id => kept.push(row),
+                Some(Value::Number(id)) if id.to_string() == org_id => kept.push(row),
+                None | Some(Value::Null) if !is_personal_share(&row) => unknown += 1,
+                _ => {}
+            }
+        }
+        if !has_more || received == 0 {
+            complete = true;
+            break;
+        }
     }
-    client.get_with_params("/shares/all/", &params).await
+    if !complete {
+        return Err(CliError::Parse(format!(
+            "you can reach more than {seen} shares, too many to search for one organization; list \
+             the shares of its workspaces instead"
+        )));
+    }
+    let mut result = super::slice_list(
+        serde_json::json!({ "result": true, "shares": kept }),
+        "shares",
+        limit,
+        offset,
+    )?;
+    if unknown > 0
+        && let Some(map) = result.as_object_mut()
+    {
+        map.insert(UNKNOWN_ORG_KEY.to_owned(), Value::from(unknown));
+    }
+    Ok(result)
+}
+
+/// Where [`list_org_shares`] counts the rows whose org the API does not name.
+const UNKNOWN_ORG_KEY: &str = "shares_of_unknown_org";
+
+/// Is this a share owned by a person instead of an org?
+fn is_personal_share(row: &Value) -> bool {
+    row.get("parent_user").is_some_and(|v| !v.is_null())
+        || row.get("source_org").is_some_and(Value::is_null)
+}
+
+/// One line about the rows [`list_org_shares`] had to leave out, or `None`.
+#[must_use]
+pub fn unknown_org_notice(response: &Value) -> Option<String> {
+    let count = response.get(UNKNOWN_ORG_KEY).and_then(Value::as_u64)?;
+    Some(format!(
+        "{count} more share(s) you can reach do not say which organization they belong to, so \
+         they are not listed here"
+    ))
 }
 
 /// Get org asset types.
@@ -887,7 +1086,9 @@ pub async fn create_workspace(
 ) -> Result<Value, CliError> {
     let form = build_create_workspace_form(params);
     let path = format!("/org/{}/create/workspace/", urlencoding::encode(org_id));
-    client.post(&path, &form).await
+    client
+        .post_no_replay(&path, &form, super::CHECK_WORKSPACES_BEFORE_RETRY)
+        .await
 }
 
 #[cfg(test)]
@@ -901,6 +1102,7 @@ mod tests {
     };
     use crate::api::DEEP_INDEXING_FORM_KEY;
     use crate::error::CliError;
+    use serde_json::{Value, json};
 
     // ─── create workspace: the Deep Indexing default ───────────────────────
 
@@ -915,6 +1117,82 @@ mod tests {
             description: None,
             background_color1: None,
             background_color2: None,
+        }
+    }
+
+    fn assert_no_payment_secret(value: &Value) {
+        let text = value.to_string();
+        for leaked in ["client_secret", "public_key", "SECRET", "PUBKEY"] {
+            assert!(!text.contains(leaked), "{leaked} left in {text}");
+        }
+    }
+
+    #[test]
+    fn subscribe_response_for_a_new_subscription_needs_payment() {
+        let mut nested = json!({"result": true, "billing_status": {
+            "active": false,
+            "setup_intent": {"id": "seti_1", "client_secret": "SECRET", "status": "requires_payment_method"},
+            "payment_intent": [], "payment_recovery": [], "public_key": "PUBKEY",
+        }});
+        let due = super::sanitize_subscribe_response(&mut nested).expect("payment is due");
+        assert_no_payment_secret(&nested);
+        assert_eq!(nested["billing_status"]["setup_intent"]["id"], "seti_1");
+        assert!(!due.change_pending);
+        assert_eq!(due.url.as_deref(), Some("https://go.fast.io/onboarding"));
+        assert!(due.notice().contains("complete payment to activate"));
+
+        // The flat shape reads the same.
+        let mut flat = json!({
+            "setup_intent": {"id": "seti_1", "client_secret": "SECRET"},
+            "is_active": false, "public_key": "PUBKEY",
+        });
+        assert_eq!(
+            super::sanitize_subscribe_response(&mut flat),
+            Some(due),
+            "flat and nested must agree"
+        );
+        assert_no_payment_secret(&flat);
+    }
+
+    #[test]
+    fn subscribe_response_for_a_held_plan_change_says_it_is_pending() {
+        let mut value = json!({"billing_status": {
+            "active": true, "setup_intent": [],
+            "payment_intent": {"id": "pi_1", "client_secret": "SECRET"},
+            "payment_recovery": {
+                "status": "active", "plan": "growth_monthly",
+                "invoice": {"hosted_invoice_url": "https://pay.example/i/1"},
+                "payment_intent": {"id": "pi_1", "client_secret": "SECRET"},
+            },
+            "public_key": "PUBKEY",
+        }});
+        let due = super::sanitize_subscribe_response(&mut value).expect("payment is due");
+        assert_no_payment_secret(&value);
+        assert!(due.change_pending);
+        let notice = due.notice();
+        assert!(notice.contains("has not changed yet"), "{notice}");
+        assert!(notice.contains("https://pay.example/i/1"), "{notice}");
+    }
+
+    #[test]
+    fn subscribe_response_for_an_unpaid_subscription_is_not_a_plan_change() {
+        let mut value = json!({"billing_status": {
+            "active": true,
+            "payment_recovery": {"status": "past_due", "invoice": {"hosted_invoice_url": "https://pay.example/i/2"}},
+        }});
+        let due = super::sanitize_subscribe_response(&mut value).expect("payment is due");
+        assert!(!due.change_pending);
+        assert_eq!(due.url.as_deref(), Some("https://pay.example/i/2"));
+    }
+
+    #[test]
+    fn subscribe_response_that_settled_needs_no_payment() {
+        for mut value in [
+            json!({"result": true}),
+            json!({"billing_status": {"active": true, "setup_intent": [], "payment_recovery": []}}),
+            json!({"setup_intent": null, "is_active": true}),
+        ] {
+            assert_eq!(super::sanitize_subscribe_response(&mut value), None);
         }
     }
 

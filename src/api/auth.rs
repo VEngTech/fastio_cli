@@ -23,14 +23,14 @@ pub async fn check_token(client: &ApiClient) -> Result<AuthCheckResponse, CliErr
     client.get("/user/auth/check/").await
 }
 
-/// Sign out — invalidate every revocable JWT issued to the calling user.
+/// Sign out — end the calling login session.
 ///
 /// `POST /user/auth/sign-out/` (no body).
 ///
-/// This is the server-side "logout" for interactive (revocable) browser
-/// sessions; per `auth.txt` it does NOT affect API keys, OAuth/PKCE access
-/// tokens, agent tokens, or non-revocable JWTs. For a strict superset that also
-/// kills account-session tokens, use [`invalidate_all`].
+/// Revokes only the presented login token; the user's other sessions stay
+/// signed in, except in the rare case where the server cannot record that one
+/// revocation. It does not end API keys, OAuth/PKCE access tokens or AI-chat
+/// tokens. To end every session, use [`invalidate_all`].
 pub async fn sign_out(client: &ApiClient) -> Result<EmptyResponse, CliError> {
     client.post_empty("/user/auth/sign-out/").await
 }
@@ -53,14 +53,22 @@ pub async fn invalidate_all(client: &ApiClient) -> Result<EmptyResponse, CliErro
 /// `POST /user/email/change/` with the one-time `token` from the confirmation
 /// link emailed to the new address. The change is requested via
 /// `POST /user/update/` (`email_address` + `current_password`) and only takes
-/// effect once confirmed here (per `auth.txt`).
+/// effect once confirmed here. The token works once, so the
+/// request is never sent again once it may have arrived.
 pub async fn email_change_confirm(
     client: &ApiClient,
     token: &str,
 ) -> Result<EmptyResponse, CliError> {
     let mut form = HashMap::new();
     form.insert("token".to_owned(), token.to_owned());
-    client.post("/user/email/change/", &form).await
+    client
+        .post_no_replay(
+            "/user/email/change/",
+            &form,
+            "The confirmation link works once: check the account's email address with \
+             `fastio user info` before you retry.",
+        )
+        .await
 }
 
 /// Send or confirm email verification.
@@ -89,7 +97,13 @@ pub async fn password_reset_request(
 ) -> Result<EmptyResponse, CliError> {
     let mut form = HashMap::new();
     form.insert("email".to_owned(), email.to_owned());
-    client.post_no_auth("/user/email/reset/", &form).await
+    client
+        .post_no_auth_no_replay(
+            "/user/email/reset/",
+            &form,
+            "Check the inbox for a reset email before you retry.",
+        )
+        .await
 }
 
 /// The access ceiling requested at PKCE initiate.
@@ -175,7 +189,8 @@ pub async fn pkce_authorize(
 
 /// Exchange a PKCE authorization code for tokens.
 ///
-/// `POST /oauth/token/` with form-encoded body.
+/// `POST /oauth/token/` with form-encoded body. The code works once, so the
+/// request is never sent again once it may have arrived.
 pub async fn pkce_token_exchange(
     client: &ApiClient,
     code: &str,
@@ -192,7 +207,14 @@ pub async fn pkce_token_exchange(
     form.insert("device_name".to_owned(), "fastio-cli".to_owned());
     form.insert("device_type".to_owned(), "cli".to_owned());
 
-    client.post_no_auth_raw("/oauth/token/", &form).await
+    client
+        .post_no_auth_raw_no_replay(
+            "/oauth/token/",
+            &form,
+            "The sign-in code works once: check your connection before you retry, then start a \
+             new sign-in.",
+        )
+        .await
 }
 
 /// Refresh an OAuth access token using a refresh token.
@@ -240,7 +262,13 @@ pub async fn two_factor_enable(
 ) -> Result<TwoFactorEnableResponse, CliError> {
     let path = format!("/user/auth/2factor/{}/", urlencoding::encode(channel));
     let form = HashMap::new();
-    client.post(&path, &form).await
+    client
+        .post_no_replay(
+            &path,
+            &form,
+            "Check for a delivered code and the 2FA status before you retry.",
+        )
+        .await
 }
 
 /// Disable 2FA using a verification token.
@@ -424,9 +452,45 @@ pub fn resolve_key_scopes(spec: &ApiKeyScopeSpec) -> Result<Option<String>, CliE
     ))
 }
 
+/// Refuse a raw `scopes` value that names no scope.
+///
+/// The API reads an empty or `null` value as "no restriction" and gives an API
+/// key full access, so only a non-empty JSON array of scope strings is sent.
+///
+/// # Errors
+///
+/// Returns [`CliError::Parse`] when `scopes` is blank, `null`, an empty array,
+/// or anything else than a JSON array of non-blank strings.
+pub fn check_raw_scopes(scopes: &str) -> Result<(), CliError> {
+    let named = serde_json::from_str::<Vec<String>>(scopes)
+        .is_ok_and(|list| !list.is_empty() && list.iter().all(|s| !s.trim().is_empty()));
+    if named {
+        return Ok(());
+    }
+    Err(CliError::Parse(
+        "--scopes must be a JSON array naming at least one scope, such as [\"org:123:rw\"]. An \
+         empty value is refused because it would mean full access; to ask for the whole account, \
+         use --all. Nothing was sent."
+            .to_owned(),
+    ))
+}
+
+/// Refuse a blank `expires`, which the API reads as "never expires".
+fn check_expires(expires: Option<&str>, how_to_unset: &str) -> Result<(), CliError> {
+    if expires.is_some_and(|e| e.trim().is_empty()) {
+        return Err(CliError::Parse(format!(
+            "the expiration must not be blank: {how_to_unset}. Nothing was sent."
+        )));
+    }
+    Ok(())
+}
+
 /// Create an API key.
 ///
 /// `POST /user/auth/key/`
+///
+/// Empty `scopes` ([`check_raw_scopes`]) and an empty `expires` are refused:
+/// the key would otherwise get full access, or never expire.
 ///
 /// `expires` is an optional expiration datetime — any `strtotime`-compatible
 /// value, canonical form `Y-m-d H:i:s UTC` (e.g. `2026-12-31 23:59:59 UTC`),
@@ -438,6 +502,13 @@ pub async fn api_key_create(
     agent_name: Option<&str>,
     expires: Option<&str>,
 ) -> Result<ApiKeyCreateResponse, CliError> {
+    if let Some(s) = scopes {
+        check_raw_scopes(s)?;
+    }
+    check_expires(
+        expires,
+        "give a date, or leave it out for a key that never expires",
+    )?;
     let mut form = HashMap::new();
     if let Some(n) = name {
         form.insert("memo".to_owned(), n.to_owned());
@@ -451,7 +522,13 @@ pub async fn api_key_create(
     if let Some(e) = expires {
         form.insert("expires".to_owned(), e.to_owned());
     }
-    client.post("/user/auth/key/", &form).await
+    client
+        .post_no_replay(
+            "/user/auth/key/",
+            &form,
+            "List your API keys and delete any key you did not receive before you retry.",
+        )
+        .await
 }
 
 /// List all API keys for the current user.
@@ -481,8 +558,9 @@ pub async fn api_key_get(client: &ApiClient, key_id: &str) -> Result<Value, CliE
 ///
 /// `POST /user/auth/key/{key_id}/`
 ///
-/// `agent_name` and `expires` mirror [`api_key_create`]; an empty string for
-/// `expires` clears an existing expiration (per `auth.txt`).
+/// `agent_name` and `expires` mirror [`api_key_create`]; `"null"` for `expires`
+/// removes an existing expiration. A blank `expires` and empty `scopes`
+/// ([`check_raw_scopes`]) are refused.
 pub async fn api_key_update(
     client: &ApiClient,
     key_id: &str,
@@ -491,6 +569,13 @@ pub async fn api_key_update(
     agent_name: Option<&str>,
     expires: Option<&str>,
 ) -> Result<Value, CliError> {
+    if let Some(s) = scopes {
+        check_raw_scopes(s)?;
+    }
+    check_expires(
+        expires,
+        "give a date, leave it out to keep the current one, or give \"null\" to remove it",
+    )?;
     let mut form = HashMap::new();
     if let Some(n) = name {
         form.insert("memo".to_owned(), n.to_owned());
@@ -505,7 +590,14 @@ pub async fn api_key_update(
         form.insert("expires".to_owned(), e.to_owned());
     }
     let path = format!("/user/auth/key/{}/", urlencoding::encode(key_id));
-    client.post(&path, &form).await
+    // A relative expiration counts from the moment each request arrives.
+    client
+        .post_no_replay(
+            &path,
+            &form,
+            "Read the key's settings before you retry: the change may already have been made.",
+        )
+        .await
 }
 
 /// Revoke an OAuth refresh TOKEN (RFC 7009).
@@ -642,6 +734,7 @@ pub async fn oauth_narrow(
     session_id: &str,
     scopes_json: &str,
 ) -> Result<Value, CliError> {
+    check_raw_scopes(scopes_json)?;
     let mut form = HashMap::new();
     form.insert("scopes".to_owned(), scopes_json.to_owned());
     let path = format!("/oauth/sessions/{}/", urlencoding::encode(session_id));
@@ -710,11 +803,33 @@ pub async fn oauth_revoke(client: &ApiClient, session_id: &str) -> Result<Value,
 /// When `keep_session_id` is `Some`, the documented `exclude_current=true` +
 /// `current_session_id=<id>` query pair is sent so that one session (e.g. the
 /// caller's own) is preserved while all others are revoked (per `oauth.txt`).
+///
+/// The API does not say when that id matches no session, and then revokes every
+/// session. So the id is looked up first, and one that is not in the session
+/// list is refused with nothing revoked.
 pub async fn oauth_revoke_all(
     client: &ApiClient,
     keep_session_id: Option<&str>,
 ) -> Result<Value, CliError> {
     if let Some(session_id) = keep_session_id {
+        if session_id.trim().is_empty() {
+            return Err(CliError::Parse(
+                "the session to keep must not be blank. No session was revoked.".to_owned(),
+            ));
+        }
+        let list = oauth_list(client).await?;
+        let listed = list
+            .get("sessions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|s| s.get("session_id").and_then(Value::as_str) == Some(session_id));
+        if !listed {
+            return Err(CliError::Parse(format!(
+                "session {session_id} is not one of your active OAuth sessions, so it cannot be \
+                 kept. No session was revoked. List the sessions to find the right ID."
+            )));
+        }
         let mut params = HashMap::new();
         params.insert("exclude_current".to_owned(), "true".to_owned());
         params.insert("current_session_id".to_owned(), session_id.to_owned());
@@ -1503,7 +1618,7 @@ mod tests {
         let (addr, seen) = spawn_body_capturing_server().await;
         let client = ApiClient::new(&format!("http://{addr}"), Some("tok".to_owned()))
             .expect("client builds");
-        let _ = oauth_narrow(&client, "a/b", "[]").await;
+        let _ = oauth_narrow(&client, "a/b", r#"["org:1:r"]"#).await;
 
         let req = seen.lock().expect("capture lock").clone();
         let line = req.lines().next().unwrap_or_default();

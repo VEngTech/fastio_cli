@@ -26,9 +26,9 @@ We recommend always using the latest release.
 
 ## Security Features
 
-- **Credential storage**: Tokens are stored in `~/.fastio/credentials.json` with `0600` file permissions (Unix)
-- **Secret handling**: Sensitive values use `secrecy::SecretString` with memory zeroization on drop
-- **TLS**: All API communication uses HTTPS with platform-native TLS
+- **Credential storage**: Tokens are stored in `credentials.json` in the platform config directory (`~/.config/fastio-cli` on Linux, `~/Library/Application Support/fastio-cli` on macOS, `%APPDATA%\fastio-cli` on Windows), with `0600` file permissions (Unix)
+- **Secret handling**: Stored credentials and the client's bearer token use `secrecy::SecretString` with memory zeroization on drop
+- **TLS**: The default API address uses HTTPS with platform-native TLS; an address given with `--api-base` is used as written
 - **PKCE**: OAuth authentication uses RFC 7636 S256 challenge method
 - **No shell execution**: The CLI does not execute shell commands with user-supplied input
 - **URL encoding**: All API path parameters are encoded to prevent injection

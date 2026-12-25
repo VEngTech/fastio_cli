@@ -3,9 +3,10 @@
 /// Acquire, check, and release exclusive file locks
 /// in workspaces or shares.
 use anyhow::{Context, Result};
+use secrecy::ExposeSecret as _;
 
 use super::CommandContext;
-use super::secret_output::capture_or_redact_lock_token;
+use super::secret_output::{capture_or_redact_lock_token, resolve_lock_token};
 use fastio_cli::api;
 
 /// Lock subcommand variants.
@@ -47,7 +48,9 @@ pub enum LockCommand {
         /// File node ID.
         node_id: String,
         /// Lock token returned by the acquire command.
-        lock_token: String,
+        lock_token: Option<String>,
+        /// File to read the lock token from instead.
+        lock_token_file: Option<std::path::PathBuf>,
     },
     /// Renew (heartbeat) an existing lock on a file.
     Heartbeat {
@@ -58,7 +61,9 @@ pub enum LockCommand {
         /// File node ID.
         node_id: String,
         /// Lock token returned by the acquire command.
-        lock_token: String,
+        lock_token: Option<String>,
+        /// File to read the lock token from instead.
+        lock_token_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -105,11 +110,18 @@ pub async fn execute(command: &LockCommand, ctx: &CommandContext<'_>) -> Result<
             context_id,
             node_id,
             lock_token,
+            lock_token_file,
         } => {
-            let v =
-                api::locking::lock_release(&client, context_type, context_id, node_id, lock_token)
-                    .await
-                    .context("failed to release lock")?;
+            let token = resolve_lock_token(lock_token.as_deref(), lock_token_file.as_deref())?;
+            let v = api::locking::lock_release(
+                &client,
+                context_type,
+                context_id,
+                node_id,
+                token.expose_secret(),
+            )
+            .await
+            .context("failed to release lock")?;
             ctx.output.render(&v)?;
         }
         LockCommand::Heartbeat {
@@ -117,13 +129,15 @@ pub async fn execute(command: &LockCommand, ctx: &CommandContext<'_>) -> Result<
             context_id,
             node_id,
             lock_token,
+            lock_token_file,
         } => {
+            let token = resolve_lock_token(lock_token.as_deref(), lock_token_file.as_deref())?;
             let v = api::locking::lock_heartbeat(
                 &client,
                 context_type,
                 context_id,
                 node_id,
-                lock_token,
+                token.expose_secret(),
             )
             .await
             .context("failed to renew lock")?;

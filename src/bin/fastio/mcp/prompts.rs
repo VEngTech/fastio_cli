@@ -68,8 +68,10 @@ If not authenticated, either:
 - Use the `auth` tool with `action: \"login-start\"`, ask the user to open the
   returned `login_url` in a browser and sign in, then call `action: \"login-status\"`
   until it reports `authenticated`
-- Use the `auth` tool with `action: \"set-api-key\"` and an API key
-- Or run `fastio auth login` in a terminal
+- Or run `fastio auth login` in a terminal (with the same `--profile` as this
+  server, if any); no restart is needed
+- Or, to use an API key, start this server with the `FASTIO_API_KEY` environment
+  variable set
 
 Once authenticated, call the `auth` tool with `action: \"scopes\"` to learn what
 the credential is actually allowed to do — the access mode it holds on each
@@ -94,9 +96,9 @@ for the authoritative live set.
 - search, files, upload, download, share, fileshare
 - ripley, member, comment, event, watch, webhook, webhook_manage, invitation, dashboard
 - role, role_manage (organization roles; preview an access change and show it to the person first)
-- preview, asset, apps, import, lock, metadata
+- preview, asset, apps, lock, metadata
 - system, id, howto
 
-Each tool uses an `action` parameter to select the operation; the
-fileshare and id tools support
+Each tool uses an `action` parameter to select the operation; every
+tool supports
 `action: \"describe\"` for an authoritative per-action reference.";

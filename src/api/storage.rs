@@ -80,6 +80,10 @@ pub async fn get_file_details(
 /// than this many ids must chunk on the client side.
 pub const BULK_DETAILS_MAX_IDS: usize = 25;
 
+/// API error codes of a 404 that means the share has no such node. Other 404s
+/// (a share that is gone, an unknown route) are not about one id.
+const SHARE_NODE_NOT_FOUND_CODES: [u32; 2] = [105_005, 193_820];
+
 /// Per-id error returned by the bulk-details endpoint.
 ///
 /// The server echoes back the input casing of `node_id` (the input is
@@ -171,6 +175,9 @@ pub struct BulkDetailsResponse {
 
 /// Get details for one or more storage nodes via the details endpoint.
 ///
+/// Workspaces only: a share answers one id per request, see
+/// [`get_share_nodes_details`].
+///
 /// `GET /workspace/{workspace_id}/storage/{id1},{id2},.../details/`
 ///
 /// The server now annotates the response payload with a `format` field
@@ -196,6 +203,44 @@ pub async fn get_bulk_node_details(
     let path = build_bulk_details_path(context_type, workspace_id, node_ids)?;
     let (_status, body) = client.get_partial_envelope(&path).await?;
     parse_bulk_details_response(&body)
+}
+
+/// Get details for several nodes of a share, one request per id.
+///
+/// `GET /share/{share_id}/storage/{node_id}/details/`
+///
+/// Only workspaces accept several ids in one details request, so this asks
+/// for each node in turn and returns the same [`BulkDetailsResponse`] as
+/// [`get_bulk_node_details`]. An id the server does not know or does not
+/// accept becomes an entry in `errors`. Any other failure (sign-in,
+/// permission, rate limit, network, a share that no longer exists) concerns
+/// the whole run and is returned as an error.
+pub async fn get_share_nodes_details(
+    client: &ApiClient,
+    share_id: &str,
+    node_ids: &[String],
+) -> Result<BulkDetailsResponse, CliError> {
+    let mut all = BulkDetailsResponse {
+        nodes: Vec::new(),
+        errors: Vec::new(),
+    };
+    for node_id in node_ids {
+        match get_file_details(client, "share", share_id, node_id).await {
+            Ok(value) => all.nodes.extend(parse_bulk_details_response(&value)?.nodes),
+            Err(CliError::Api(e))
+                if e.http_status == 406
+                    || (e.http_status == 404 && SHARE_NODE_NOT_FOUND_CODES.contains(&e.code)) =>
+            {
+                all.errors.push(NodeFetchError {
+                    node_id: sanitize_terminal_string(node_id),
+                    code: e.code,
+                    message: sanitize_terminal_string(&e.message),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(all)
 }
 
 /// Build the bulk-details URL path. Extracted as a free function so
@@ -329,7 +374,18 @@ pub async fn create_folder(
         urlencoding::encode(workspace_id),
         urlencoding::encode(parent_id),
     );
-    client.post(&path, &form).await
+    if force {
+        // `force` makes another folder every time it is applied.
+        client
+            .post_no_replay(
+                &path,
+                &form,
+                "Check the parent folder for the new folder before you retry.",
+            )
+            .await
+    } else {
+        client.post(&path, &form).await
+    }
 }
 
 /// Build the form body for [`create_folder`].
@@ -366,6 +422,28 @@ pub async fn move_node(
     client.post(&path, &form).await
 }
 
+/// Server errors (HTTP status and code) documented to mean that a copy copied
+/// nothing.
+const COPY_REFUSALS: [(u16, u32); 3] = [(503, 157_653), (503, 141_012), (503, 170_786)];
+
+/// Server errors documented to mean that a transfer copied nothing. `170786` is
+/// not one of them: a transfer answered with it may already be queued.
+const TRANSFER_REFUSALS: [(u16, u32); 3] = [(503, 143_681), (503, 161_226), (500, 185_831)];
+
+/// The server's answer itself when it is one of `refusals`, instead of the
+/// unknown outcome that a server error otherwise is.
+fn known_refusal(err: CliError, refusals: &[(u16, u32)]) -> CliError {
+    match err {
+        CliError::OutcomeUnknown { cause, .. }
+            if matches!(&*cause, CliError::Api(api)
+                if refusals.contains(&(api.http_status, api.code))) =>
+        {
+            *cause
+        }
+        other => other,
+    }
+}
+
 /// Copy a storage node to a different parent folder.
 ///
 /// `POST /workspace/{workspace_id}/storage/{node_id}/copy/`
@@ -384,7 +462,14 @@ pub async fn copy_node(
         urlencoding::encode(workspace_id),
         urlencoding::encode(node_id),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(
+            &path,
+            &form,
+            "Check the destination folder for the copy before you retry.",
+        )
+        .await
+        .map_err(|e| known_refusal(e, &COPY_REFUSALS))
 }
 
 /// Update a storage node's name, content source, or metadata overrides.
@@ -408,6 +493,10 @@ pub async fn copy_node(
 /// Send the version actually READ (a pinned download), not one from a separate
 /// lookup — the check is only that the id is CURRENT, so a base that is present
 /// but wrong PASSES and overwrites the change it was meant to protect.
+///
+/// A rename or a content change makes a version, so it is never sent again once
+/// it may have arrived. A change of `metadata_*` alone makes none and is
+/// retried.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_node(
     client: &ApiClient,
@@ -427,7 +516,16 @@ pub async fn update_node(
         urlencoding::encode(context_id),
         urlencoding::encode(node_id),
     );
-    client.post(&path, &form).await
+    if name.is_none() && from.is_none() {
+        return client.post(&path, &form).await;
+    }
+    client
+        .post_no_replay(
+            &path,
+            &form,
+            "Check the item's current name and version before you retry.",
+        )
+        .await
 }
 
 /// Build the form body for [`update_node`] from the supplied `Some` fields.
@@ -531,13 +629,22 @@ pub async fn rename_node(
 
 /// Move a storage node to trash (soft delete).
 ///
-/// `DELETE /workspace/{workspace_id}/storage/{node_id}/delete/`
+/// `DELETE /workspace/{workspace_id}/storage/{node_id}/delete/`. The endpoint
+/// permanently empties the whole trash when the node is `trash`, so that name
+/// is refused here.
 pub async fn delete_node(
     client: &ApiClient,
     context_type: &str,
     workspace_id: &str,
     node_id: &str,
 ) -> Result<Value, CliError> {
+    if node_id.trim().eq_ignore_ascii_case("trash") {
+        return Err(CliError::Parse(
+            "'trash' is not an item that can be deleted: it would permanently empty the whole \
+             trash. Delete items by ID, or use 'purge' to remove one trashed item for good."
+                .to_owned(),
+        ));
+    }
     let path = format!(
         "/{}/{}/storage/{}/delete/",
         urlencoding::encode(context_type),
@@ -549,7 +656,9 @@ pub async fn delete_node(
 
 /// Restore a node from trash.
 ///
-/// `POST /workspace/{workspace_id}/storage/{node_id}/restore/`
+/// `POST /workspace/{workspace_id}/storage/{node_id}/restore/`. A repeat is
+/// refused because the node is no longer in the trash, so the request is never
+/// sent again once it may have arrived.
 pub async fn restore_node(
     client: &ApiClient,
     context_type: &str,
@@ -563,7 +672,13 @@ pub async fn restore_node(
         urlencoding::encode(workspace_id),
         urlencoding::encode(node_id),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(
+            &path,
+            &form,
+            "Check whether the item is still in the trash before you retry.",
+        )
+        .await
 }
 
 /// Permanently delete a trashed node.
@@ -1223,7 +1338,9 @@ fn recent_query(
 /// is the URL path part; the body carries `type=share` (the only accepted
 /// link-target type) and `share=<share_id>`. The server reads the link-target
 /// type under the wire key `type` (NOT `link_target_type`) and the target id
-/// under `share`.
+/// under `share`. A share has at most one link, so a repeat is refused even
+/// though the first request worked: it is never sent again once it may have
+/// arrived.
 pub async fn add_link(
     client: &ApiClient,
     workspace_id: &str,
@@ -1238,7 +1355,13 @@ pub async fn add_link(
         urlencoding::encode(workspace_id),
         urlencoding::encode(parent_id),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(
+            &path,
+            &form,
+            "Check the folder for the share's link before you retry.",
+        )
+        .await
 }
 
 /// Add a file to a folder from a completed upload or by content-hash dedup.
@@ -1250,6 +1373,9 @@ pub async fn add_link(
 /// upload session, or `{"type":"hash","hash":{"hash":"<hash>","hash_type":"sha256"}}`
 /// to deduplicate against an existing object by content hash (instant add when
 /// the content already exists server-side).
+///
+/// A repeat makes another version or a renamed second file, so the request is
+/// never sent again once it may have arrived.
 pub async fn add_file(
     client: &ApiClient,
     context_type: &str,
@@ -1265,7 +1391,13 @@ pub async fn add_file(
         urlencoding::encode(context_id),
         urlencoding::encode(parent_id),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(
+            &path,
+            &form,
+            "Check the destination folder for the file before you retry.",
+        )
+        .await
 }
 
 /// Build the form body for [`add_file`] (`name` + the JSON-encoded `from`).
@@ -1276,26 +1408,40 @@ fn add_file_form(name: &str, from: &str) -> HashMap<String, String> {
     form
 }
 
-/// Transfer a node to another workspace.
+/// Copy a node into another workspace; the original stays in place.
 ///
-/// `POST /workspace/{workspace_id}/storage/{node_id}/transfer/`
+/// `POST /workspace/{workspace_id}/storage/{node_id}/transfer/`. `parent_id`
+/// is the destination folder, or `root`. The endpoint has no replay
+/// protection, so the request is never sent again once it may have arrived.
 pub async fn transfer_node(
     client: &ApiClient,
     workspace_id: &str,
     node_id: &str,
     target_workspace_id: &str,
+    parent_id: &str,
 ) -> Result<Value, CliError> {
-    let mut form = HashMap::new();
-    form.insert(
-        "target_workspace_id".to_owned(),
-        target_workspace_id.to_owned(),
-    );
     let path = format!(
         "/workspace/{}/storage/{}/transfer/",
         urlencoding::encode(workspace_id),
         urlencoding::encode(node_id),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(
+            &path,
+            &transfer_form(target_workspace_id, parent_id),
+            "Check the destination folder before you retry: transferring again can leave a second copy.",
+        )
+        .await
+        .map_err(|e| known_refusal(e, &TRANSFER_REFUSALS))
+}
+
+/// Build the form body for [`transfer_node`] (`mode` is left at its default,
+/// `copy`).
+fn transfer_form(target_workspace_id: &str, parent_id: &str) -> HashMap<String, String> {
+    HashMap::from([
+        ("instance".to_owned(), target_workspace_id.to_owned()),
+        ("parent".to_owned(), parent_id.to_owned()),
+    ])
 }
 
 /// Restore a specific version of a file.
@@ -1318,7 +1464,13 @@ pub async fn version_restore(
         urlencoding::encode(workspace_id),
         urlencoding::encode(node_id),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(
+            &path,
+            &form,
+            "Check the file's version list before you retry.",
+        )
+        .await
 }
 
 /// Acquire a file lock.
@@ -2073,6 +2225,14 @@ mod tests {
             ApiError::new(1, None, "refused".to_owned(), status)
                 .with_details(json!({ "params": params })),
         )
+    }
+
+    #[test]
+    fn transfer_form_names_the_destination_and_its_folder() {
+        let form = super::transfer_form("222", "root");
+        assert_eq!(form.get("instance").map(String::as_str), Some("222"));
+        assert_eq!(form.get("parent").map(String::as_str), Some("root"));
+        assert_eq!(form.len(), 2, "copy mode, nothing else: {form:?}");
     }
 
     #[test]

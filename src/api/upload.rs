@@ -16,9 +16,15 @@ use reqwest::multipart;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 
-use crate::api::upload_integrity::{ChunkIntegrity, stream_body_hash, whole_body_hash};
-use crate::client::{ApiClient, build_password_header};
+use crate::api::upload_integrity::{
+    ChunkIntegrity, ERR_UPLOAD_CHUNKS_RELEASED, ERR_UPLOAD_CRC32C_MISMATCH, stream_body_hash,
+    whole_body_hash,
+};
+use crate::client::{
+    ApiClient, answer_leaves_outcome_open, build_password_header, unparseable_response,
+};
 use crate::error::CliError;
+use crate::request_path::request_url;
 
 /// Name of the request header carrying a File Share recipient's link password.
 ///
@@ -35,8 +41,8 @@ const PASSWORD_HEADER: &str = "x-ve-password";
 /// The named-key write-back endpoints can return the message under either
 /// `error.text` OR `error.message`, and the code as either a JSON number
 /// (`"code": 400`) OR a string-encoded number (`"code": "400"`). This shared
-/// parser (used by both [`single_shot_fileshare_writeback`] and
-/// [`handle_chunk_response`]) accepts all of those; an unparseable / absent code
+/// parser (used by every upload request through [`check_upload_answer`])
+/// accepts all of those; an unparseable / absent code
 /// falls back to `0` (the HTTP status still drives the suggestion) and an absent
 /// message falls back to `fallback_message`. Mirrors the client-layer
 /// `ApiClient::extract_error` contract for the raw paths that cannot reach it.
@@ -50,10 +56,7 @@ fn parse_writeback_error(body: &Value, http_status: u16, fallback_message: &str)
         .to_owned();
     let code = err
         .and_then(|e| e.get("code"))
-        .and_then(|c| {
-            c.as_u64()
-                .or_else(|| c.as_str().and_then(|s| s.parse::<u64>().ok()))
-        })
+        .and_then(crate::error::json_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0);
     CliError::Api(crate::error::ApiError {
@@ -63,6 +66,59 @@ fn parse_writeback_error(body: &Value, http_status: u16, fallback_message: &str)
         http_status,
         details: err.and_then(ApiClient::extract_error_details),
     })
+}
+
+/// Read the answer to an upload request, returning its body when the server
+/// acknowledged the request.
+///
+/// A redirect, and a success that is unreadable or neither acknowledges nor
+/// refuses the request, are errors that carry the HTTP status, so that
+/// [`send_outcome_is_unknown`] recognizes them. The message embeds no URL.
+async fn read_upload_answer(
+    resp: reqwest::Response,
+    fallback_message: &str,
+) -> Result<Value, CliError> {
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(unparseable_response(
+            status,
+            &"the server answered with a redirect; refusing to follow it",
+        ));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| unparseable_response(status, &crate::error::without_request_url(e)))?;
+    check_upload_answer(body, status, fallback_message)
+}
+
+/// [`read_upload_answer`] for a parsed `body`.
+fn check_upload_answer(
+    body: Value,
+    status: reqwest::StatusCode,
+    fallback_message: &str,
+) -> Result<Value, CliError> {
+    let acknowledged = match body.get("result") {
+        Some(Value::String(s)) => Some(s == "yes"),
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    if status.is_success() {
+        if acknowledged == Some(true) {
+            return Ok(body);
+        }
+        if acknowledged.is_none() && body.get("error").is_none() {
+            return Err(unparseable_response(
+                status,
+                &"the answer does not say whether the upload was accepted",
+            ));
+        }
+    }
+    Err(parse_writeback_error(
+        &body,
+        status.as_u16(),
+        fallback_message,
+    ))
 }
 
 /// User-Agent string for upload requests.
@@ -90,8 +146,13 @@ pub const SINGLE_CALL_MAX_SIZE: u64 = 4 * 1024 * 1024;
 ///
 /// `POST /upload/` with multipart form including the file data as the `chunk` field.
 /// Returns the unwrapped response payload with `new_file_id` — no separate assembly
-/// or polling step required. Includes retry logic with exponential backoff for
-/// transient failures (429, 502-504, timeouts, network errors).
+/// or polling step required.
+///
+/// Only a 429 and a failure to connect are retried. After a timeout, a dropped
+/// connection or a server error the file may already be stored, and sending it
+/// again would add a second version; use [`send_outcome_is_unknown`] to tell
+/// that case from a refusal. An answer that names neither the stored file
+/// (`new_file_id`) nor the upload to follow (`id`) is such an unknown outcome.
 pub async fn single_call_upload(
     token: &str,
     api_base: &str,
@@ -108,6 +169,7 @@ pub async fn single_call_upload(
             instance_id,
             profile_type,
             folder_id,
+            relative_path: None,
         },
         filename,
         file_data,
@@ -118,7 +180,9 @@ pub async fn single_call_upload(
 /// [`single_call_upload`] with an explicit [`UploadTarget`] — the same request,
 /// retry and integrity handling, for either a storage destination or a
 /// destination-less upload (see [`UploadTarget::Unplaced`]).
-#[allow(clippy::too_many_lines)]
+///
+/// A destination-less upload is also retried after timeouts and server errors:
+/// a repeat only leaves behind an unclaimed session, which expires.
 pub async fn single_call_upload_to(
     token: &str,
     api_base: &str,
@@ -126,12 +190,28 @@ pub async fn single_call_upload_to(
     filename: &str,
     file_data: Vec<u8>,
 ) -> Result<Value, CliError> {
+    let timeout = Duration::from_secs(CHUNK_UPLOAD_TIMEOUT_SECS);
+    single_call_upload_within(token, api_base, target, filename, file_data, timeout).await
+}
+
+/// [`single_call_upload_to`] with an explicit request timeout.
+#[allow(clippy::too_many_lines)]
+async fn single_call_upload_within(
+    token: &str,
+    api_base: &str,
+    target: UploadTarget<'_>,
+    filename: &str,
+    file_data: Vec<u8>,
+    timeout: Duration,
+) -> Result<Value, CliError> {
+    let replayable = matches!(target, UploadTarget::Unplaced { .. });
     ensure_valid_filename(filename)?;
     let file_size = file_data.len();
     let url = format!("{}/upload/", api_base.trim_end_matches('/'));
 
     let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(CHUNK_UPLOAD_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
         .connect_timeout(Duration::from_secs(CHUNK_CONNECT_TIMEOUT_SECS))
         .build()
         .map_err(CliError::Http)?;
@@ -183,8 +263,7 @@ pub async fn single_call_upload_to(
                     continue;
                 }
 
-                // Retry on server errors.
-                if status.is_server_error() && attempt < CHUNK_MAX_RETRIES {
+                if replayable && status.is_server_error() && attempt < CHUNK_MAX_RETRIES {
                     attempt += 1;
                     eprintln!(
                         "{} Upload server error (HTTP {}, attempt {}/{CHUNK_MAX_RETRIES}). \
@@ -199,56 +278,35 @@ pub async fn single_call_upload_to(
                     continue;
                 }
 
-                let body: Value = resp.json().await.map_err(|e| {
-                    CliError::Parse(format!(
-                        "failed to parse single-call upload response: {}",
-                        crate::error::without_request_url(e)
-                    ))
-                })?;
-
-                let result_ok = match body.get("result") {
-                    Some(Value::String(s)) => s == "yes",
-                    Some(Value::Bool(b)) => *b,
-                    _ => false,
+                let body = read_upload_answer(resp, "Single-call upload failed").await?;
+                // Unwrap envelope: prefer "response" sub-object, fall back
+                // to top level sans metadata keys.
+                let payload = if let Some(response_obj) = body.get("response") {
+                    response_obj.clone()
+                } else {
+                    let mut map = body;
+                    if let Some(obj) = map.as_object_mut() {
+                        obj.remove("result");
+                        obj.remove("current_api_version");
+                    }
+                    map
                 };
-
-                if result_ok {
-                    // Unwrap envelope: prefer "response" sub-object, fall back
-                    // to top level sans metadata keys.
-                    let payload = if let Some(response_obj) = body.get("response") {
-                        response_obj.clone()
-                    } else {
-                        let mut map = body;
-                        if let Some(obj) = map.as_object_mut() {
-                            obj.remove("result");
-                            obj.remove("current_api_version");
-                        }
-                        map
-                    };
-                    return Ok(payload);
+                if response_id(&payload, "new_file_id").is_none()
+                    && response_id(&payload, "id").is_none()
+                {
+                    return Err(unparseable_response(
+                        status,
+                        &"the answer names neither the stored file nor the upload",
+                    ));
                 }
-
-                let message = body
-                    .get("error")
-                    .and_then(|e| e.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Single-call upload failed");
-                return Err(CliError::Api(crate::error::ApiError {
-                    code: u32::try_from(
-                        body.get("error")
-                            .and_then(|e| e.get("code"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    )
-                    .unwrap_or(0),
-                    error_code: None,
-                    message: message.to_owned(),
-                    http_status: status.as_u16(),
-                    details: body.get("error").and_then(ApiClient::extract_error_details),
-                }));
+                return Ok(payload);
             }
             Err(err) => {
-                if should_retry_network_error(&err, 0, &mut attempt, &mut backoff).await {
+                let retryable =
+                    replayable || send_error_is_retryable(err.is_timeout(), err.is_connect());
+                if retryable
+                    && should_retry_network_error(&err, 0, &mut attempt, &mut backoff).await
+                {
                     continue;
                 }
                 return Err(err.into());
@@ -257,9 +315,41 @@ pub async fn single_call_upload_to(
     }
 }
 
+/// A non-empty string id in an upload response.
+#[must_use]
+pub fn response_id<'v>(response: &'v Value, name: &str) -> Option<&'v str> {
+    response
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+}
+
+/// What to check when an upload session may have been created: a repeat would
+/// open a second one.
+const CHECK_SESSIONS_BEFORE_RETRY: &str = "List the upload sessions before you retry.";
+
+/// `session` as created by the server, or an error when it does not carry a
+/// usable `id`: without one nothing can be sent to it.
+fn named_session(session: Value) -> Result<Value, CliError> {
+    let named = response_id(&session, "id").is_some()
+        || session
+            .get("session")
+            .is_some_and(|inner| response_id(inner, "id").is_some());
+    if named {
+        return Ok(session);
+    }
+    Err(CliError::OutcomeUnknown {
+        cause: Box::new(CliError::Parse(
+            "the server did not name the new upload session".to_owned(),
+        )),
+        check: CHECK_SESSIONS_BEFORE_RETRY,
+    })
+}
+
 /// Create a new chunked upload session.
 ///
-/// `POST /upload/`
+/// `POST /upload/`, sent once: a repeat opens a second session. An answer
+/// without a session id is an error.
 pub async fn create_upload_session(
     client: &ApiClient,
     instance_id: &str,
@@ -274,6 +364,7 @@ pub async fn create_upload_session(
             instance_id,
             profile_type,
             folder_id,
+            relative_path: None,
         },
         filename,
         filesize,
@@ -292,7 +383,10 @@ pub async fn create_upload_session_to(
 ) -> Result<Value, CliError> {
     ensure_valid_filename(filename)?;
     let form = upload_session_form(target, filename, filesize);
-    client.post("/upload/", &form).await
+    client
+        .post_no_replay("/upload/", &form, CHECK_SESSIONS_BEFORE_RETRY)
+        .await
+        .and_then(named_session)
 }
 
 /// Where the file of a new upload session goes.
@@ -307,6 +401,10 @@ pub enum UploadTarget<'a> {
         profile_type: &'a str,
         /// Destination folder id (`root` for the top level).
         folder_id: &'a str,
+        /// Sub-folder path below `folder_id`, created by the server as needed
+        /// (see [`validate_relative_path`]). `None` stores the file directly in
+        /// `folder_id`.
+        relative_path: Option<&'a str>,
     },
     /// No storage destination: the session sends NO `action`, `instance_id`
     /// or `folder_id`, and carries `org` for billing-limit resolution. This is
@@ -328,12 +426,19 @@ impl UploadTarget<'_> {
                 instance_id,
                 profile_type,
                 folder_id,
-            } => vec![
-                ("action", "create".to_owned()),
-                ("instance_id", instance_id.to_owned()),
-                ("folder_id", folder_id.to_owned()),
-                ("profile_type", profile_type.to_owned()),
-            ],
+                relative_path,
+            } => {
+                let mut fields = vec![
+                    ("action", "create".to_owned()),
+                    ("instance_id", instance_id.to_owned()),
+                    ("folder_id", folder_id.to_owned()),
+                    ("profile_type", profile_type.to_owned()),
+                ];
+                if let Some(path) = relative_path {
+                    fields.push(("relative_path", path.to_owned()));
+                }
+                fields
+            }
             Self::Unplaced { org_id } => vec![("org", org_id.to_owned())],
         }
     }
@@ -369,6 +474,7 @@ fn create_upload_session_form(
             instance_id,
             profile_type,
             folder_id,
+            relative_path: None,
         },
         filename,
         filesize,
@@ -418,7 +524,7 @@ fn writeback_form_fields(
 ///
 /// `POST /upload/` (form) with `action=update`, `instance_id={fileshare_id}`,
 /// `file_id={bound_node_id}`, and optional `if_version_id`; NO `profile_type`.
-/// Routed through [`ApiClient::post_with_password`] so the share's read gate
+/// Routed through [`ApiClient::post_with_password_no_replay`] so the share's read gate
 /// (link password) is satisfied. Do NOT reuse [`create_upload_session`] — it
 /// hardcodes `action=create` / `profile_type=workspace`.
 pub async fn create_fileshare_writeback_session(
@@ -437,7 +543,10 @@ pub async fn create_fileshare_writeback_session(
         filesize,
         if_version_id,
     );
-    client.post_with_password("/upload/", &form, password).await
+    client
+        .post_with_password_no_replay("/upload/", &form, password, CHECK_SESSIONS_BEFORE_RETRY)
+        .await
+        .and_then(named_session)
 }
 
 /// Replace a File Share's bound file in a TRUE single-shot multipart request.
@@ -467,9 +576,8 @@ pub async fn create_fileshare_writeback_session(
 /// `inner.call(req)` errored), so a replay could create a duplicate version or,
 /// with `if_version_id`, turn a silent success into a later CAS conflict. In
 /// reqwest 0.13 a request error wraps `inner.call(req).await`, which can fire
-/// while the body is mid-send — so it is excluded here even though
-/// [`stream_upload`] (where the same hazard exists but the precedent is broader)
-/// still retries it. The re-sendable chunked path
+/// while the body is mid-send — so it is excluded here, as it is for
+/// [`stream_upload`] and [`upload_batch`]. The re-sendable chunked path
 /// ([`upload_chunk_with_password`]) keeps its broader retry behavior.
 // The write-back contract genuinely needs every field (target ids, filename,
 // bytes, CAS precondition, password).
@@ -574,56 +682,24 @@ pub async fn single_shot_fileshare_writeback(
                 // duplicate the version or convert an `if_version_id` success
                 // into a later CAS conflict (mirrors `stream_upload`).
 
-                // Fail closed on an unexpected redirect: the no-redirect client
-                // did NOT follow it. Chasing it would forward any link password
-                // (when one is present) to the `Location` target, and the client
-                // is built no-redirect UNCONDITIONALLY — so the message must not
-                // claim the upload was password-protected (it may not be). Secret-
-                // and URL-free message.
-                if status.is_redirection() {
-                    return Err(CliError::Parse(format!(
-                        "File Share write-back upload cannot follow redirects \
-                         (HTTP {}); refusing to follow it",
-                        status.as_u16()
-                    )));
-                }
-
-                let body: Value = resp.json().await.map_err(|e| {
-                    CliError::Parse(format!(
-                        "failed to parse write-back response: {}",
-                        crate::error::without_request_url(e)
-                    ))
-                })?;
-
-                let result_ok = match body.get("result") {
-                    Some(Value::String(s)) => s == "yes",
-                    Some(Value::Bool(b)) => *b,
-                    _ => false,
+                // An unexpected redirect fails closed: chasing it would forward
+                // any link password to the `Location` target.
+                let body = read_upload_answer(resp, "File Share write-back failed").await?;
+                // This DELIBERATELY preserves the top-level `result` (the
+                // named-key write-back envelope; `extract_session` reads the
+                // top-level `session`), unlike `single_call_upload`, which
+                // unwraps/strips into a `new_file_id` shape. Only server
+                // bookkeeping (`current_api_version`) is removed.
+                let payload = if let Some(response_obj) = body.get("response") {
+                    response_obj.clone()
+                } else {
+                    let mut map = body;
+                    if let Some(obj) = map.as_object_mut() {
+                        obj.remove("current_api_version");
+                    }
+                    map
                 };
-
-                if result_ok {
-                    // This DELIBERATELY preserves the top-level `result` (the
-                    // named-key write-back envelope; `extract_session` reads the
-                    // top-level `session`), unlike `single_call_upload`, which
-                    // unwraps/strips into a `new_file_id` shape. Only server
-                    // bookkeeping (`current_api_version`) is removed.
-                    let payload = if let Some(response_obj) = body.get("response") {
-                        response_obj.clone()
-                    } else {
-                        let mut map = body;
-                        if let Some(obj) = map.as_object_mut() {
-                            obj.remove("current_api_version");
-                        }
-                        map
-                    };
-                    return Ok(payload);
-                }
-
-                return Err(parse_writeback_error(
-                    &body,
-                    status.as_u16(),
-                    "File Share write-back failed",
-                ));
+                return Ok(payload);
             }
             Err(err) => {
                 // Retry ONLY a defensibly-pre-send failure: `is_connect` (the
@@ -641,8 +717,7 @@ pub async fn single_shot_fileshare_writeback(
                 // connect can ALSO report `is_connect`), so the leading
                 // `!is_timeout()` guard keeps a post-send timeout out even on the
                 // narrowed `is_connect()` predicate.
-                let retryable =
-                    writeback_send_error_is_retryable(err.is_timeout(), err.is_connect());
+                let retryable = send_error_is_retryable(err.is_timeout(), err.is_connect());
                 if retryable && attempt < CHUNK_MAX_RETRIES {
                     attempt += 1;
                     eprintln!(
@@ -665,23 +740,68 @@ pub async fn single_shot_fileshare_writeback(
     }
 }
 
-/// Decide whether a SEND error from the single-shot write-back is safe to retry.
+/// Whether a SEND error of a request that must not be applied twice (single-shot
+/// write-back, stream, batch) is safe to retry.
 ///
-/// Split out from [`single_shot_fileshare_writeback`] so the (security-sensitive)
-/// retry predicate is unit-testable without fabricating a classified
-/// `reqwest::Error` (reqwest exposes no constructor that pins `is_connect` /
-/// `is_request` / `is_timeout`). Takes the relevant classifier flags directly.
-///
-/// Only `is_connect` (the TCP connection itself failed — no bytes on the wire)
-/// is retryable, and only when NOT also a timeout (the reqwest 0.13 classifiers
-/// overlap, so a timed-out connect can report `is_connect` too). `is_request` is
-/// intentionally NOT a parameter: it is never retryable on this non-idempotent
-/// single-shot path, because in reqwest 0.13 a request error wraps
-/// `inner.call(req).await` and can fire mid-send after the server may already
-/// have assembled a new version.
+/// Takes the classifier flags directly because `reqwest` has no constructor for
+/// a classified error. Only `is_connect` (no connection, so no bytes on the
+/// wire) is retryable, and only when it is NOT also a timeout, because the
+/// classifiers overlap. `is_request` is deliberately not consulted: it is also
+/// set for timeouts and for sends that broke part-way through the body.
 #[must_use]
-fn writeback_send_error_is_retryable(is_timeout: bool, is_connect: bool) -> bool {
+fn send_error_is_retryable(is_timeout: bool, is_connect: bool) -> bool {
     !is_timeout && is_connect
+}
+
+/// Whether the server may have carried out an upload request that returned
+/// `err`: the answer was lost (timeout, dropped connection), or does not settle
+/// it (unreadable, without an acknowledgment, a redirect, a server or gateway
+/// error). `false` means the request was refused or never sent; a 503 counts as
+/// a refusal only with a code documented to mean that nothing was stored.
+#[must_use]
+pub fn send_outcome_is_unknown(err: &CliError) -> bool {
+    match err {
+        CliError::Http(e) => {
+            !e.is_builder() && !send_error_is_retryable(e.is_timeout(), e.is_connect())
+        }
+        CliError::OutcomeUnknown { .. } => true,
+        // Any other parse error is a local refusal.
+        other => answer_leaves_outcome_open(other).unwrap_or(false),
+    }
+}
+
+/// Whether the server said that the whole upload failed and that nothing was
+/// stored, whichever attempt arrived.
+#[must_use]
+pub fn upload_has_failed(err: &CliError) -> bool {
+    matches!(
+        err,
+        CliError::Api(api) | CliError::MappedApi { api, .. }
+            if api.http_status == 406
+                && [ERR_UPLOAD_CRC32C_MISMATCH, ERR_UPLOAD_CHUNKS_RELEASED].contains(&api.code)
+    )
+}
+
+/// The error of a request that was sent several times: when an earlier attempt
+/// `may_have_arrived`, a refusal of the last one does not settle the outcome.
+#[must_use]
+pub fn settle_attempts(last: CliError, may_have_arrived: bool) -> CliError {
+    if !may_have_arrived || upload_has_failed(&last) || send_outcome_is_unknown(&last) {
+        return last;
+    }
+    CliError::OutcomeUnknown {
+        cause: Box::new(last),
+        check: "Check the upload's status before you retry.",
+    }
+}
+
+/// Slowest upload rate a whole-body request is given time for (1 Mbit/s).
+const MIN_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
+
+/// Request timeout for a body of `len` bytes: the time it takes at
+/// [`MIN_UPLOAD_BYTES_PER_SEC`], but at least `floor_secs`.
+fn body_timeout(len: u64, floor_secs: u64) -> Duration {
+    Duration::from_secs((len / MIN_UPLOAD_BYTES_PER_SEC).max(floor_secs))
 }
 
 /// Build the chunk upload URL:
@@ -689,25 +809,24 @@ fn writeback_send_error_is_retryable(is_timeout: bool, is_connect: bool) -> bool
 /// chunk's integrity parameters (`hash_algo`, `hash`, and `file_crc32c` on the
 /// last chunk only). The same URL is re-used for every retry of the chunk, so a
 /// retry of the last chunk re-sends the same `file_crc32c`.
-#[must_use]
 fn chunk_url(
     api_base: &str,
     upload_id: &str,
     chunk_number: u32,
     chunk_size: usize,
     integrity: &ChunkIntegrity,
-) -> String {
-    let mut url = format!(
-        "{}/upload/{}/chunk/?order={}&size={}",
-        api_base.trim_end_matches('/'),
+) -> Result<String, CliError> {
+    let path = format!(
+        "/upload/{}/chunk/?order={}&size={}",
         urlencoding::encode(upload_id),
         chunk_number,
         chunk_size,
     );
+    let mut url = request_url(api_base, &path)?;
     for (key, value) in integrity.query_pairs() {
         let _ = write!(url, "&{key}={}", urlencoding::encode(&value));
     }
-    url
+    Ok(url)
 }
 
 /// Upload a single chunk of file data via multipart form.
@@ -720,24 +839,28 @@ fn chunk_url(
 /// with a binary `chunk` field, which differs from the standard form-encoded
 /// POST used elsewhere. Includes its own retry logic with exponential backoff
 /// for transient failures and rate limiting; 4xx answers (including the
-/// terminal whole-file CRC-32C mismatch) are never retried.
+/// terminal whole-file CRC-32C mismatch) are never retried. When an earlier
+/// attempt may have arrived, the error is an unknown outcome whatever the last
+/// attempt was answered.
 pub async fn upload_chunk(
     token: &str,
     api_base: &str,
     upload_id: &str,
     chunk_number: u32,
-    chunk_data: Vec<u8>,
+    chunk_data: impl Into<Bytes>,
     integrity: &ChunkIntegrity,
 ) -> Result<Value, CliError> {
+    let chunk_data: Bytes = chunk_data.into();
     let url = chunk_url(
         api_base,
         upload_id,
         chunk_number,
         chunk_data.len(),
         integrity,
-    );
+    )?;
 
     let http_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(CHUNK_UPLOAD_TIMEOUT_SECS))
         .connect_timeout(Duration::from_secs(CHUNK_CONNECT_TIMEOUT_SECS))
         .build()
@@ -745,9 +868,12 @@ pub async fn upload_chunk(
 
     let mut attempt: u32 = 0;
     let mut backoff = CHUNK_INITIAL_BACKOFF;
+    let mut may_have_arrived = false;
 
     loop {
-        let part = multipart::Part::bytes(chunk_data.clone()).file_name("chunk.bin");
+        // Cloning `Bytes` is a reference-count bump, not a copy.
+        let part = multipart::Part::stream_with_length(chunk_data.clone(), chunk_data.len() as u64)
+            .file_name("chunk.bin");
         let form = multipart::Form::new().part("chunk", part);
 
         let send_result = http_client
@@ -762,16 +888,21 @@ pub async fn upload_chunk(
             Ok(resp) => {
                 match handle_chunk_response(resp, chunk_number, &mut attempt, &mut backoff).await {
                     ChunkResult::Success(body) => return Ok(body),
-                    ChunkResult::Error(err) => return Err(err),
-                    ChunkResult::Retry => {}
+                    ChunkResult::Error(err) => {
+                        return Err(settle_attempts(err, may_have_arrived));
+                    }
+                    ChunkResult::Retry { outcome_unknown } => may_have_arrived |= outcome_unknown,
                 }
             }
             Err(err) => {
-                if should_retry_network_error(&err, chunk_number, &mut attempt, &mut backoff).await
-                {
-                    continue;
+                let retry =
+                    should_retry_network_error(&err, chunk_number, &mut attempt, &mut backoff)
+                        .await;
+                let err = CliError::from(err);
+                if !retry {
+                    return Err(settle_attempts(err, may_have_arrived));
                 }
-                return Err(err.into());
+                may_have_arrived |= send_outcome_is_unknown(&err);
             }
         }
     }
@@ -789,17 +920,18 @@ pub async fn upload_chunk_with_password(
     api_base: &str,
     upload_id: &str,
     chunk_number: u32,
-    chunk_data: Vec<u8>,
+    chunk_data: impl Into<Bytes>,
     integrity: &ChunkIntegrity,
     password: Option<&SecretString>,
 ) -> Result<Value, CliError> {
+    let chunk_data: Bytes = chunk_data.into();
     let url = chunk_url(
         api_base,
         upload_id,
         chunk_number,
         chunk_data.len(),
         integrity,
-    );
+    )?;
 
     // Built with `redirect(Policy::none())` unconditionally — this path is
     // always potentially password-bearing, and reqwest does not strip
@@ -819,9 +951,12 @@ pub async fn upload_chunk_with_password(
 
     let mut attempt: u32 = 0;
     let mut backoff = CHUNK_INITIAL_BACKOFF;
+    let mut may_have_arrived = false;
 
     loop {
-        let part = multipart::Part::bytes(chunk_data.clone()).file_name("chunk.bin");
+        // Cloning `Bytes` is a reference-count bump, not a copy.
+        let part = multipart::Part::stream_with_length(chunk_data.clone(), chunk_data.len() as u64)
+            .file_name("chunk.bin");
         let form = multipart::Form::new().part("chunk", part);
 
         let mut request = http_client
@@ -837,16 +972,21 @@ pub async fn upload_chunk_with_password(
             Ok(resp) => {
                 match handle_chunk_response(resp, chunk_number, &mut attempt, &mut backoff).await {
                     ChunkResult::Success(body) => return Ok(body),
-                    ChunkResult::Error(err) => return Err(err),
-                    ChunkResult::Retry => {}
+                    ChunkResult::Error(err) => {
+                        return Err(settle_attempts(err, may_have_arrived));
+                    }
+                    ChunkResult::Retry { outcome_unknown } => may_have_arrived |= outcome_unknown,
                 }
             }
             Err(err) => {
-                if should_retry_network_error(&err, chunk_number, &mut attempt, &mut backoff).await
-                {
-                    continue;
+                let retry =
+                    should_retry_network_error(&err, chunk_number, &mut attempt, &mut backoff)
+                        .await;
+                let err = CliError::from(err);
+                if !retry {
+                    return Err(settle_attempts(err, may_have_arrived));
                 }
-                return Err(err.into());
+                may_have_arrived |= send_outcome_is_unknown(&err);
             }
         }
     }
@@ -856,7 +996,10 @@ pub async fn upload_chunk_with_password(
 enum ChunkResult {
     Success(Value),
     Error(CliError),
-    Retry,
+    Retry {
+        /// The chunk may have been stored although this attempt failed.
+        outcome_unknown: bool,
+    },
 }
 
 /// Handle a successful HTTP response from a chunk upload.
@@ -878,7 +1021,9 @@ async fn handle_chunk_response(
             *attempt,
         );
         tokio::time::sleep(Duration::from_secs(retry_secs)).await;
-        return ChunkResult::Retry;
+        return ChunkResult::Retry {
+            outcome_unknown: false,
+        };
     }
 
     if status.is_server_error() && *attempt < CHUNK_MAX_RETRIES {
@@ -891,51 +1036,18 @@ async fn handle_chunk_response(
             *attempt,
             backoff.as_secs(),
         );
+        let outcome_unknown = read_upload_answer(resp, "Chunk upload failed")
+            .await
+            .is_err_and(|e| send_outcome_is_unknown(&e));
         tokio::time::sleep(*backoff).await;
         *backoff = std::cmp::min(backoff.saturating_mul(2), CHUNK_MAX_BACKOFF);
-        return ChunkResult::Retry;
+        return ChunkResult::Retry { outcome_unknown };
     }
 
-    // Fail closed on an unexpected redirect. The password-bearing chunk client
-    // is built with `redirect(Policy::none())`, so a 3xx surfaces here rather
-    // than being followed (which would forward the link password to the
-    // `Location` target); the non-password chunk path never expects a redirect
-    // on this endpoint either, so failing closed is correct for both. The
-    // message embeds neither the secret nor any URL.
-    if status.is_redirection() {
-        return ChunkResult::Error(CliError::Parse(
-            "the server returned an unexpected redirect during a chunk upload; \
-             refusing to follow it"
-                .to_owned(),
-        ));
+    match read_upload_answer(resp, "Chunk upload failed").await {
+        Ok(body) => ChunkResult::Success(body),
+        Err(e) => ChunkResult::Error(e),
     }
-
-    let body: Value = match resp.json().await {
-        Ok(b) => b,
-        Err(e) => {
-            return ChunkResult::Error(CliError::Parse(format!(
-                "failed to parse chunk upload response: {}",
-                crate::error::without_request_url(e)
-            )));
-        }
-    };
-
-    let result_ok = match body.get("result") {
-        Some(Value::String(s)) => s == "yes",
-        Some(Value::Bool(b)) => *b,
-        _ => false,
-    };
-
-    if result_ok {
-        return ChunkResult::Success(body);
-    }
-
-    // Shared tolerant parser (text|message, numeric|string-numeric code).
-    ChunkResult::Error(parse_writeback_error(
-        &body,
-        status.as_u16(),
-        "Chunk upload failed",
-    ))
 }
 
 /// Render a [`reqwest::Error`] for a log line WITHOUT the request URL.
@@ -1026,8 +1138,16 @@ fn rate_limit_expiry_header(headers: &reqwest::header::HeaderMap) -> Option<&str
         .and_then(|v| v.to_str().ok())
 }
 
+/// Shortest wait after a rate-limited upload request, in seconds.
+const RATE_LIMIT_MIN_WAIT_SECS: u64 = 1;
+
+/// Longest wait after a rate-limited upload request, in seconds.
+const RATE_LIMIT_MAX_WAIT_SECS: u64 = 300;
+
 /// Convert a (possibly missing) rate-limit expiry epoch string into seconds
-/// remaining relative to `now`. Falls back to 60s when absent or unparseable.
+/// remaining relative to `now`. Falls back to 60s when absent or unparseable,
+/// and is always within [`RATE_LIMIT_MIN_WAIT_SECS`] to
+/// [`RATE_LIMIT_MAX_WAIT_SECS`].
 ///
 /// Split out from [`parse_rate_limit_expiry`] so the modern-with-legacy
 /// header selection and the epoch arithmetic are unit-testable without a live
@@ -1035,6 +1155,7 @@ fn rate_limit_expiry_header(headers: &reqwest::header::HeaderMap) -> Option<&str
 fn rate_limit_secs_from_expiry(raw: Option<&str>, now: u64) -> u64 {
     raw.and_then(|v| v.parse::<u64>().ok())
         .map_or(60, |expiry_epoch| expiry_epoch.saturating_sub(now))
+        .clamp(RATE_LIMIT_MIN_WAIT_SECS, RATE_LIMIT_MAX_WAIT_SECS)
 }
 
 /// Trigger file assembly after all chunks are uploaded.
@@ -1066,8 +1187,7 @@ pub async fn complete_upload_with_password(
 ///
 /// `GET /upload/{upload_id}/details/`
 pub async fn get_upload_status(client: &ApiClient, upload_id: &str) -> Result<Value, CliError> {
-    let path = format!("/upload/{}/details/", urlencoding::encode(upload_id),);
-    client.get(&path).await
+    wait_upload_status(client, upload_id, 0).await
 }
 
 /// Poll a File Share write-back session's status, threading the optional
@@ -1081,8 +1201,44 @@ pub async fn get_upload_status_with_password(
     upload_id: &str,
     password: Option<&SecretString>,
 ) -> Result<Value, CliError> {
-    let path = format!("/upload/{}/details/", urlencoding::encode(upload_id),);
-    client.get_with_password(&path, password).await
+    wait_upload_status_with_password(client, upload_id, 0, password).await
+}
+
+/// `/upload/{upload_id}/details/`, asking the server to hold the request for up
+/// to `wait_secs` while the file is still being processed (0 = answer at once).
+fn upload_details_path(upload_id: &str, wait_secs: u64) -> String {
+    let path = format!("/upload/{}/details/", urlencoding::encode(upload_id));
+    if wait_secs == 0 {
+        path
+    } else {
+        format!("{path}?wait={wait_secs}")
+    }
+}
+
+/// [`get_upload_status`], long-polling for up to `wait_secs`.
+///
+/// `GET /upload/{upload_id}/details/?wait={wait_secs}`. The server answers early
+/// when the upload reaches a terminal status. Keep `wait_secs` below the
+/// client's request timeout.
+pub async fn wait_upload_status(
+    client: &ApiClient,
+    upload_id: &str,
+    wait_secs: u64,
+) -> Result<Value, CliError> {
+    client.get(&upload_details_path(upload_id, wait_secs)).await
+}
+
+/// [`get_upload_status_with_password`], long-polling like
+/// [`wait_upload_status`].
+pub async fn wait_upload_status_with_password(
+    client: &ApiClient,
+    upload_id: &str,
+    wait_secs: u64,
+    password: Option<&SecretString>,
+) -> Result<Value, CliError> {
+    client
+        .get_with_password(&upload_details_path(upload_id, wait_secs), password)
+        .await
 }
 
 /// Delete an upload session. **The meaning depends on the session's state.**
@@ -1123,7 +1279,13 @@ pub async fn web_import(
     if let Some(name) = filename {
         form.insert("file_name".to_owned(), name.to_owned());
     }
-    client.post("/web_upload/", &form).await
+    client
+        .post_no_replay(
+            "/web_upload/",
+            &form,
+            "List the web imports before you retry.",
+        )
+        .await
 }
 
 /// Get the status of a web import job.
@@ -1284,7 +1446,8 @@ pub async fn upload_extensions(client: &ApiClient, plan: Option<&str>) -> Result
 
 // ─── Streaming Upload ──────────────────────────────────────────────────────
 
-/// Timeout for stream upload requests (10 minutes for potentially large streams).
+/// Shortest timeout for stream upload requests (10 minutes); larger bodies get
+/// more time (see [`body_timeout`]).
 const STREAM_UPLOAD_TIMEOUT_SECS: u64 = 600;
 
 /// Create a new streaming upload session.
@@ -1313,7 +1476,10 @@ pub async fn create_stream_session(
     if let Some(max) = max_size {
         form.insert("max_size".to_owned(), max.to_string());
     }
-    client.post("/upload/", &form).await
+    client
+        .post_no_replay("/upload/", &form, CHECK_SESSIONS_BEFORE_RETRY)
+        .await
+        .and_then(named_session)
 }
 
 /// Stream-upload data to a streaming upload session.
@@ -1332,7 +1498,8 @@ pub async fn create_stream_session(
 /// Accepts [`Bytes`] for O(1) cloning across retry attempts. Only retries on
 /// rate-limiting (429) and pre-send connection errors — server errors and
 /// timeouts are *not* retried because the server may have already received
-/// and finalized the stream data.
+/// and finalized the stream data. A redirect is not followed, since following it
+/// could send the body twice. The request timeout grows with the body.
 pub async fn stream_upload(
     token: &str,
     api_base: &str,
@@ -1341,11 +1508,22 @@ pub async fn stream_upload(
     hash: Option<&str>,
     hash_algo: Option<&str>,
 ) -> Result<Value, CliError> {
-    let mut url = format!(
-        "{}/upload/{}/stream/",
-        api_base.trim_end_matches('/'),
-        urlencoding::encode(upload_id),
-    );
+    let timeout = body_timeout(data.len() as u64, STREAM_UPLOAD_TIMEOUT_SECS);
+    stream_upload_within(token, api_base, upload_id, data, hash, hash_algo, timeout).await
+}
+
+/// [`stream_upload`] with an explicit request timeout.
+async fn stream_upload_within(
+    token: &str,
+    api_base: &str,
+    upload_id: &str,
+    data: Bytes,
+    hash: Option<&str>,
+    hash_algo: Option<&str>,
+    timeout: Duration,
+) -> Result<Value, CliError> {
+    let path = format!("/upload/{}/stream/", urlencoding::encode(upload_id));
+    let mut url = request_url(api_base, &path)?;
 
     // A caller-supplied hash/algo wins; otherwise the whole-body CRC-32C.
     let (hash, hash_algo) = stream_body_hash(&data, hash, hash_algo)?;
@@ -1360,7 +1538,8 @@ pub async fn stream_upload(
     }
 
     let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(STREAM_UPLOAD_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
         .connect_timeout(Duration::from_secs(CHUNK_CONNECT_TIMEOUT_SECS))
         .build()
         .map_err(CliError::Http)?;
@@ -1433,68 +1612,30 @@ async fn handle_stream_response(resp: reqwest::Response, attempt: &mut u32) -> S
     // The server may have received and finalized the data before returning
     // an error response.
 
-    let body: Value = match resp.json().await {
-        Ok(b) => b,
-        Err(e) => {
-            return StreamResult::Error(CliError::Parse(format!(
-                "failed to parse stream upload response: {}",
-                crate::error::without_request_url(e)
-            )));
-        }
-    };
-
-    let result_ok = match body.get("result") {
-        Some(Value::String(s)) => s == "yes",
-        Some(Value::Bool(b)) => *b,
-        _ => false,
-    };
-
-    if result_ok {
-        return StreamResult::Success(body);
+    match read_upload_answer(resp, "Stream upload failed").await {
+        Ok(body) => StreamResult::Success(body),
+        Err(e) => StreamResult::Error(e),
     }
-
-    let message = body
-        .get("error")
-        .and_then(|e| e.get("text"))
-        .and_then(Value::as_str)
-        .unwrap_or("Stream upload failed");
-    StreamResult::Error(CliError::Api(crate::error::ApiError {
-        code: u32::try_from(
-            body.get("error")
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        )
-        .unwrap_or(0),
-        error_code: None,
-        message: message.to_owned(),
-        http_status: status.as_u16(),
-        details: body.get("error").and_then(ApiClient::extract_error_details),
-    }))
 }
 
 /// Check if a stream network error should be retried, logging and sleeping if so.
 ///
-/// Only connection and request-build errors are retried — these occur before
-/// any data is sent. Timeouts are *not* retried because the server may have
-/// received the full payload before the client timed out waiting for the
-/// response.
+/// Only a failure to connect is retried (see [`send_error_is_retryable`]): after
+/// that the server may have received the data.
 async fn should_retry_stream_error(
     err: &reqwest::Error,
     attempt: &mut u32,
     backoff: &mut Duration,
 ) -> bool {
-    // is_connect: TCP connection failed — no data sent.
-    // is_request: error building the request — no data sent.
-    // is_timeout: NOT retried — data may have been fully sent.
-    let retryable = err.is_connect() || err.is_request();
+    let retryable = send_error_is_retryable(err.is_timeout(), err.is_connect());
     if retryable && *attempt < CHUNK_MAX_RETRIES {
         *attempt += 1;
         eprintln!(
-            "{} Stream upload connection error (attempt {}/{CHUNK_MAX_RETRIES}): {err}. \
+            "{} Stream upload connection error (attempt {}/{CHUNK_MAX_RETRIES}): {}. \
              Retrying in {} seconds.",
             "warning:".yellow().bold(),
             *attempt,
+            network_error_without_url(err),
             backoff.as_secs(),
         );
         tokio::time::sleep(*backoff).await;
@@ -1552,7 +1693,7 @@ pub struct BatchUploadItem {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct BatchUploadResult {
-    /// Manifest index (0-based).
+    /// Manifest index (0-based), or `u32::MAX` when the server named none.
     pub index: u32,
     /// Echo of the submitted filename.
     pub filename: String,
@@ -1605,6 +1746,12 @@ pub struct BatchUploadResponse {
 /// Whole-batch 4xx rejections return `CliError::Api` with the server's error
 /// code and message. Per-file errors are *not* elevated — they land in
 /// `results[]` and the HTTP status is 200.
+///
+/// Besides 429, only a failure to connect is retried. After a timeout, a dropped
+/// connection or a server error the files may already be stored, and sending
+/// them again would add a second version of each; use
+/// [`send_outcome_is_unknown`] to tell that case from a refusal. The request
+/// timeout grows with the body.
 pub async fn upload_batch(
     token: &str,
     api_base: &str,
@@ -1612,6 +1759,30 @@ pub async fn upload_batch(
     folder_id: Option<&str>,
     creator: Option<&str>,
     items: &[BatchUploadItem],
+) -> Result<BatchUploadResponse, CliError> {
+    let body_len: u64 = items.iter().map(|item| item.data.len() as u64).sum();
+    let timeout = body_timeout(body_len, CHUNK_UPLOAD_TIMEOUT_SECS);
+    upload_batch_within(
+        token,
+        api_base,
+        instance_id,
+        folder_id,
+        creator,
+        items,
+        timeout,
+    )
+    .await
+}
+
+/// [`upload_batch`] with an explicit request timeout.
+async fn upload_batch_within(
+    token: &str,
+    api_base: &str,
+    instance_id: &str,
+    folder_id: Option<&str>,
+    creator: Option<&str>,
+    items: &[BatchUploadItem],
+    timeout: Duration,
 ) -> Result<BatchUploadResponse, CliError> {
     if items.is_empty() {
         return Err(CliError::Parse("batch upload has zero items".to_owned()));
@@ -1627,7 +1798,8 @@ pub async fn upload_batch(
 
     let manifest = build_manifest_json(items)?;
     let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(CHUNK_UPLOAD_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
         .connect_timeout(Duration::from_secs(CHUNK_CONNECT_TIMEOUT_SECS))
         .build()
         .map_err(CliError::Http)?;
@@ -1681,46 +1853,19 @@ pub async fn upload_batch(
                     continue;
                 }
 
-                if status.is_server_error() && attempt < CHUNK_MAX_RETRIES {
-                    attempt += 1;
-                    eprintln!(
-                        "{} Batch upload server error (HTTP {}, attempt {}/{CHUNK_MAX_RETRIES}). \
-                         Retrying in {} seconds.",
-                        "warning:".yellow().bold(),
-                        status.as_u16(),
-                        attempt,
-                        backoff.as_secs(),
-                    );
-                    tokio::time::sleep(backoff).await;
-                    backoff = std::cmp::min(backoff.saturating_mul(2), CHUNK_MAX_BACKOFF);
-                    continue;
-                }
-
-                let body: Value = resp.json().await.map_err(|e| {
-                    CliError::Parse(format!(
-                        "failed to parse batch upload response: {}",
-                        crate::error::without_request_url(e)
-                    ))
-                })?;
-
-                return parse_batch_response(&body, status.as_u16());
+                let body = read_upload_answer(resp, "batch upload failed").await?;
+                return Ok(parse_batch_response(&body));
             }
             Err(err) => {
-                // Inline retry for network errors: (a) the shared chunk helper
-                // would label this "Chunk 0 network error"; (b) batch retry
-                // policy is deliberately narrower than chunked — we omit
-                // `is_timeout()` because the server may have already parsed
-                // the body and created files, and replaying after timeout
-                // would duplicate them. Connect/request errors fail before
-                // any bytes reach the wire and are safe to retry.
-                let retryable = err.is_connect() || err.is_request();
+                let retryable = send_error_is_retryable(err.is_timeout(), err.is_connect());
                 if retryable && attempt < CHUNK_MAX_RETRIES {
                     attempt += 1;
                     eprintln!(
-                        "{} Batch upload network error (attempt {}/{CHUNK_MAX_RETRIES}): {err}. \
+                        "{} Batch upload network error (attempt {}/{CHUNK_MAX_RETRIES}): {}. \
                          Retrying in {} seconds.",
                         "warning:".yellow().bold(),
                         attempt,
+                        network_error_without_url(&err),
                         backoff.as_secs(),
                     );
                     tokio::time::sleep(backoff).await;
@@ -1756,43 +1901,13 @@ fn build_manifest_json(items: &[BatchUploadItem]) -> Result<String, CliError> {
         .map_err(|e| CliError::Parse(format!("failed to encode batch manifest: {e}")))
 }
 
-/// Parse a `POST /upload/batch/` response into a [`BatchUploadResponse`].
+/// Parse an acknowledged `POST /upload/batch/` answer (see
+/// [`read_upload_answer`]) into a [`BatchUploadResponse`].
 ///
-/// On HTTP 2xx with `result: yes` / `result: true` the payload is unwrapped
-/// from either the documented `response` sub-object OR the top level —
-/// production returns the latter and `single_call_upload` already handles
-/// both shapes, so this function matches.
-/// On failure (HTTP 4xx or `result: no`), returns `CliError::Api` with the
-/// server's error code and message verbatim.
-fn parse_batch_response(body: &Value, http_status: u16) -> Result<BatchUploadResponse, CliError> {
-    let result_ok = match body.get("result") {
-        Some(Value::String(s)) => s == "yes",
-        Some(Value::Bool(b)) => *b,
-        _ => false,
-    };
-
-    if !result_ok {
-        let message = body
-            .get("error")
-            .and_then(|e| e.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or("batch upload failed");
-        let code = u32::try_from(
-            body.get("error")
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        )
-        .unwrap_or(0);
-        return Err(CliError::Api(crate::error::ApiError {
-            code,
-            error_code: None,
-            message: message.to_owned(),
-            http_status,
-            details: body.get("error").and_then(ApiClient::extract_error_details),
-        }));
-    }
-
+/// The payload is unwrapped from either the documented `response` sub-object OR
+/// the top level — production returns the latter and `single_call_upload`
+/// already handles both shapes, so this function matches.
+fn parse_batch_response(body: &Value) -> BatchUploadResponse {
     // The docs example wraps the batch data in `response: {...}`, but the
     // production server returns it at the top level. Support both.
     let response = body.get("response").unwrap_or(body);
@@ -1830,20 +1945,25 @@ fn parse_batch_response(body: &Value, http_status: u16) -> Result<BatchUploadRes
         .map(|arr| arr.iter().map(parse_batch_result).collect::<Vec<_>>())
         .unwrap_or_default();
 
-    Ok(BatchUploadResponse {
+    BatchUploadResponse {
         batch_id,
         count_total,
         count_succeeded,
         count_errored,
         results,
-    })
+    }
 }
 
 /// Parse one entry of `response.results[]`. Preserves the distinction between
 /// a missing `node_id` (should not happen on `ok`) and an explicit `null`
-/// (documented success state for async-storage workspaces).
+/// (documented success state for async-storage workspaces). An entry without a
+/// usable index gets `u32::MAX`, which no submitted file has.
 fn parse_batch_result(entry: &Value) -> BatchUploadResult {
-    let index = u32::try_from(entry.get("index").and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0);
+    let index = entry
+        .get("index")
+        .and_then(crate::error::json_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(u32::MAX);
     let filename = entry
         .get("filename")
         .and_then(Value::as_str)
@@ -1864,7 +1984,7 @@ fn parse_batch_result(entry: &Value) -> BatchUploadResult {
     });
     let error_code = entry
         .get("error_code")
-        .and_then(Value::as_u64)
+        .and_then(crate::error::json_u64)
         .and_then(|n| u32::try_from(n).ok());
     let error_message = entry
         .get("error_message")
@@ -2204,7 +2324,7 @@ mod tests {
                 ]
             }
         });
-        let parsed = parse_batch_response(&body, 200).expect("parse");
+        let parsed = parse_batch_response(&body);
         assert_eq!(parsed.batch_id, "BID-1");
         assert_eq!(parsed.count_total, 3);
         assert_eq!(parsed.count_succeeded, 2);
@@ -2237,7 +2357,7 @@ mod tests {
                  "upload_id": "U1", "node_id": null},
             ]
         });
-        let parsed = parse_batch_response(&body, 200).expect("parse");
+        let parsed = parse_batch_response(&body);
         assert_eq!(parsed.batch_id, "prod-bid");
         assert_eq!(parsed.count_total, 2);
         assert_eq!(parsed.count_succeeded, 2);
@@ -2252,7 +2372,8 @@ mod tests {
             "result": "no",
             "error": {"code": 1685, "text": "Batch contains more than 200 files."},
         });
-        let err = parse_batch_response(&body, 403).expect_err("should error");
+        let err = check_upload_answer(body, reqwest::StatusCode::FORBIDDEN, "fallback")
+            .expect_err("should error");
         match err {
             CliError::Api(api) => {
                 assert_eq!(api.code, 1685);
@@ -2429,8 +2550,13 @@ mod tests {
     fn rate_limit_secs_from_expiry_arithmetic() {
         // Future epoch: returns the difference.
         assert_eq!(rate_limit_secs_from_expiry(Some("1100"), 1000), 100);
-        // Past epoch: saturates to 0.
-        assert_eq!(rate_limit_secs_from_expiry(Some("900"), 1000), 0);
+        // Past epoch: the shortest wait, never an immediate retry.
+        assert_eq!(rate_limit_secs_from_expiry(Some("900"), 1000), 1);
+        // Far future: capped.
+        assert_eq!(
+            rate_limit_secs_from_expiry(Some("99999999999"), 1000),
+            RATE_LIMIT_MAX_WAIT_SECS
+        );
         // Missing / unparseable: default 60.
         assert_eq!(rate_limit_secs_from_expiry(None, 1000), 60);
         assert_eq!(rate_limit_secs_from_expiry(Some("abc"), 1000), 60);
@@ -2499,29 +2625,29 @@ mod tests {
     }
 
     #[test]
-    fn writeback_send_error_retry_predicate_is_connect_only() {
+    fn send_error_retry_predicate_is_connect_only() {
         // The single-shot write-back is non-idempotent, so the SEND-error
         // retry predicate must be NARROW. A pure `is_connect` failure (no bytes
         // on the wire) is the only retryable case, and only when it is NOT also
         // a timeout.
         assert!(
-            writeback_send_error_is_retryable(false, true),
+            send_error_is_retryable(false, true),
             "a pure connect failure is retryable"
         );
         // A timeout-classified connect must NOT retry (overlapping classifiers).
         assert!(
-            !writeback_send_error_is_retryable(true, true),
+            !send_error_is_retryable(true, true),
             "a timed-out connect must not retry (body may have been sent)"
         );
         // A pure timeout (no connect) must NOT retry.
         assert!(
-            !writeback_send_error_is_retryable(true, false),
+            !send_error_is_retryable(true, false),
             "a timeout must not retry"
         );
         // Neither flag (e.g. an `is_request`-only error, which is not a parameter
         // here BECAUSE it is never retryable) must NOT retry.
         assert!(
-            !writeback_send_error_is_retryable(false, false),
+            !send_error_is_retryable(false, false),
             "a non-connect, non-timeout send error (e.g. is_request) must not retry"
         );
     }
@@ -2862,7 +2988,317 @@ mod tests {
     #[test]
     fn parse_batch_response_keeps_sa_refusal_params() {
         let body: Value = serde_json::from_slice(SA_DENIED_403).expect("valid json");
-        let err = parse_batch_response(&body, 403).expect_err("result:no is an error");
+        let err = check_upload_answer(body, reqwest::StatusCode::FORBIDDEN, "fallback")
+            .expect_err("result:no is an error");
         assert_sa_hint(&err);
+    }
+
+    #[test]
+    fn a_storage_session_sends_the_relative_path_only_when_given() {
+        let target = |relative_path| UploadTarget::Storage {
+            instance_id: "1",
+            profile_type: "workspace",
+            folder_id: "root",
+            relative_path,
+        };
+        let form = upload_session_form(target(Some("a/")), "v.mp4", 9);
+        assert_eq!(form.get("relative_path").map(String::as_str), Some("a/"));
+        assert!(!upload_session_form(target(None), "v.mp4", 9).contains_key("relative_path"));
+    }
+
+    /// A server that reads requests and never answers, counting connections.
+    async fn spawn_silent_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base = format!("http://{}", listener.local_addr().expect("local addr"));
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&count);
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                open.push(sock);
+            }
+        });
+        (base, count)
+    }
+
+    #[tokio::test]
+    async fn batch_and_stream_are_sent_once_when_the_answer_never_comes() {
+        use std::sync::atomic::Ordering;
+        let timeout = Duration::from_millis(200);
+
+        let (base, count) = spawn_silent_server().await;
+        let items = [item("a.txt", 4)];
+        let err = upload_batch_within("t", &base, "1", None, None, &items, timeout)
+            .await
+            .expect_err("times out");
+        assert!(send_outcome_is_unknown(&err), "{err:?}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        let (base, count) = spawn_silent_server().await;
+        let body = Bytes::from_static(b"data");
+        let err = stream_upload_within("t", &base, "s", body, None, None, timeout)
+            .await
+            .expect_err("times out");
+        assert!(send_outcome_is_unknown(&err), "{err:?}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refusal_is_not_an_unknown_outcome() {
+        let api = |status| {
+            CliError::Api(crate::error::ApiError::new(
+                1,
+                None,
+                "refused".to_owned(),
+                status,
+            ))
+        };
+        assert!(!send_outcome_is_unknown(&api(406)));
+        assert!(send_outcome_is_unknown(&api(503)), "an undocumented code");
+        assert!(send_outcome_is_unknown(&api(504)));
+        let gateway = CliError::Api(crate::error::ApiError::new(0, None, String::new(), 503));
+        assert!(send_outcome_is_unknown(&gateway));
+    }
+
+    #[tokio::test]
+    async fn a_redirected_stream_is_sent_once_and_its_outcome_is_unknown() {
+        use std::sync::atomic::Ordering;
+        // An empty and a JSON body.
+        for body in [
+            &b""[..],
+            br#"{"result":false,"error":{"code":1,"text":"moved"}}"#,
+        ] {
+            let (addr, count) = spawn_counting_server_with_body(
+                "307 Temporary Redirect\r\nLocation: /elsewhere/",
+                None,
+                body,
+            )
+            .await;
+            let base = format!("http://{addr}");
+            let err = stream_upload("t", &base, "s", Bytes::from_static(b"data"), None, None)
+                .await
+                .expect_err("a redirect is not followed");
+            assert!(send_outcome_is_unknown(&err), "{err:?}");
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Send one request of every upload kind to a server that answers with
+    /// `status_line` and `body`, returning each kind's error.
+    async fn every_upload_error(
+        status_line: &'static str,
+        body: &'static [u8],
+    ) -> Vec<(&'static str, CliError)> {
+        let (addr, count) = spawn_counting_server_with_body(status_line, None, body).await;
+        let base = format!("http://{addr}");
+        let data = Bytes::from_static(b"data");
+        let integrity = ChunkIntegrity::for_only_chunk(&data);
+        let single = single_call_upload("t", &base, "1", "workspace", "root", "a", vec![1]);
+        let stream = stream_upload("t", &base, "s", data.clone(), None, None);
+        let items = [item("a.txt", 4)];
+        let batch = upload_batch("t", &base, "1", None, None, &items);
+        let write_back =
+            single_shot_fileshare_writeback("t", &base, "F", "n", "a", vec![1], None, None);
+        let out = vec![
+            ("single", single.await.expect_err("single")),
+            ("stream", stream.await.expect_err("stream")),
+            ("batch", batch.await.expect_err("batch")),
+            ("write-back", write_back.await.expect_err("write-back")),
+        ];
+        // A repeated chunk is harmless, so only it is retried after a 5xx.
+        if status_line.starts_with('5') {
+            return out;
+        }
+        let chunk = upload_chunk("t", &base, "s", 1, data.clone(), &integrity).await;
+        let shared = upload_chunk_with_password("t", &base, "s", 1, data, &integrity, None).await;
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            6,
+            "{status_line}: each is sent once"
+        );
+        let mut out = out;
+        out.push(("chunk", chunk.expect_err("chunk")));
+        out.push(("write-back chunk", shared.expect_err("write-back chunk")));
+        out
+    }
+
+    #[tokio::test]
+    async fn every_upload_kind_reads_an_answer_the_same_way() {
+        let redirect = "307 Temporary Redirect\r\nLocation: /elsewhere/";
+        for (status, body, unknown) in [
+            (
+                "503 X",
+                &br#"{"result":false,"error":{"code":90213}}"#[..],
+                true,
+            ),
+            (
+                "503 X",
+                br#"{"result":false,"error":{"code":"90215"}}"#,
+                true,
+            ),
+            ("503 X", br#"{"result":false,"error":{"code":0}}"#, true),
+            ("503 X", br#"{"result":false,"error":{"code":503}}"#, true),
+            ("503 X", br#"{"result":false,"error":{"code":1}}"#, true),
+            (
+                "503 X",
+                br#"{"result":false,"error":{"code":10513}}"#,
+                false,
+            ),
+            (
+                "503 X",
+                br#"{"result":false,"error":{"code":125940}}"#,
+                false,
+            ),
+            (
+                "503 X",
+                br#"{"result":false,"error":{"code":"125940"}}"#,
+                false,
+            ),
+            (
+                "406 X",
+                br#"{"result":false,"error":{"code":"10512"}}"#,
+                false,
+            ),
+            ("201 X", b"{}", true),
+            ("202 X", br#"{"result":tr"#, true),
+            (redirect, br#"{"result":true,"id":"x"}"#, true),
+        ] {
+            for (kind, err) in every_upload_error(status, body).await {
+                assert_eq!(
+                    send_outcome_is_unknown(&err),
+                    unknown,
+                    "{kind}, {status}, {}: {err:?}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_session_without_an_id_is_an_error() {
+        for body in [&br#"{"result":true}"#[..], br#"{"result":true,"id":"  "}"#] {
+            let (addr, _count) = spawn_counting_server_with_body("200 OK", None, body).await;
+            let client = ApiClient::new(&format!("http://{addr}"), Some("t".to_owned()))
+                .expect("client builds");
+            let results = [
+                create_upload_session(&client, "1", "workspace", "root", "a", 1).await,
+                create_stream_session(&client, "1", "workspace", "root", "a", None).await,
+                create_fileshare_writeback_session(&client, "F", "n", "a", 1, None, None).await,
+            ];
+            for result in results {
+                let err = result.expect_err("there is no session to send to");
+                assert!(matches!(err, CliError::OutcomeUnknown { .. }), "{err:?}");
+            }
+        }
+        let nested = json!({"session": {"id": "s"}});
+        assert!(named_session(nested).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_new_session_is_asked_for_once() {
+        use std::sync::atomic::Ordering;
+        let (addr, count) = spawn_counting_server_with_body("504 X", None, b"<html></html>").await;
+        let client =
+            ApiClient::new(&format!("http://{addr}"), Some("t".to_owned())).expect("client builds");
+        let password = SecretString::from("pw".to_owned());
+        let password = Some(&password);
+        let results = [
+            create_upload_session(&client, "1", "workspace", "root", "a", 1).await,
+            create_stream_session(&client, "1", "workspace", "root", "a", None).await,
+            create_fileshare_writeback_session(&client, "F", "n", "a", 1, None, None).await,
+            create_fileshare_writeback_session(&client, "F", "n", "a", 1, None, password).await,
+        ];
+        for result in results {
+            let err = result.expect_err("no session");
+            assert!(matches!(err, CliError::OutcomeUnknown { .. }), "{err:?}");
+            assert_eq!(err.suggestion(), Some(CHECK_SESSIONS_BEFORE_RETRY));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 4, "one request each");
+    }
+
+    #[test]
+    fn a_lost_attempt_outweighs_a_later_refusal() {
+        let refused = || {
+            CliError::Api(crate::error::ApiError::new(
+                10513,
+                None,
+                "busy".to_owned(),
+                503,
+            ))
+        };
+        assert!(!send_outcome_is_unknown(&settle_attempts(refused(), false)));
+        assert!(send_outcome_is_unknown(&settle_attempts(refused(), true)));
+
+        for code in [ERR_UPLOAD_CRC32C_MISMATCH, ERR_UPLOAD_CHUNKS_RELEASED] {
+            let failed = crate::error::ApiError::new(code, None, "failed".to_owned(), 406);
+            let settled = settle_attempts(CliError::Api(failed), true);
+            assert!(matches!(settled, CliError::Api(_)), "{settled:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_without_any_id_is_an_unknown_outcome() {
+        for body in [
+            &br#"{"result":true}"#[..],
+            br#"{"result":true,"id":"","new_file_id":null}"#,
+            br#"{"result":"yes","response":{"new_file_id":""}}"#,
+        ] {
+            let (addr, _count) = spawn_counting_server_with_body("200 OK", None, body).await;
+            let base = format!("http://{addr}");
+            let err = single_call_upload("t", &base, "1", "workspace", "root", "a", vec![1])
+                .await
+                .expect_err("nothing shows that the file is stored");
+            assert!(send_outcome_is_unknown(&err), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn body_timeout_grows_with_the_body() {
+        assert_eq!(body_timeout(10, 600), Duration::from_secs(600));
+        assert_eq!(
+            body_timeout(1024 * 1024 * 1024, 600),
+            Duration::from_secs(8192)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_call_upload_is_sent_once_when_the_answer_never_comes() {
+        use std::sync::atomic::Ordering;
+        let (base, count) = spawn_silent_server().await;
+        let target = UploadTarget::Storage {
+            instance_id: "1",
+            profile_type: "workspace",
+            folder_id: "root",
+            relative_path: None,
+        };
+        let timeout = Duration::from_millis(200);
+        let err = single_call_upload_within("t", &base, target, "a", b"data".to_vec(), timeout)
+            .await
+            .expect_err("times out");
+        assert!(send_outcome_is_unknown(&err), "{err:?}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_single_call_upload_is_not_sent_again_after_a_server_error() {
+        use std::sync::atomic::Ordering;
+        let (addr, count) =
+            spawn_counting_server_with_body("502 Bad Gateway", None, b"<html></html>").await;
+        let base = format!("http://{addr}");
+        let err = single_call_upload("t", &base, "1", "workspace", "root", "a", vec![1])
+            .await
+            .expect_err("a 502 is an error");
+        assert!(send_outcome_is_unknown(&err), "{err:?}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_local_refusal_is_not_an_unknown_outcome() {
+        let err = ensure_valid_filename("a/b").expect_err("bad name");
+        assert!(!send_outcome_is_unknown(&err));
     }
 }

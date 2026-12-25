@@ -41,13 +41,13 @@ pub async fn list_invitations(
 /// All fields are optional — only provided fields are sent.
 #[derive(Default)]
 pub struct UpdateInvitationParams<'a> {
-    /// New invitation state: `pending`, `accepted`, `declined`.
+    /// New invitation state: only `pending` ([`check_new_state`]).
     pub new_state: Option<&'a str>,
     /// Updated permission level: `admin`, `member`, `guest`, `view`.
     pub permissions: Option<&'a str>,
     /// Updated notification preference.
     pub notify_options: Option<&'a str>,
-    /// Updated membership expiration datetime.
+    /// New deadline to accept the invitation.
     pub expires: Option<&'a str>,
 }
 
@@ -69,6 +69,22 @@ fn build_update_invitation_form(params: &UpdateInvitationParams<'_>) -> HashMap<
     form
 }
 
+/// Refuse a state that only the invited person may set. Setting it for them
+/// adds nobody, and closes the invitation.
+///
+/// # Errors
+/// [`CliError::Parse`] for any state other than `pending`.
+pub fn check_new_state(state: Option<&str>) -> Result<(), CliError> {
+    match state {
+        None | Some("pending") => Ok(()),
+        Some(_) => Err(CliError::Parse(
+            "the state of someone else's invitation can only be set to 'pending'; the invited \
+             person accepts or declines it"
+                .to_owned(),
+        )),
+    }
+}
+
 /// Update an invitation.
 ///
 /// `POST /{entity_type}/{entity_id}/members/invitation/{invitation_id}/`
@@ -79,6 +95,7 @@ pub async fn update_invitation(
     invitation_id: &str,
     params: &UpdateInvitationParams<'_>,
 ) -> Result<Value, CliError> {
+    check_new_state(params.new_state)?;
     let form = build_update_invitation_form(params);
     let path = format!(
         "/{}/{}/members/invitation/{}/",
@@ -110,25 +127,58 @@ pub async fn delete_invitation(
 /// List user-level invitations (pending invitations for the current user).
 ///
 /// `GET /user/invitations/list/`
+///
+/// The endpoint always answers in full; `limit` and `offset` are applied here.
 pub async fn list_user_invitations(
     client: &ApiClient,
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> Result<Value, CliError> {
-    let mut params = HashMap::new();
-    if let Some(l) = limit {
-        params.insert("limit".to_owned(), l.to_string());
-    }
-    if let Some(o) = offset {
-        params.insert("offset".to_owned(), o.to_string());
-    }
-    if params.is_empty() {
-        client.get("/user/invitations/list/").await
-    } else {
-        client
-            .get_with_params("/user/invitations/list/", &params)
-            .await
-    }
+    let body = client.get("/user/invitations/list/").await?;
+    super::slice_list(body, "invitations", limit, offset)
+}
+
+/// Path of the invitee's own action on one invitation: `accept` or `decline`.
+fn user_invitation_action_path(invitation_id: &str, action: &str) -> String {
+    format!(
+        "/user/invitation/{}/{action}/",
+        urlencoding::encode(invitation_id)
+    )
+}
+
+/// Accept one invitation addressed to the signed-in user, who joins the
+/// organization, workspace or share. Repeating it is a success.
+///
+/// `POST /user/invitation/{invitation_id}/accept/`
+///
+/// Not [`update_invitation`], which is for people who manage members: that
+/// only marks the invitation as accepted and adds no one.
+pub async fn accept_user_invitation(
+    client: &ApiClient,
+    invitation_id: &str,
+) -> Result<Value, CliError> {
+    client
+        .post(
+            &user_invitation_action_path(invitation_id, "accept"),
+            &HashMap::new(),
+        )
+        .await
+}
+
+/// Decline one invitation addressed to the signed-in user. Repeating it is a
+/// success.
+///
+/// `POST /user/invitation/{invitation_id}/decline/`
+pub async fn decline_user_invitation(
+    client: &ApiClient,
+    invitation_id: &str,
+) -> Result<Value, CliError> {
+    client
+        .post(
+            &user_invitation_action_path(invitation_id, "decline"),
+            &HashMap::new(),
+        )
+        .await
 }
 
 /// Accept all pending user invitations.
@@ -178,5 +228,14 @@ mod tests {
             form.get("expires").map(String::as_str),
             Some("2030-01-01 00:00:00")
         );
+    }
+
+    #[test]
+    fn a_manager_cannot_accept_or_decline_for_someone_else() {
+        assert!(super::check_new_state(None).is_ok());
+        assert!(super::check_new_state(Some("pending")).is_ok());
+        for state in ["accepted", "declined"] {
+            assert!(super::check_new_state(Some(state)).is_err(), "{state}");
+        }
     }
 }

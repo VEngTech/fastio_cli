@@ -16,7 +16,7 @@ use fastio_cli::api;
 use fastio_cli::api::event::{ChangeScope, ChangesParams, ChangesRefusal};
 use fastio_cli::error::CliError;
 use fastio_cli::output::markdown::sanitize_inline;
-use fastio_cli::output::{OutputConfig, OutputFormat, csv_output, format, table};
+use fastio_cli::output::{OutputConfig, OutputFormat, csv_output, format, json, table};
 
 /// Event subcommand variants.
 #[derive(Debug, Clone)]
@@ -661,27 +661,22 @@ fn gap_record(cursor: Option<&str>, err: &CliError) -> Value {
 /// resuming from the previous checkpoint then redelivers the rest rather than
 /// skipping it. Otherwise the checkpoint follows the rows — after every page
 /// with rows, and after an empty page whose cursor moved.
-fn page_lines(
-    page: &Page<'_>,
-    advanced: bool,
-    room: Option<u64>,
-) -> Result<(Vec<String>, u64, bool)> {
+fn page_lines(page: &Page<'_>, advanced: bool, room: Option<u64>) -> (Vec<String>, u64, bool) {
     let take = room.map_or(page.rows.len(), |r| {
         usize::try_from(r).map_or(page.rows.len(), |r| r.min(page.rows.len()))
     });
     let complete = take == page.rows.len();
     let mut lines = Vec::with_capacity(take + 1);
     for row in &page.rows[..take] {
-        lines
-            .push(serde_json::to_string(&change_record(row)).context("failed to encode a change")?);
+        lines.push(json::to_line(&change_record(row)));
     }
     if complete && (take > 0 || advanced) {
-        lines.push(
-            serde_json::to_string(&checkpoint_record(page.cursor, page.has_more))
-                .context("failed to encode a checkpoint")?,
-        );
+        lines.push(json::to_line(&checkpoint_record(
+            page.cursor,
+            page.has_more,
+        )));
     }
-    Ok((lines, u64::try_from(take).unwrap_or(u64::MAX), complete))
+    (lines, u64::try_from(take).unwrap_or(u64::MAX), complete)
 }
 
 /// The single owner of stdout. Each message is one page of lines, written and
@@ -920,10 +915,7 @@ async fn watch_loop(
                 match api::event::changes_refusal(scope, &err) {
                     Some(ChangesRefusal::CursorExpired) => {
                         let gap = gap_record(cursor.as_deref(), &err);
-                        let line = match serde_json::to_string(&gap) {
-                            Ok(line) => line,
-                            Err(e) => return Stop::Failed(e.into()),
-                        };
+                        let line = json::to_line(&gap);
                         let queued = tokio::select! {
                             () = &mut interrupt => return Stop::Interrupted,
                             r = writer.write(vec![line]) => r,
@@ -980,10 +972,7 @@ async fn watch_loop(
         };
         let advanced = cursor.as_deref() != Some(page.cursor);
         let room = opts.max_events.map(|m| m.saturating_sub(emitted));
-        let (lines, rows, complete) = match page_lines(&page, advanced, room) {
-            Ok(out) => out,
-            Err(e) => return Stop::Failed(e),
-        };
+        let (lines, rows, complete) = page_lines(&page, advanced, room);
         emitted = emitted.saturating_add(rows);
         if !lines.is_empty() {
             // Interruptible: a page not yet queued is simply not written, and
@@ -1226,7 +1215,7 @@ mod tests {
     fn checkpoint_follows_the_rows() {
         let value = rows_page(&["e1", "e2"], "c1", true);
         let page = parse_page(&value).expect("page");
-        let (lines, rows, complete) = page_lines(&page, true, None).expect("lines");
+        let (lines, rows, complete) = page_lines(&page, true, None);
         assert_eq!((rows, complete), (2, true));
         let records = parse_lines(&lines);
         assert_eq!(records[0]["type"], "change");
@@ -1245,12 +1234,12 @@ mod tests {
     fn empty_pages_checkpoint_only_when_the_cursor_moved() {
         let value = rows_page(&[], "head", false);
         let page = parse_page(&value).expect("page");
-        let (lines, _, _) = page_lines(&page, true, None).expect("lines");
+        let (lines, _, _) = page_lines(&page, true, None);
         assert_eq!(
             parse_lines(&lines),
             vec![json!({"type": "checkpoint", "cursor": "head", "has_more": false})]
         );
-        let (lines, _, _) = page_lines(&page, false, None).expect("lines");
+        let (lines, _, _) = page_lines(&page, false, None);
         assert!(lines.is_empty());
     }
 
@@ -1260,13 +1249,13 @@ mod tests {
     fn max_events_cut_withholds_the_checkpoint() {
         let value = rows_page(&["e1", "e2", "e3"], "c9", false);
         let page = parse_page(&value).expect("page");
-        let (lines, rows, complete) = page_lines(&page, true, Some(2)).expect("lines");
+        let (lines, rows, complete) = page_lines(&page, true, Some(2));
         assert_eq!((rows, complete), (2, false));
         let records = parse_lines(&lines);
         assert_eq!(records.len(), 2);
         assert!(records.iter().all(|r| r["type"] == "change"));
         // Exactly enough room: the page completes and checkpoints.
-        let (lines, rows, complete) = page_lines(&page, true, Some(3)).expect("lines");
+        let (lines, rows, complete) = page_lines(&page, true, Some(3));
         assert_eq!((rows, complete, lines.len()), (3, true, 4));
     }
 

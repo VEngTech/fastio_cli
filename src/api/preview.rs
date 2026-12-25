@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::client::ApiClient;
 use crate::error::CliError;
+use crate::request_path::request_url;
 
 /// The only valid transform name (the server validates against
 /// `SyncRenderer::names()`, whose sole value is `image`).
@@ -67,6 +68,7 @@ pub struct TransformUrlParams<'a> {
     /// Target height in pixels (positive int).
     pub height: Option<u32>,
     /// Output format: `png`, `jpg`, or `jpeg` (the wire key is `output-format`).
+    /// The API requires one; `None` asks for `png`.
     pub output_format: Option<&'a str>,
     /// Size preset: `IconTiny`, `IconSmall`, `IconMedium`, or `Preview`
     /// (case-insensitive).
@@ -146,6 +148,15 @@ fn validate_transform_params(params: &TransformUrlParams<'_>) -> Result<(), CliE
                 .to_owned(),
         ));
     }
+    if params.size.is_some()
+        && (crop_count != 0 || params.width.is_some() || params.height.is_some())
+    {
+        return Err(CliError::Parse(
+            "a size preset cannot be combined with a width, a height or a crop: the API would \
+             ignore them"
+                .to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -162,26 +173,22 @@ fn build_transform_read_url(
     base_url: &str,
     params: &TransformUrlParams<'_>,
     token: &str,
-) -> String {
-    let mut url = format!(
-        "{}/{}/{}/storage/{}/transform/{}/read/?token={}",
-        base_url.trim_end_matches('/'),
+) -> Result<String, CliError> {
+    let path = format!(
+        "/{}/{}/storage/{}/transform/{}/read/?token={}",
         urlencoding::encode(params.context_type),
         urlencoding::encode(params.context_id),
         urlencoding::encode(params.node_id),
         urlencoding::encode(IMAGE_TRANSFORM_NAME),
         urlencoding::encode(token),
     );
-    if let Some(fmt) = params.output_format {
-        // The server's `output-format` Choice constraint is case-SENSITIVE
-        // (png|jpg|jpeg lowercase); validation accepts mixed case, so normalize
-        // here or `JPG` would reach the server as `output-format=JPG` and 400.
-        let _ = write!(
-            url,
-            "&output-format={}",
-            urlencoding::encode(&fmt.to_ascii_lowercase())
-        );
-    }
+    let mut url = request_url(base_url, &path)?;
+    // The server's `output-format` Choice constraint is case-SENSITIVE
+    // (png|jpg|jpeg lowercase); validation accepts mixed case, so normalize
+    // here or `JPG` would reach the server as `output-format=JPG` and 400.
+    // It is required on every read.
+    let format = params.output_format.unwrap_or("png").to_ascii_lowercase();
+    let _ = write!(url, "&output-format={}", urlencoding::encode(&format));
     if let Some(w) = params.width {
         let _ = write!(url, "&width={w}");
     }
@@ -206,7 +213,7 @@ fn build_transform_read_url(
     if let Some(r) = params.rotate {
         let _ = write!(url, "&rotate={r}");
     }
-    url
+    Ok(url)
 }
 
 /// Request an image transformation (resize, crop, format conversion).
@@ -249,7 +256,7 @@ pub async fn get_transform_url(
         })?;
 
     // Step 2: build the `/read/` URL that actually applies the image params.
-    let read_url = build_transform_read_url(client.base_url(), params, token);
+    let read_url = build_transform_read_url(client.base_url(), params, token)?;
     Ok(json!({
         "transform_name": IMAGE_TRANSFORM_NAME,
         "token": token,
@@ -278,6 +285,21 @@ mod tests {
             crop_y: None,
             rotate: None,
         }
+    }
+
+    #[test]
+    fn a_read_url_always_names_an_output_format() {
+        let url = build_transform_read_url("https://x.test", &base_params(), "t").expect("url");
+        assert!(url.contains("&output-format=png"), "{url}");
+    }
+
+    #[test]
+    fn a_size_preset_excludes_the_options_it_overrides() {
+        let mut params = base_params();
+        params.size = Some("Preview");
+        assert!(validate_transform_params(&params).is_ok());
+        params.width = Some(200);
+        assert!(validate_transform_params(&params).is_err());
     }
 
     #[test]
@@ -379,7 +401,8 @@ mod tests {
         let mut p = base_params();
         p.output_format = Some("png");
         p.width = Some(100);
-        let url = build_transform_read_url("https://api.fast.io/current", &p, "TOK");
+        let url =
+            build_transform_read_url("https://api.fast.io/current", &p, "TOK").expect("valid ids");
         assert!(url.starts_with(
             "https://api.fast.io/current/workspace/ws1/storage/node1/transform/image/read/?token=TOK"
         ));
@@ -407,7 +430,8 @@ mod tests {
         // case-sensitive (lowercase), so the emitted key must be normalized.
         let mut p = base_params();
         p.output_format = Some("JPG");
-        let url = build_transform_read_url("https://api.fast.io/current", &p, "T");
+        let url =
+            build_transform_read_url("https://api.fast.io/current", &p, "T").expect("valid ids");
         assert!(url.contains("&output-format=jpg"), "lowercased: {url}");
         assert!(!url.contains("output-format=JPG"), "not raw case: {url}");
     }
@@ -420,7 +444,8 @@ mod tests {
         p.crop_x = Some(1);
         p.crop_y = Some(2);
         p.rotate = Some(90);
-        let url = build_transform_read_url("https://api.fast.io/current/", &p, "T");
+        let url =
+            build_transform_read_url("https://api.fast.io/current/", &p, "T").expect("valid ids");
         assert!(
             url.contains("&cropwidth=10&cropheight=20&cropx=1&cropy=2"),
             "{url}"

@@ -706,7 +706,7 @@ fn write_error(
 }
 
 /// `err` with its recovery hint suppressed, when it is an API answer.
-fn without_hint(err: CliError) -> CliError {
+pub(crate) fn without_hint(err: CliError) -> CliError {
     match err {
         CliError::Api(api) => CliError::MappedApi { api, hint: None },
         other => other,

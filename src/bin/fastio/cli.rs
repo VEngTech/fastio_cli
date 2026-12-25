@@ -66,6 +66,8 @@ fn parse_preview_rotate(value: &str) -> Result<u32, String> {
 )]
 pub struct Cli {
     /// Output format (json, table, csv, markdown). Auto-detects if omitted.
+    /// In csv, text that a spreadsheet would run as a formula (such as
+    /// =SUM(A1) or @SUM(A1)) is prefixed with '.
     #[arg(long, global = true, value_parser = ["json", "table", "csv", "markdown", "md"])]
     pub format: Option<String>,
 
@@ -92,7 +94,7 @@ pub struct Cli {
     #[arg(long, short, global = true, action = clap::ArgAction::Count)]
     pub verbose: u8,
 
-    /// Named profile to use.
+    /// Named profile to use. Only this profile's stored credentials are used.
     #[arg(long, global = true)]
     pub profile: Option<String>,
 
@@ -129,6 +131,9 @@ pub enum Commands {
     #[command(subcommand)]
     Org(OrgCommands),
     /// Workspace management.
+    ///
+    /// For usage against the plan's credit allowance, see `fastio org billing
+    /// usage <org_id>`.
     #[command(subcommand)]
     Workspace(WorkspaceCommands),
     /// Workspace member management.
@@ -1077,7 +1082,8 @@ pub enum FileshareCommands {
     Download {
         /// File Share ID.
         fileshare_id: String,
-        /// Output file path. Defaults to the bound file's name.
+        /// Output file path; an existing file is replaced. Defaults to the
+        /// bound file's name, which must not exist yet.
         #[arg(long, short)]
         output: Option<String>,
         /// Download a specific historical version by its version id (instead of
@@ -1113,7 +1119,8 @@ pub enum FileshareCommands {
         /// spreadsheet, audio, mp4. Note `hlsstream` has no underscore.
         #[arg(long = "type")]
         preview_type: String,
-        /// Output file path. Defaults to `<fileshare-id>.<type>` (a preview is a
+        /// Output file path; an existing file is replaced. Defaults to
+        /// `<fileshare-id>.<type>`, which must not exist yet (a preview is a
         /// DERIVED asset, so the bound file's name is not used).
         #[arg(long, short)]
         output: Option<String>,
@@ -1435,15 +1442,25 @@ pub enum AuthCommands {
     },
     /// Clear stored credentials for the current profile (local only).
     Logout,
-    /// Sign out server-side: invalidate every revocable (browser) session token,
-    /// then clear local credentials. Best-effort when the stored credential is
-    /// already dead (revoked key, lapsed or expired session): local credentials
-    /// are still cleared, reported via `server_signout_completed: false`. A 401
-    /// for a `--token`/env bearer or under a foreign `--api-base` stays fatal —
-    /// stored credentials are never wiped on another credential's behalf.
+    /// Sign out: end the presented session on the server, revoke the stored
+    /// browser sign-in, then clear local credentials.
+    ///
+    /// Other sessions, devices and API keys stay valid; `invalidate-all` ends
+    /// every login session. Best-effort when the stored credential is already
+    /// dead (revoked key, lapsed or expired session), or is read-only and could
+    /// not be revoked: local credentials are still cleared, reported via
+    /// `server_signout_completed: false`. A 401 for a `--token`/env bearer or
+    /// under a foreign `--api-base` stays fatal. With a `--token`/env bearer,
+    /// stored credentials are never changed.
     Signout,
-    /// Invalidate ALL of your login sessions everywhere (strict superset of
-    /// sign-out), then clear local credentials.
+    /// End ALL of your website login sessions, and this profile's own stored
+    /// browser sign-in, then clear local credentials.
+    ///
+    /// Needs a sign-in made with `fastio auth login --account-settings`. API
+    /// keys and the logins of other connected apps stay valid, including
+    /// `fastio` on other computers and in other profiles: use `api-key delete`
+    /// and `oauth revoke-all` for those. With a `--token`/env bearer, the
+    /// stored sign-in is neither revoked nor cleared.
     #[command(name = "invalidate-all")]
     InvalidateAll,
     /// Show current authentication status.
@@ -1491,11 +1508,22 @@ pub enum AuthCommands {
     PasswordReset {
         /// Reset code.
         code: String,
-        /// New password.
-        #[arg(long = "new-password")]
+        /// New password. A value given here is visible in `ps` and your shell
+        /// history: prefer the environment variable, which also confirms it.
+        #[arg(
+            long = "new-password",
+            env = "FASTIO_NEW_PASSWORD",
+            hide_env_values = true,
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
         password1: String,
         /// Confirm new password.
-        #[arg(long = "confirm-password")]
+        #[arg(
+            long = "confirm-password",
+            env = "FASTIO_NEW_PASSWORD",
+            hide_env_values = true,
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
         password2: String,
     },
     /// OAuth session management.
@@ -1636,7 +1664,8 @@ pub enum ApiKeyCommands {
         /// Key label / memo.
         #[arg(long)]
         name: Option<String>,
-        /// Scopes as a JSON array string. Mutually exclusive with the
+        /// Scopes as a JSON array string. Without scopes the key gets full
+        /// access; an empty value is refused. Mutually exclusive with the
         /// structured selectors (--org / --workspace / --share / --all /
         /// --admin / --read-only / --account-settings).
         #[arg(long, conflicts_with_all = KEY_SCOPE_ARG_IDS)]
@@ -1646,7 +1675,7 @@ pub enum ApiKeyCommands {
         agent_name: Option<String>,
         /// Expiration datetime (strtotime-compatible, e.g.
         /// "2026-12-31 23:59:59 UTC"); must be in the future. Omit for no
-        /// expiration.
+        /// expiration; a blank value is refused.
         #[arg(long)]
         expires: Option<String>,
         /// Structured spelling of the new key's scope set, in place of a raw
@@ -1679,10 +1708,9 @@ pub enum ApiKeyCommands {
         /// New label / memo.
         #[arg(long)]
         name: Option<String>,
-        /// New scopes as a JSON array string. An empty string ("") or "null"
-        /// clears the key's scope set, RESTORING FULL ACCESS to everything the
-        /// issuing credential can reach — it does not leave the key with no
-        /// access. Mutually exclusive with the structured selectors (--org /
+        /// New scopes as a JSON array string. An empty value is refused; to
+        /// give the key access to the whole account, use --all. Mutually
+        /// exclusive with the structured selectors (--org /
         /// --workspace / --share / --all / --admin / --read-only /
         /// --account-settings).
         #[arg(long, conflicts_with_all = KEY_SCOPE_ARG_IDS)]
@@ -1690,8 +1718,8 @@ pub enum ApiKeyCommands {
         /// New agent or application name (max 128 characters; empty string clears).
         #[arg(long = "agent-name")]
         agent_name: Option<String>,
-        /// New expiration datetime (strtotime-compatible); empty string clears
-        /// an existing expiration.
+        /// New expiration datetime (strtotime-compatible), or "null" to remove
+        /// the expiration. A blank value is refused.
         #[arg(long)]
         expires: Option<String>,
         /// Structured spelling of the replacement scope set, in place of a raw
@@ -1752,7 +1780,8 @@ pub enum OauthCommands {
     #[command(name = "revoke-all")]
     RevokeAll {
         /// Keep this session active while revoking all others (pass the session
-        /// ID to preserve, e.g. your current session).
+        /// ID to preserve, e.g. your current session). An ID that is not one of
+        /// your active sessions is refused and nothing is revoked.
         #[arg(long = "exclude-current")]
         exclude_current: Option<String>,
     },
@@ -1791,10 +1820,14 @@ pub enum UserCommands {
         #[arg(long = "phone-number")]
         phone_number: Option<String>,
         /// New password (requires --current-password if the account already
-        /// has one).
+        /// has one). A value given here is visible in `ps` and your shell
+        /// history: prefer the `FASTIO_NEW_PASSWORD` environment variable,
+        /// which is read when no other setting is given.
         #[arg(long)]
         password: Option<String>,
-        /// Current password, required to change the password.
+        /// Current password, required to change the password. Prefer the
+        /// `FASTIO_CURRENT_PASSWORD` environment variable, which is read when
+        /// this is omitted and the password changes.
         #[arg(long = "current-password")]
         current_password: Option<String>,
     },
@@ -1813,6 +1846,8 @@ pub enum UserCommands {
         query: String,
     },
     /// Close (soft-delete) this account. IRREVERSIBLE — rehearse with --dryrun.
+    ///
+    /// May need a sign-in made with `fastio auth login --account-settings`.
     Close {
         /// Your own email address. The server requires it to match the
         /// account's current address; it is the confirmation check, not a
@@ -1849,6 +1884,8 @@ pub enum UserCommands {
         state: String,
     },
     /// Get support PIN and identity verification hash.
+    ///
+    /// May need a sign-in made with `fastio auth login --account-settings`.
     Pin,
     /// Validate a phone number.
     Phone {
@@ -1875,16 +1912,23 @@ pub enum UserEmailChangeCommands {
         /// New email address.
         #[arg(long = "new-email")]
         new_email: String,
-        /// Current password (required if the account already has one).
+        /// Current password (required if the account already has one). A value
+        /// given here is visible in `ps` and your shell history: prefer the
+        /// `FASTIO_CURRENT_PASSWORD` environment variable, which is read when
+        /// this is omitted.
         #[arg(long = "current-password")]
         current_password: Option<String>,
     },
     /// Confirm a pending email-address change with the token from the
     /// confirmation link.
     Confirm {
-        /// The one-time confirmation token.
+        /// The one-time confirmation token. A value given here is visible in
+        /// `ps` and your shell history: prefer the
+        /// `FASTIO_EMAIL_CHANGE_TOKEN` environment variable, which is read
+        /// when this is omitted. For this command `--token` is never the
+        /// sign-in token: sign in with a profile or `FASTIO_TOKEN`.
         #[arg(long)]
-        token: String,
+        token: Option<String>,
     },
 }
 
@@ -2142,7 +2186,10 @@ pub enum OrgCommands {
         #[arg(long)]
         archived: Option<bool>,
     },
-    /// List org shares.
+    /// List the shares of an organization that you can reach.
+    ///
+    /// Shares whose organization is not shown to you (for example, those you
+    /// can only view) are left out, and a note says how many.
     Shares {
         /// Organization ID.
         org_id: String,
@@ -2259,6 +2306,9 @@ pub enum OrgBillingCommands {
         share_id: Option<String>,
     },
     /// Schedule a subscription to cancel at the end of the billing period.
+    ///
+    /// A past-due subscription ends immediately instead, and cannot be
+    /// reactivated.
     Cancel {
         /// Organization ID.
         org_id: String,
@@ -2294,9 +2344,12 @@ pub enum OrgBillingCommands {
         #[arg(long)]
         offset: Option<u32>,
     },
-    /// Subscribe to a paid plan.
+    /// Subscribe to a paid plan, or change the plan of a paying organization.
     ///
-    /// Renamed from `create` (kept as a hidden back-compat alias).
+    /// On an organization that already pays, this changes the existing plan and
+    /// can charge the card on file at once; there is no confirmation. When a
+    /// payment still has to be completed, a note on stderr says so, and the plan
+    /// is not active or not changed until then.
     #[command(alias = "create")]
     Subscribe {
         /// Organization ID.
@@ -2344,9 +2397,10 @@ pub enum OrgMembersCommands {
         /// Email address (sends an invitation) OR a 19-digit user ID (adds the
         /// existing user directly).
         email: String,
-        /// Role: admin or member.
+        /// Role: admin or member. Required, so that adding someone who is
+        /// already a member never changes their role unasked.
         #[arg(long)]
-        role: Option<String>,
+        role: String,
     },
     /// Remove a member from the organization.
     Remove {
@@ -2585,11 +2639,6 @@ pub enum WorkspaceCommands {
         #[command(flatten)]
         modes: SearchModeArgs,
     },
-    /// Get workspace limits and quotas.
-    Limits {
-        /// Workspace ID.
-        workspace_id: String,
-    },
 }
 
 // ─── Member ──────────────────────────────────────────────────────────────────
@@ -2620,6 +2669,8 @@ pub enum MemberCommands {
         #[arg(long)]
         workspace: String,
         /// Permission role: admin, member, guest (can add and edit files), or view (Viewer: read-only).
+        /// When omitted, a current member keeps their role and a new one
+        /// becomes a member.
         #[arg(long)]
         role: Option<String>,
     },
@@ -2830,41 +2881,39 @@ pub enum InvitationCommands {
     },
     /// Accept ONE invitation, or every pending invitation when no id is given.
     ///
-    /// Per-id accept is supported, through the same route `decline` uses, so
-    /// passing an id accepts exactly that one invitation and nothing else.
+    /// Passing an id (from `fastio invitation list`) accepts exactly that one
+    /// invitation and nothing else. It must be addressed to you.
     Accept {
         /// Invitation ID. Omit to accept ALL pending invitations.
-        #[arg(requires_all = ["entity_type", "entity_id"])]
         invitation_id: Option<String>,
-        /// Entity type: workspace or share. Required with an invitation ID.
-        #[arg(long, value_parser = ["workspace", "share"])]
+        /// Entity type: workspace, share, or org. Not needed; the invitation ID
+        /// is enough.
+        #[arg(long, value_parser = ["workspace", "share", "org"], requires = "invitation_id")]
         entity_type: Option<String>,
-        /// Entity ID. Required with an invitation ID.
+        /// Entity ID. Not needed; the invitation ID is enough.
+        #[arg(long, requires = "invitation_id")]
+        entity_id: Option<String>,
+    },
+    /// Decline one invitation addressed to you.
+    Decline {
+        /// Invitation ID (from `fastio invitation list`).
+        invitation_id: String,
+        /// Entity type: workspace, share, or org. Not needed; the invitation ID
+        /// is enough.
+        #[arg(long, value_parser = ["workspace", "share", "org"])]
+        entity_type: Option<String>,
+        /// Entity ID. Not needed; the invitation ID is enough.
         #[arg(long)]
         entity_id: Option<String>,
     },
-    /// Decline an invitation.
-    Decline {
-        /// Invitation ID.
-        invitation_id: String,
-        /// Entity type: workspace or share.
-        #[arg(long)]
-        entity_type: String,
-        /// Entity ID.
-        #[arg(long)]
-        entity_id: String,
-    },
     /// Accept or decline ONE invitation using the key from its invite email.
     ///
-    /// The `/user/invitations/` surface `accept` uses has no per-id accept, so
-    /// this key-based route is the only way to act on a single invitation.
+    /// With an invitation ID instead of a key, use `accept` or `decline`.
     Join {
         /// Entity type: workspace, share, or org.
         ///
-        /// `org` is valid here and NOT on `decline`/`delete`: the key-based join
-        /// route is documented for organizations, while the
-        /// `/user/invitations/` state updates those commands use are documented
-        /// for workspace and share only.
+        /// `org` is valid here and NOT on `delete`, which covers workspace and
+        /// share invitations only.
         #[arg(value_parser = ["workspace", "share", "org"])]
         entity_type: String,
         /// Entity ID (19-digit).
@@ -2925,7 +2974,8 @@ pub enum FilesCommands {
     /// auto-route to the bulk `/storage/{ids}/details/` endpoint and
     /// return `{count_*, nodes: [...], errors: [...]}` (per-id errors
     /// are normal). Calls with more than 25 IDs are chunked
-    /// client-side. The CLI accepts at most 1000 IDs per invocation
+    /// client-side. With `--share`, each ID is its own request and
+    /// the answer has the same shape. The CLI accepts at most 1000 IDs per invocation
     /// to bound wall-time and rate-limit footprint — going over
     /// produces a clear error message (the runtime cap is enforced
     /// in `info()` rather than at clap-parse time so the message
@@ -3324,27 +3374,14 @@ pub enum FilesCommands {
         /// Share ID to link.
         share_id: String,
     },
-    /// Transfer a node to another workspace.
+    /// Copy a file or folder into another workspace.
     ///
-    /// **If this fails with a 5xx, do NOT simply run it again — check the
-    /// destination workspace first.** A lost acknowledgement looks exactly
-    /// like a failure from here: the request may have been received and
-    /// carried out with only the answer going missing, and this command
-    /// cannot tell the two apart. Re-running it in that case is a SECOND
-    /// transfer, not a retry of the first.
-    ///
-    /// **Reported from the platform side 2026-08-26 and NOT measured here:
-    /// the endpoint carries no idempotency**, and for a FOLDER a repeat is
-    /// said to produce a second copy of the whole tree alongside the first
-    /// (`X`, `X (1)`, `X (2)`) rather than replacing it. Treat a 5xx here as
-    /// "outcome unknown" and go and look; a generic hint about server
-    /// trouble may appear beneath the error, and it is not advice to retry
-    /// this particular command.
+    /// The original stays where it is. The request is sent once and is not
+    /// repeated after a server error or a lost answer, because repeating it can
+    /// leave a second copy (`X`, `X (1)`). When the error says the outcome is
+    /// unknown, check the destination folder before you run it again.
     Transfer {
-        /// Workspace ID. Left workspace-only deliberately: `files transfer`
-        /// is a known-broken, fenced item (wrong field name + missing required
-        /// field, with a duplicate-tree hazard), and widening its context while
-        /// that decision is open would muddy it.
+        /// Workspace ID of the source.
         #[arg(long)]
         workspace: String,
         /// Node ID to transfer.
@@ -3352,6 +3389,9 @@ pub enum FilesCommands {
         /// Target workspace ID.
         #[arg(long)]
         to_workspace: String,
+        /// Destination folder ID in the target workspace.
+        #[arg(long, default_value = "root")]
+        parent: String,
     },
     /// Restore a specific version of a file.
     #[command(name = "version-restore")]
@@ -3490,7 +3530,7 @@ pub enum FileLockCommands {
         client_info: Option<String>,
         /// Write the returned lock token to this path (created 0600). When
         /// omitted the token is redacted from output and a warning is printed.
-        /// You need the token for `lock release --lock-token`.
+        /// `lock release --lock-token-file` reads the token back from it.
         #[arg(long)]
         lock_token_file: Option<std::path::PathBuf>,
     },
@@ -3509,9 +3549,16 @@ pub enum FileLockCommands {
         workspace: String,
         /// Node ID.
         node_id: String,
-        /// Lock token returned by the acquire command.
+        /// Lock token returned by the acquire command. Visible in `ps` and your
+        /// shell history: prefer --lock-token-file, or the
+        /// `FASTIO_LOCK_TOKEN` environment variable, which is read when both
+        /// are omitted.
+        #[arg(long, conflicts_with = "lock_token_file")]
+        lock_token: Option<String>,
+        /// Read the lock token from this file, as written by
+        /// `lock acquire --lock-token-file`.
         #[arg(long)]
-        lock_token: String,
+        lock_token_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -3551,11 +3598,13 @@ impl fmt::Debug for FileLockCommands {
                 workspace,
                 node_id,
                 lock_token: _,
+                lock_token_file,
             } => f
                 .debug_struct("Release")
                 .field("workspace", workspace)
                 .field("node_id", node_id)
                 .field("lock_token", &format_args!("<redacted>"))
+                .field("lock_token_file", lock_token_file)
                 .finish(),
         }
     }
@@ -3679,8 +3728,9 @@ pub enum UploadCommands {
         /// file paths.
         #[arg(long, value_name = "DIR", conflicts_with = "file_paths")]
         preserve_tree: Option<String>,
-        /// Exit 0 even if some files in a batch errored. Without this flag,
-        /// any per-file error causes a nonzero exit with a summary.
+        /// Exit 0 even if some files in a batch errored or are still being
+        /// stored. Without this flag, any such file causes a nonzero exit with
+        /// a summary.
         #[arg(long)]
         allow_partial: bool,
         /// Optional echo-back correlation tag (1-150 chars, alphanumeric and
@@ -3926,7 +3976,8 @@ pub enum DownloadCommands {
         share: Option<String>,
         /// Node ID of the file to download.
         node_id: String,
-        /// Output file path (auto-determined if omitted).
+        /// Output file path; an existing file is replaced. Defaults to the
+        /// file's name, which must not exist yet.
         #[arg(long, short)]
         output: Option<String>,
         /// Download a specific version (version `OpaqueId`) instead of the latest.
@@ -3941,6 +3992,10 @@ pub enum DownloadCommands {
         version: Option<String>,
     },
     /// Download a folder as a ZIP archive.
+    ///
+    /// Archives are limited by your plan's file-count and size limits. If the
+    /// server marks the archive as incomplete, it is saved and the command
+    /// exits non-zero.
     Folder {
         /// Workspace ID (omit when downloading via a share).
         #[arg(long, required_unless_present = "share", conflicts_with = "share")]
@@ -3950,11 +4005,15 @@ pub enum DownloadCommands {
         share: Option<String>,
         /// Node ID of the folder to download.
         node_id: String,
-        /// Output file path (auto-determined if omitted).
+        /// Output file path; an existing file is replaced. Defaults to the
+        /// folder's name plus `.zip`, which must not exist yet.
         #[arg(long, short)]
         output: Option<String>,
     },
     /// Download multiple files.
+    ///
+    /// Existing files are never replaced: when a name is taken, the node ID is
+    /// added to it. Exits non-zero if any download fails.
     Batch {
         /// Workspace ID.
         #[arg(long)]
@@ -4025,6 +4084,10 @@ pub enum ShareCommands {
         #[arg(long)]
         folder_name: Option<String>,
         /// Password for share access (Send + 'Anyone with the link' only).
+        /// A value given here is
+        /// visible in `ps` and your shell history: prefer the
+        /// `FASTIO_SHARE_PASSWORD` environment variable, which is read when
+        /// this is omitted and --access-options is 'Anyone with the link'.
         #[arg(long)]
         password: Option<String>,
         /// Expiration datetime "YYYY-MM-DD HH:MM:SS" (portal mode only).
@@ -4085,11 +4148,17 @@ pub enum ShareCommands {
         share_id: String,
     },
     /// Update share settings.
+    ///
+    /// When you set an access level or a password, the share is read back
+    /// afterwards, and the command fails if the access is not the one you asked
+    /// for. Comments and file notifications need registered users: they narrow
+    /// "Anyone with the link" to registered accounts, and cannot be combined
+    /// with a password.
     Update {
         /// Share ID.
         share_id: String,
-        /// New share display name.
-        #[arg(long)]
+        /// New display title; the same setting as --title.
+        #[arg(long, conflicts_with = "title")]
         name: Option<String>,
         /// New display title (2-80 chars), or "null" to clear.
         #[arg(long)]
@@ -4107,6 +4176,11 @@ pub enum ShareCommands {
         #[arg(long, value_parser = ["owners", "guests"])]
         invite: Option<String>,
         /// Password (Send + 'Anyone with the link'); "null"/"" to clear.
+        /// A value given here is
+        /// visible in `ps` and your shell history: prefer the
+        /// `FASTIO_SHARE_PASSWORD` environment variable, which is read when
+        /// this is omitted and either --access-options is 'Anyone with the
+        /// link' or no other setting is given.
         #[arg(long)]
         password: Option<String>,
         /// Expiration datetime (portal mode only), or "null" to clear.
@@ -4190,8 +4264,11 @@ pub enum ShareCommands {
     PasswordAuth {
         /// Share ID.
         share_id: String,
-        /// Password for the share.
-        password: String,
+        /// Password for the share. A value given here is
+        /// visible in `ps` and your shell history: prefer the
+        /// `FASTIO_SHARE_PASSWORD` environment variable, which is read when
+        /// this is omitted.
+        password: Option<String>,
     },
     /// Authenticate as a guest to a share.
     GuestAuth {
@@ -4217,9 +4294,8 @@ pub enum ShareCommands {
 }
 
 /// Manual `Debug` for [`ShareCommands`] that REDACTS every `--password` value so
-/// a secret can never leak into a debug rendering (logs, panics). `Create` and
-/// `Update` carry an `Option<String>` password; `PasswordAuth` carries a plain
-/// `String` password.
+/// a secret can never leak into a debug rendering (logs, panics). `Create`,
+/// `Update` and `PasswordAuth` carry an `Option<String>` password.
 ///
 /// `#[derive(Debug)]` would print these passwords verbatim, and `Cli`'s manual
 /// `Debug` recurses into the active command — so the derive is removed and each
@@ -4444,7 +4520,8 @@ pub enum ShareMembersCommands {
         share_id: String,
         /// Email address (invite) or 19-digit user ID (add existing user).
         email: String,
-        /// Permission role: admin, member, guest, or view.
+        /// Permission role: admin, member, guest, or view. When omitted, a
+        /// current member keeps their role and a new one becomes a member.
         #[arg(long, value_parser = ["admin", "member", "guest", "view"])]
         role: Option<String>,
         /// Notification preference (existing-user add).
@@ -4541,14 +4618,14 @@ pub enum ShareInvitationCommands {
         #[arg(long, value_parser = ["pending", "accepted", "declined"])]
         state: Option<String>,
     },
-    /// Update a share invitation (state, role, notification, or expiration).
+    /// Update a share invitation (state, role, notification, or deadline).
     Update {
         /// Share ID.
         share_id: String,
         /// Invitation ID (numeric) or email address.
         invitation_id: String,
-        /// New state: pending, accepted, declined.
-        #[arg(long, value_parser = ["pending", "accepted", "declined"])]
+        /// New state: pending. Only the invited person can accept or decline.
+        #[arg(long, value_parser = ["pending"])]
         state: Option<String>,
         /// New permission role: admin, member, guest, or view.
         #[arg(long, value_parser = ["admin", "member", "guest", "view"])]
@@ -4556,7 +4633,8 @@ pub enum ShareInvitationCommands {
         /// Notification preference.
         #[arg(long)]
         notify_options: Option<String>,
-        /// Membership expiration datetime.
+        /// New deadline to accept the invitation. It does not limit the
+        /// membership the invitation grants.
         #[arg(long)]
         expires: Option<String>,
     },
@@ -4584,7 +4662,7 @@ pub enum CommentCommands {
             crate::commands::comment::VALID_ENTITY_TYPES
         ))]
         entity_type: String,
-        /// Entity ID (workspace or share ID).
+        /// Entity ID (workspace, share or File Share ID).
         #[arg(long)]
         entity_id: String,
         /// Sort order: asc or desc (default asc).
@@ -4616,7 +4694,7 @@ pub enum CommentCommands {
             crate::commands::comment::VALID_ENTITY_TYPES
         ))]
         entity_type: String,
-        /// Entity ID (workspace or share ID).
+        /// Entity ID (workspace, share or File Share ID).
         #[arg(long)]
         entity_id: String,
         /// Anchoring reference as a JSON object string (or `@file.json`), e.g.
@@ -4671,7 +4749,7 @@ pub enum CommentCommands {
             crate::commands::comment::VALID_ENTITY_TYPES
         ))]
         entity_type: String,
-        /// Entity ID (workspace or share ID).
+        /// Entity ID (workspace, share or File Share ID).
         #[arg(long)]
         entity_id: String,
         /// Also reopen the thread if it is resolved. A reply never reopens a
@@ -4906,7 +4984,7 @@ pub enum SuggestionCommands {
             crate::commands::comment::VALID_ENTITY_TYPES
         ))]
         entity_type: String,
-        /// Entity ID (workspace or share ID).
+        /// Entity ID (workspace, share or File Share ID).
         #[arg(long)]
         entity_id: String,
         /// The passage to change, written as it reads (not as markdown), on a
@@ -4944,7 +5022,7 @@ pub enum SuggestionCommands {
             crate::commands::comment::VALID_ENTITY_TYPES
         ))]
         entity_type: String,
-        /// Entity ID (workspace or share ID).
+        /// Entity ID (workspace, share or File Share ID).
         #[arg(long)]
         entity_id: String,
         /// State: open (pending), resolved (decided), or all.
@@ -4991,7 +5069,7 @@ pub enum SuggestionCommands {
             crate::commands::comment::VALID_ENTITY_TYPES
         ))]
         entity_type: String,
-        /// Entity ID (workspace or share ID).
+        /// Entity ID (workspace, share or File Share ID).
         #[arg(long)]
         entity_id: String,
         /// Also reopen the thread.
@@ -7026,6 +7104,9 @@ pub enum WebhookDeliveryCommands {
 #[non_exhaustive]
 pub enum DashboardCommands {
     /// Get the calling member's ranked, paginated card feed for a workspace.
+    ///
+    /// Reading the feed can start an AI refresh of it, which spends the
+    /// organization's AI credits. Pass `--no-refresh` to only read what is stored.
     Get {
         /// Workspace ID (19-digit) or folder name.
         #[arg(long)]
@@ -7036,6 +7117,9 @@ pub enum DashboardCommands {
         /// Cards to skip for pagination (server default 0).
         #[arg(long)]
         offset: Option<u32>,
+        /// Do not start an AI refresh of the feed, so no AI credits are spent.
+        #[arg(long)]
+        no_refresh: bool,
     },
     /// Dismiss a card permanently, or snooze it until a future time.
     ///
@@ -7206,8 +7290,9 @@ pub enum PreviewCommands {
     /// Request an image transformation URL (resize, crop, format conversion).
     ///
     /// Returns `{transform_name, token, read_url}` (the two-step model): fetch
-    /// `read_url` to get the transformed bytes. `read_url` and `token` are
-    /// secret-bearing read capabilities — do not log or share them.
+    /// `read_url` to get the transformed bytes. For a workspace file, also send
+    /// your `Authorization: Bearer` header. `read_url` and `token` are secrets:
+    /// do not log or share them.
     Transform {
         /// Storage node ID.
         node_id: String,
@@ -7226,11 +7311,11 @@ pub enum PreviewCommands {
         /// Target height in pixels.
         #[arg(long)]
         height: Option<u32>,
-        /// Output format: png, jpg, or jpeg.
+        /// Output format: png (default), jpg, or jpeg.
         #[arg(long, value_parser = ["png", "jpg", "jpeg"])]
         output_format: Option<String>,
         /// Size preset: `IconTiny`, `IconSmall`, `IconMedium`, or Preview
-        /// (case-insensitive).
+        /// (case-insensitive). Not with --width, --height or a crop.
         #[arg(long, value_parser = parse_preview_size)]
         size: Option<String>,
         /// Crop rectangle width (all four crop flags required together).
@@ -7430,18 +7515,24 @@ pub enum RipleyCommands {
     /// added to the workspace).
     #[command(subcommand)]
     Attachment(RipleyAttachmentCommands),
-    /// Get chat message history.
+    /// List the messages of a chat, or your chats.
+    ///
+    /// Without `--chat-id`, lists only chats of kind `user`; `ripley list
+    /// --kind agent` lists the others.
+    ///
+    /// A page holds at most 150. When more may exist, a line on stderr gives
+    /// the next `--offset`.
     History {
         /// Workspace ID.
         #[arg(long)]
         workspace: String,
-        /// Chat ID (lists all chats if omitted).
+        /// Chat ID (lists the chats of kind `user` if omitted).
         #[arg(long)]
         chat_id: Option<String>,
-        /// Maximum number of results.
+        /// Maximum number of results to show, from a page of at most 150.
         #[arg(long)]
         limit: Option<u32>,
-        /// Offset for pagination.
+        /// Skip this many chats or messages.
         #[arg(long)]
         offset: Option<u32>,
     },
@@ -7458,6 +7549,10 @@ pub enum RipleyCommands {
         chat_id: String,
     },
     /// List the caller's chats.
+    ///
+    /// A page holds at most 150. When more may exist, a line on stderr gives
+    /// the next `--offset`. With `--kind all`, page without `--limit` until a
+    /// page is empty; listing `user` and `agent` separately is exact.
     List {
         /// Workspace ID.
         #[arg(long, required_unless_present = "share")]
@@ -7465,16 +7560,16 @@ pub enum RipleyCommands {
         /// Share ID (alternative to workspace).
         #[arg(long, conflicts_with = "workspace")]
         share: Option<String>,
-        /// Filter by chat kind.
+        /// Filter by chat kind (default `user`).
         #[arg(long, value_parser = ["user", "agent", "all"])]
         kind: Option<String>,
-        /// List soft-deleted chats instead.
-        #[arg(long)]
+        /// List soft-deleted chats instead (at most 150, without paging).
+        #[arg(long, conflicts_with = "offset")]
         deleted: bool,
-        /// Maximum number of results.
+        /// Maximum number of chats to show, from a page of at most 150.
         #[arg(long)]
         limit: Option<u32>,
-        /// Offset for pagination.
+        /// Skip this many chats. Deleted chats cannot be paged.
         #[arg(long)]
         offset: Option<u32>,
     },
@@ -7490,6 +7585,9 @@ pub enum RipleyCommands {
         chat_id: String,
     },
     /// List messages in a chat (oldest-first).
+    ///
+    /// A page holds at most 150. When more may exist, a line on stderr gives
+    /// the next `--offset`.
     Messages {
         /// Workspace ID.
         #[arg(long, required_unless_present = "share")]
@@ -7499,13 +7597,10 @@ pub enum RipleyCommands {
         share: Option<String>,
         /// Chat ID.
         chat_id: String,
-        /// Maximum number of messages to show.
-        ///
-        /// The endpoint returns the whole chat and accepts no server-side limit,
-        /// so this trims the rendered list here.
+        /// Maximum number of messages to show, from a page of at most 150.
         #[arg(long)]
         limit: Option<u32>,
-        /// Skip this many messages (sent as a path segment, per the API).
+        /// Skip this many messages.
         #[arg(long)]
         offset: Option<u32>,
     },
@@ -7536,7 +7631,7 @@ pub enum RipleyCommands {
         #[arg(long)]
         name: String,
     },
-    /// Publish a private chat (make it public; one-way).
+    /// Publish a private chat (make it public).
     Publish {
         /// Workspace ID.
         #[arg(long, required_unless_present = "share")]
@@ -7698,7 +7793,7 @@ impl std::fmt::Display for ShellType {
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
 pub enum ConfigureCommands {
-    /// Interactive profile setup.
+    /// Create or update a profile. An update keeps the values you do not pass.
     Init {
         /// Profile name to create or update.
         #[arg(long, default_value = "default")]
@@ -7719,7 +7814,7 @@ pub enum ConfigureCommands {
     },
     /// Show current configuration.
     Show,
-    /// Delete a named profile.
+    /// Delete a named profile and its stored credentials.
     Delete {
         /// Profile name to delete.
         name: String,
@@ -8169,12 +8264,23 @@ pub enum ImportCommands {
     /// Delete an import source (soft delete). Does NOT require disconnecting
     /// first — a HEALTHY, actively-synced source is deleted in one call.
     ///
-    /// The server refuses only sources with work IN FLIGHT (syncing,
-    /// discovering, disconnecting, pending); everything else — including a
-    /// healthy `synced` graft — is accepted. Treat that refusal as TRANSIENT,
-    /// not as a permission problem: retry once the run finishes. Read the
+    /// For a source that keeps syncing, the only statuses refused are those with
+    /// work IN FLIGHT (syncing, discovering, disconnecting, pending); any other
+    /// status — including a healthy `synced` graft — is accepted unless a job
+    /// is queued or running. Treat that refusal as TRANSIENT, not as a
+    /// permission problem: retry once the run finishes. Read the
     /// rule as a denylist of in-flight states rather than an allowlist of
     /// safe ones, so it stays true if a status is added.
+    ///
+    /// **Disconnect first if you want to use or trash the files.** Deleting a
+    /// source that was not disconnected leaves its files in the workspace,
+    /// still marked as imported. The files of a `read_only` import then stay
+    /// locked, and `import disconnect` can no longer release them because the
+    /// source is gone. Run `import disconnect` first (its help says what `keep`
+    /// and `delete` do to the files), wait until `import source-details` shows
+    /// `disconnected`, then delete the source. A one-time import is refused
+    /// here until it is `disconnected`, which it reaches by itself when it
+    /// finishes; disconnecting it earlier stops the copying.
     ///
     /// **Unpushed local edits are discarded, not flushed** — any write-back that
     /// has not reached `completed` never reaches the provider once the source is
@@ -8302,12 +8408,11 @@ pub enum ImportCommands {
     /// Only once every page reads `completed` (plus any `canceled` you accept
     /// losing) should you **delete the source.**
     ///
-    /// **Neither this command nor `import disconnect` runs the work**, so do
-    /// not choose between them on work-preservation grounds, and neither is
-    /// reversible: a disconnected source is equally permanent and cannot be
-    /// resumed. The contract treats "disconnected or deleted" identically and
-    /// does not publish when each marks its rows, so this help makes no claim
-    /// about a timing difference between them.
+    /// **Neither this command nor `import disconnect` pushes queued edits**, and
+    /// neither is reversible: a disconnected source is equally permanent and
+    /// cannot be resumed. They differ in what happens to the files (see above).
+    /// The contract does not publish when each marks its queued rows, so this
+    /// help makes no claim about a timing difference between them.
     ///
     /// **To stop syncing only for a while, pause instead of either:**
     /// `import update-source --status paused`, resumed with `--status synced`.
@@ -8327,21 +8432,25 @@ pub enum ImportCommands {
     /// inside a graft that exact inference was already wrong. Either way the
     /// sync stops. Owner or admin.
     ///
-    /// **A `delete` can fail while the disconnect succeeds.** The response is
-    /// still a success — the source really did disconnect — so check
-    /// `data_deleted` before telling anyone their data is gone: `false` means
-    /// the files are still present, and the accompanying `message` says so.
-    /// It is `null` for `keep`, where nothing was to be deleted. Only an
-    /// explicit `false` is a failure — a MISSING field means the server did
-    /// not report one, not that the delete failed, so do not treat absence as
-    /// bad news.
+    /// **On an ongoing source, `keep` releases every imported item in the
+    /// folder**, including items that belong to another connected folder, which
+    /// then stops tracking them.
     ///
-    /// **Capture that answer now — it is not retrievable afterwards.** The
-    /// action you chose is recorded server-side, but no API response exposes
-    /// it: `import source-details` and `list-sources` both omit the source's
-    /// properties. So this response is the only place the outcome of a delete
-    /// is visible, and running the command again cannot tell you what the
-    /// first run did.
+    /// **`delete` is refused when the folder holds anything this source did not
+    /// import.** Nothing is trashed; move that item out and try again. The
+    /// folder is checked once, before anything moves, so stop all other changes
+    /// to it first: a file added after the check can be trashed too.
+    ///
+    /// **The disconnect may still be running when this returns.** Up to 1000
+    /// files, an ongoing source is `disconnected` in the answer, and a refusal
+    /// is an error. A larger source answers `disconnecting`, and a one-time
+    /// import answers `stopping` or `disconnect_pending`: read
+    /// `import source-details` until it shows `disconnected`. If it stays at
+    /// `disconnect_pending`, `error_message` says why; fix that and disconnect
+    /// again. If it stays at `disconnecting`, send the same disconnect again.
+    /// On a one-time import whose finish was interrupted, the action
+    /// recorded earlier is used instead of the one you give, so read `action`
+    /// in the answer.
     ///
     /// **A disconnected source is PERMANENT — there is no resume.** It has no
     /// onward state: you cannot restart it, and reconnecting the provider
@@ -8482,11 +8591,10 @@ pub enum ImportCommands {
     /// Only once every page reads `completed` (plus any `canceled` you accept
     /// losing) should you **disconnect.**
     ///
-    /// Choosing between this and `import delete-source` on work-preservation
-    /// grounds is wrong in both directions: **neither runs the work.** The
-    /// contract treats "disconnected or deleted" identically and does not
-    /// publish when each marks its rows, so this help makes no claim about a
-    /// timing difference between them.
+    /// Neither this command nor `import delete-source` pushes queued edits.
+    /// **They differ in what happens to the files:** only this command releases
+    /// or trashes them. Deleting a source that was not disconnected leaves its
+    /// files marked as imported, and those of a `read_only` import stay locked.
     Disconnect {
         /// Source ID.
         source_id: String,
@@ -8995,7 +9103,7 @@ pub enum LockCommands {
         client_info: Option<String>,
         /// Write the returned lock token to this path (created 0600). When
         /// omitted the token is redacted from output and a warning is printed.
-        /// You need the token for `lock release --lock-token`.
+        /// `lock release --lock-token-file` reads the token back from it.
         #[arg(long)]
         lock_token_file: Option<std::path::PathBuf>,
     },
@@ -9020,9 +9128,16 @@ pub enum LockCommands {
         context_id: String,
         /// File node ID.
         node_id: String,
-        /// Lock token returned by the acquire command.
+        /// Lock token returned by the acquire command. Visible in `ps` and your
+        /// shell history: prefer --lock-token-file, or the
+        /// `FASTIO_LOCK_TOKEN` environment variable, which is read when both
+        /// are omitted.
+        #[arg(long, conflicts_with = "lock_token_file")]
+        lock_token: Option<String>,
+        /// Read the lock token from this file, as written by
+        /// `lock acquire --lock-token-file`.
         #[arg(long)]
-        lock_token: String,
+        lock_token_file: Option<std::path::PathBuf>,
     },
     /// Renew (heartbeat) an existing lock on a file.
     ///
@@ -9046,9 +9161,16 @@ pub enum LockCommands {
         context_id: String,
         /// File node ID.
         node_id: String,
-        /// Lock token returned by the acquire command.
+        /// Lock token returned by the acquire command. Visible in `ps` and your
+        /// shell history: prefer --lock-token-file, or the
+        /// `FASTIO_LOCK_TOKEN` environment variable, which is read when both
+        /// are omitted.
+        #[arg(long, conflicts_with = "lock_token_file")]
+        lock_token: Option<String>,
+        /// Read the lock token from this file, as written by
+        /// `lock acquire --lock-token-file`.
         #[arg(long)]
-        lock_token: String,
+        lock_token_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -9096,24 +9218,28 @@ impl fmt::Debug for LockCommands {
                 context_id,
                 node_id,
                 lock_token: _,
+                lock_token_file,
             } => f
                 .debug_struct("Release")
                 .field("context_type", context_type)
                 .field("context_id", context_id)
                 .field("node_id", node_id)
                 .field("lock_token", &format_args!("<redacted>"))
+                .field("lock_token_file", lock_token_file)
                 .finish(),
             Self::Heartbeat {
                 context_type,
                 context_id,
                 node_id,
                 lock_token: _,
+                lock_token_file,
             } => f
                 .debug_struct("Heartbeat")
                 .field("context_type", context_type)
                 .field("context_id", context_id)
                 .field("node_id", node_id)
                 .field("lock_token", &format_args!("<redacted>"))
+                .field("lock_token_file", lock_token_file)
                 .finish(),
         }
     }
@@ -10390,8 +10516,8 @@ mod ripley_alias_tests {
     fn files_commands_expose_share_exactly_where_the_platform_does() {
         use clap::CommandFactory as _;
 
-        // The published API docs list these under "Workspace-Only Features";
-        // `transfer` is additionally a fenced, known-broken item.
+        // `add-link` is workspace-only in the API; `transfer` is offered for
+        // workspaces only here.
         const WORKSPACE_ONLY: &[&str] = &["add-link", "transfer"];
 
         let cmd = Cli::command();
@@ -10427,12 +10553,16 @@ mod ripley_alias_tests {
     ///
     /// An id naming one invitation must never fall back to accepting EVERY
     /// pending invitation — that would join every workspace and share that had
-    /// invited you. Refusing the incomplete invocation is the safe direction:
-    /// the user gets an error, not a silent mass-join.
+    /// invited you. Naming an entity without an id is refused for the same
+    /// reason.
     #[test]
-    fn accepting_one_invitation_requires_naming_the_entity() {
+    fn accepting_one_invitation_needs_only_its_id() {
         Cli::try_parse_from(["fastio", "invitation", "accept", "123"])
-            .expect_err("an id without --entity-type/--entity-id must be REFUSED");
+            .expect("an id alone is enough");
+        Cli::try_parse_from(["fastio", "invitation", "decline", "123"])
+            .expect("an id alone is enough");
+        Cli::try_parse_from(["fastio", "invitation", "accept", "--entity-id", "456"])
+            .expect_err("an entity without an invitation id must not accept everything");
 
         let cli = Cli::try_parse_from([
             "fastio",
@@ -11720,6 +11850,23 @@ mod lock_org_debug_tests {
     }
 
     #[test]
+    fn a_lock_token_comes_from_one_flag() {
+        for command in [
+            &["files", "lock", "release", "--workspace", "w"][..],
+            &["lock", "release", "--context-id", "w"],
+            &["lock", "heartbeat", "--context-id", "w"],
+        ] {
+            let parse = |extra: &[&str]| {
+                Cli::try_parse_from([&["fastio"], command, &["n1"], extra].concat())
+            };
+            assert!(parse(&[]).is_ok(), "the environment may hold it");
+            assert!(parse(&["--lock-token-file", "f"]).is_ok());
+            assert!(parse(&["--lock-token", "t"]).is_ok());
+            assert!(parse(&["--lock-token", "t", "--lock-token-file", "f"]).is_err());
+        }
+    }
+
+    #[test]
     fn lock_release_and_heartbeat_debug_redact_token() {
         // Both the `lock release` and `lock heartbeat` variants carry the
         // capability lock_token and must redact it.
@@ -12576,8 +12723,7 @@ mod key_scope_flag_tests {
 
     /// Help text is where these rules are stated, and they are TWO DIFFERENT
     /// rules — a reader who conflates them either asks for a set the server
-    /// will reject, or clears a key's scopes expecting no access and gets full
-    /// access instead.
+    /// will reject, or sends empty scopes expecting them to mean something.
     #[test]
     fn scope_help_states_the_containment_and_restore_rules() {
         // Help wraps at whatever width the runner reports, so compare on
@@ -12591,10 +12737,11 @@ mod key_scope_flag_tests {
         }
 
         let update = long_help(&["fastio", "auth", "api-key", "update", "k1", "--help"]);
-        assert!(update.contains("RESTORING FULL ACCESS"), "{update}");
         assert!(
-            update.contains(r#"An empty string ("") or "null" clears"#),
-            "the restore trigger must be spelled out: {update}"
+            update.contains(
+                "An empty value is refused; to give the key access to the whole account, use --all"
+            ),
+            "the way to widen a key must be spelled out: {update}"
         );
         assert!(
             update.contains("the server REFUSES a set wider"),

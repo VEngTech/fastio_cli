@@ -2,17 +2,17 @@
 ///
 /// Handles downloading individual files, folders as ZIP, and batch downloads
 /// with progress bars.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::CommandContext;
 use fastio_cli::api;
 use fastio_cli::auth::token;
-use fastio_cli::client::ApiClient;
-use fastio_cli::output::OutputConfig;
+use fastio_cli::client::{ApiClient, ExistingFile, is_stdout_path};
+use fastio_cli::output::{OutputConfig, strip_terminal_hostile};
 
 /// Download subcommand variants.
 #[derive(Debug, Clone)]
@@ -128,7 +128,7 @@ fn resolve_auth(
 ) -> Result<String> {
     let resolved = token::resolve_token(flag_token, profile_name, config_dir)
         .context("failed to resolve token")?;
-    resolved.ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))
+    resolved.ok_or_else(|| anyhow::anyhow!(token::missing_credentials(profile_name)))
 }
 
 /// Format bytes as a human-readable string.
@@ -190,7 +190,11 @@ fn create_progress_bar(total: Option<u64>, output: &OutputConfig) -> ProgressBar
 ///
 /// Node details are only fetched in a `workspace` context (the only one with
 /// a details builder); in a `share` context the default `{node_id}{ext}` name
-/// is used unless the caller passes an explicit output path.
+/// is used unless the caller passes an explicit output path. A name taken from
+/// the node details gets `default_ext` when it does not already end in it.
+///
+/// Only an explicit output path may replace an existing file; a default name
+/// that is already taken is an error.
 async fn determine_output_path(
     client: &ApiClient,
     context_type: &str,
@@ -198,9 +202,11 @@ async fn determine_output_path(
     node_id: &str,
     user_path: Option<&str>,
     default_ext: &str,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, ExistingFile)> {
     if let Some(p) = user_path {
-        return Ok(PathBuf::from(p));
+        let path = PathBuf::from(p);
+        super::export::check_output_path(&path)?;
+        return Ok((path, ExistingFile::Replace));
     }
 
     // Get file details to determine name (workspace context only).
@@ -215,9 +221,48 @@ async fn determine_output_path(
     let filename = details
         .as_ref()
         .and_then(api::download::extract_filename)
-        .unwrap_or_else(|| format!("{node_id}{default_ext}"));
+        .map_or_else(
+            || api::download::sanitize_filename(&format!("{node_id}{default_ext}")),
+            |name| with_extension(name, default_ext),
+        );
 
-    Ok(PathBuf::from(filename))
+    let path = PathBuf::from(filename);
+    super::convert::check_new_output(&path)?;
+    Ok((path, ExistingFile::Keep))
+}
+
+/// `name` ending in `ext` (such as `.zip`), compared ignoring ASCII case.
+fn with_extension(name: String, ext: &str) -> String {
+    if name
+        .to_ascii_lowercase()
+        .ends_with(&ext.to_ascii_lowercase())
+    {
+        name
+    } else {
+        name + ext
+    }
+}
+
+/// Where a batch item is saved in `dir`: under `name`, or with the node ID
+/// added to the stem when that is taken. `None` when both are taken.
+fn batch_output_path(dir: &Path, name: &str, node_id: &str) -> Option<PathBuf> {
+    let as_path = Path::new(name);
+    let stem = as_path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = as_path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let with_id = api::download::sanitize_filename(&format!("{stem}-{node_id}{ext}"));
+    [name.to_owned(), with_id]
+        .into_iter()
+        .map(|candidate| dir.join(candidate))
+        .find(|path| {
+            // Asking the file system also catches names that differ only in case.
+            matches!(
+                std::fs::symlink_metadata(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        })
 }
 
 /// Download a single file.
@@ -233,7 +278,7 @@ async fn download_file(
     let client = ctx.build_client()?;
 
     // Determine output path
-    let output_path =
+    let (output_path, existing) =
         determine_output_path(&client, context_type, context_id, node_id, user_output, "").await?;
 
     if !ctx.output.quiet {
@@ -256,7 +301,7 @@ async fn download_file(
         node_id,
         &download_token,
         version,
-    );
+    )?;
 
     // Stream download with progress
     let pb = create_progress_bar(None, ctx.output);
@@ -265,6 +310,7 @@ async fn download_file(
         &download_url,
         &output_path,
         None, // Token is in the URL
+        existing,
         |downloaded, total| {
             if let Some(t) = total {
                 pb.set_length(t);
@@ -284,7 +330,17 @@ async fn download_file(
         "size": total_bytes,
         "size_human": format_bytes(total_bytes),
     });
-    ctx.output.render(&value)?;
+    render_saved(ctx, &output_path, &value)
+}
+
+/// Render the record of a file saved to `path`. When the file itself went to
+/// standard output, nothing may follow it there.
+pub(super) fn render_saved(ctx: &CommandContext<'_>, path: &Path, record: &Value) -> Result<()> {
+    if is_stdout_path(path) {
+        super::note(ctx, "Download complete");
+        return Ok(());
+    }
+    ctx.output.render(record)?;
     Ok(())
 }
 
@@ -302,7 +358,7 @@ async fn download_folder(
         .context("failed to create API client")?;
 
     // Determine output path
-    let output_path = determine_output_path(
+    let (output_path, existing) = determine_output_path(
         &client,
         context_type,
         context_id,
@@ -316,15 +372,16 @@ async fn download_folder(
         eprintln!("Downloading folder as ZIP to: {}", output_path.display());
     }
 
-    let zip_url = api::download::get_zip_url_ctx(ctx.api_base, context_type, context_id, node_id);
+    let zip_url = api::download::get_zip_url_ctx(ctx.api_base, context_type, context_id, node_id)?;
 
     // Stream download with progress (ZIP requires auth header)
     let pb = create_progress_bar(None, ctx.output);
 
-    let total_bytes = api::download::download_file(
+    let archive = api::download::download_zip(
         &zip_url,
         &output_path,
         Some(&token_str),
+        existing,
         |downloaded, total| {
             if let Some(t) = total {
                 pb.set_length(t);
@@ -337,15 +394,29 @@ async fn download_folder(
 
     pb.finish_with_message("Download complete");
 
-    let value = json!({
+    let mut value = json!({
         "status": "downloaded",
         "node_id": node_id,
         "output": output_path.display().to_string(),
-        "size": total_bytes,
-        "size_human": format_bytes(total_bytes),
+        "size": archive.bytes,
+        "size_human": format_bytes(archive.bytes),
         "format": "zip",
     });
+    if archive.marked_incomplete {
+        let message = format!(
+            "some items were left out of this archive; see {} inside it",
+            api::download::ZIP_INCOMPLETE_MARKER
+        );
+        super::note(ctx, &format!("warning: {message}"));
+        value["status"] = json!("incomplete");
+        value["message"] = json!(message);
+    }
     ctx.output.render(&value)?;
+    anyhow::ensure!(
+        !archive.marked_incomplete,
+        "the folder download is incomplete; the archive was saved to {}",
+        output_path.display()
+    );
     Ok(())
 }
 
@@ -374,90 +445,105 @@ async fn download_batch(
             eprintln!("Downloading {node_id}...");
         }
 
-        // Get filename
-        let details = api::download::get_node_details_for_download(&client, workspace, node_id)
-            .await
-            .ok();
-        let filename = details
-            .as_ref()
-            .and_then(api::download::extract_filename)
-            .unwrap_or_else(|| node_id.clone());
-
-        let output_path = dir.join(&filename);
-
-        // Get download token
-        let token_resp = match api::download::get_download_url(&client, workspace, node_id).await {
-            Ok(resp) => resp,
-            Err(e) => {
-                if !ctx.output.quiet {
-                    eprintln!("  Failed to get download URL for {node_id}: {e}");
-                }
-                results.push(json!({
-                    "node_id": node_id,
-                    "status": "failed",
-                    "error": e.to_string(),
-                }));
-                continue;
-            }
-        };
-
-        let Some(download_token) = api::download::extract_download_token(&token_resp) else {
-            if !ctx.output.quiet {
-                eprintln!("  Empty download token for {node_id}");
-            }
-            results.push(json!({
+        match download_batch_item(ctx, &client, workspace, node_id, &dir).await {
+            Ok((output_path, total_bytes)) => results.push(json!({
                 "node_id": node_id,
-                "status": "failed",
-                "error": "empty download token",
-            }));
-            continue;
-        };
-
-        let download_url =
-            api::download::build_download_url(ctx.api_base, workspace, node_id, &download_token);
-
-        let pb = create_progress_bar(None, ctx.output);
-
-        match api::download::download_file(
-            &download_url,
-            &output_path,
-            None,
-            |downloaded, total| {
-                if let Some(t) = total {
-                    pb.set_length(t);
-                }
-                pb.set_position(downloaded);
-            },
-        )
-        .await
-        {
-            Ok(total_bytes) => {
-                pb.finish_with_message("done");
-                results.push(json!({
-                    "node_id": node_id,
-                    "status": "downloaded",
-                    "output": output_path.display().to_string(),
-                    "size": total_bytes,
-                    "size_human": format_bytes(total_bytes),
-                }));
-            }
+                "status": "downloaded",
+                "output": output_path.display().to_string(),
+                "size": total_bytes,
+                "size_human": format_bytes(total_bytes),
+            })),
             Err(e) => {
-                pb.finish_with_message("failed");
+                let error = format!("{e:#}");
                 if !ctx.output.quiet {
-                    eprintln!("  Download failed for {node_id}: {e}");
+                    let line = format!("  Failed to download {node_id}: {error}");
+                    eprintln!("{}", strip_terminal_hostile(&line));
                 }
                 results.push(json!({
                     "node_id": node_id,
                     "status": "failed",
-                    "error": e.to_string(),
+                    "error": error,
                 }));
             }
         }
     }
 
+    let failed = results.iter().filter(|r| r["status"] == "failed").count();
+    let total = results.len();
     let value = json!({
         "downloads": results,
     });
     ctx.output.render(&value)?;
+    anyhow::ensure!(failed == 0, "{failed} of {total} download(s) failed");
     Ok(())
+}
+
+/// Download one file of a batch into `dir`, never replacing an existing file.
+/// Returns where it was saved and its size.
+async fn download_batch_item(
+    ctx: &CommandContext<'_>,
+    client: &ApiClient,
+    workspace: &str,
+    node_id: &str,
+    dir: &Path,
+) -> Result<(PathBuf, u64)> {
+    let filename = api::download::get_node_details_for_download(client, workspace, node_id)
+        .await
+        .ok()
+        .as_ref()
+        .and_then(api::download::extract_filename)
+        .unwrap_or_else(|| api::download::sanitize_filename(node_id));
+    let output_path = batch_output_path(dir, &filename, node_id).with_context(|| {
+        format!("{filename} already exists, both with and without the node ID added")
+    })?;
+
+    let token_resp = api::download::get_download_url(client, workspace, node_id)
+        .await
+        .context("failed to get download URL")?;
+    let download_token =
+        api::download::extract_download_token(&token_resp).context("empty download token")?;
+    let download_url =
+        api::download::build_download_url(ctx.api_base, workspace, node_id, &download_token)?;
+
+    let pb = create_progress_bar(None, ctx.output);
+    let downloaded = api::download::download_file(
+        &download_url,
+        &output_path,
+        None,
+        ExistingFile::Keep,
+        |downloaded, total| {
+            if let Some(t) = total {
+                pb.set_length(t);
+            }
+            pb.set_position(downloaded);
+        },
+    )
+    .await;
+    pb.finish_with_message(if downloaded.is_ok() { "done" } else { "failed" });
+    Ok((output_path, downloaded?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_extension_is_added_once() {
+        assert_eq!(with_extension("Photos".to_owned(), ".zip"), "Photos.zip");
+        assert_eq!(with_extension("Old.ZIP".to_owned(), ".zip"), "Old.ZIP");
+        assert_eq!(with_extension("a.txt".to_owned(), ""), "a.txt");
+    }
+
+    #[test]
+    fn batch_names_never_reuse_a_taken_path() {
+        let dir = std::env::temp_dir().join(format!("fastio-batch-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let target = |id: &str| batch_output_path(&dir, "a.txt", id);
+        assert_eq!(target("n1"), Some(dir.join("a.txt")));
+        std::fs::write(dir.join("a.txt"), b"1").expect("write");
+        assert_eq!(target("n2"), Some(dir.join("a-n2.txt")));
+        std::fs::write(dir.join("a-n2.txt"), b"2").expect("write");
+        assert_eq!(target("n2"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -19,7 +19,8 @@ pub async fn execute(command: DashboardCommands, ctx: &CommandContext<'_>) -> Re
             workspace,
             limit,
             offset,
-        } => get(ctx, &workspace, limit, offset).await,
+            no_refresh,
+        } => get(ctx, &workspace, limit, offset, no_refresh).await,
         DashboardCommands::Dismiss {
             card_key,
             workspace,
@@ -38,11 +39,18 @@ async fn get(
     workspace: &str,
     limit: Option<u32>,
     offset: Option<u32>,
+    no_refresh: bool,
 ) -> Result<()> {
     let client = ctx.build_client()?;
-    let value = api::dashboard::get_dashboard(&client, workspace, limit, offset)
-        .await
-        .context("failed to get dashboard")?;
+    let value = api::dashboard::get_dashboard(
+        &client,
+        workspace,
+        limit,
+        offset,
+        no_refresh.then_some(false),
+    )
+    .await
+    .context("failed to get dashboard")?;
     ctx.output.render(&value)?;
     Ok(())
 }

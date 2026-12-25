@@ -24,7 +24,36 @@ const PLATFORM_MAP = {
   "linux-arm64": "fastio-linux-arm64",
   "linux-x64": "fastio-linux-x64",
   "win32-x64": "fastio-windows-x64.exe",
+  // Windows on ARM runs x64 programs under emulation.
+  "win32-arm64": "fastio-windows-x64.exe",
 };
+
+/**
+ * Whether this system uses the musl C library instead of glibc. Node reports
+ * the glibc version it runs on; without a report, look for musl's loader.
+ */
+function isMusl(
+  platform = os.platform(),
+  getReport = () => process.report.getReport(),
+  listLib = () => fs.readdirSync("/lib")
+) {
+  if (platform !== "linux") {
+    return false;
+  }
+  try {
+    const { header } = getReport();
+    if (header) {
+      return !header.glibcVersionRuntime;
+    }
+  } catch (_) {
+    // No report from this version of Node.
+  }
+  try {
+    return listLib().some((name) => name.startsWith("ld-musl-"));
+  } catch (_) {
+    return false;
+  }
+}
 
 function getPlatformKey() {
   const platform = os.platform();
@@ -38,6 +67,12 @@ function getBinaryName() {
   if (!name) {
     console.error(`Unsupported platform: ${key}`);
     console.error(`Supported: ${Object.keys(PLATFORM_MAP).join(", ")}`);
+    process.exit(1);
+  }
+  if (isMusl()) {
+    console.error("fastio needs glibc, but this system uses musl (as Alpine Linux does).");
+    console.error("Use a glibc-based system or image, such as Debian or Ubuntu, or build from source:");
+    console.error(`  https://github.com/${REPO}`);
     process.exit(1);
   }
   return name;
@@ -230,6 +265,8 @@ if (require.main === module) {
 
 module.exports = {
   MAX_REDIRECTS,
+  PLATFORM_MAP,
+  isMusl,
   parseChecksums,
   expectedHashFor,
   sha256Hex,

@@ -41,6 +41,14 @@ pub async fn list_members(
     }
 }
 
+/// Build the form body for [`add_member`]. An omitted role keeps the role of
+/// someone who is already a member; a new member gets the server default.
+fn add_member_form(role: Option<&str>) -> HashMap<String, String> {
+    role.map(|r| ("permissions".to_owned(), r.to_owned()))
+        .into_iter()
+        .collect()
+}
+
 /// Add a member to a workspace or share.
 ///
 /// `POST /{entity_type}/{entity_id}/members/{email_or_user_id}/`
@@ -51,18 +59,16 @@ pub async fn add_member(
     email_or_user_id: &str,
     role: Option<&str>,
 ) -> Result<Value, CliError> {
-    let mut form = HashMap::new();
-    form.insert(
-        "permissions".to_owned(),
-        role.unwrap_or("member").to_owned(),
-    );
+    let form = add_member_form(role);
     let path = format!(
         "/{}/{}/members/{}/",
         urlencoding::encode(entity_type),
         urlencoding::encode(entity_id),
         urlencoding::encode(email_or_user_id),
     );
-    client.post(&path, &form).await
+    client
+        .post_no_replay(&path, &form, "Check the member and invitation lists before you retry: a repeated invitation is emailed again.")
+        .await
 }
 
 /// The access fields an update, a removal or a leave reports: the person's
@@ -394,7 +400,7 @@ fn join_invitation_path(
 ///
 /// This is the **invitation-key** route — the one an emailed invite link
 /// carries. It is distinct from `fastio invitation accept|decline`, which works
-/// off an invitation *id* on the `/user/invitations/` surface.
+/// off an invitation *id* through `/user/invitation/{id}/accept|decline/`.
 pub async fn join_invitation(
     client: &ApiClient,
     entity_type: &str,
@@ -413,6 +419,17 @@ mod tests {
         join_invitation_path, member_update_path, remaining_access_note,
     };
     use serde_json::{Map, json};
+
+    #[test]
+    fn add_member_form_sends_a_role_only_when_given() {
+        assert!(super::add_member_form(None).is_empty());
+        assert_eq!(
+            super::add_member_form(Some("view"))
+                .get("permissions")
+                .map(String::as_str),
+            Some("view")
+        );
+    }
 
     #[test]
     fn remaining_access_names_the_level_and_every_role() {

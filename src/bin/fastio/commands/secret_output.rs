@@ -36,6 +36,7 @@ use anyhow::{Context, Result};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value};
 
+use super::fileshare::password_from;
 use fastio_cli::error::CliError;
 use fastio_cli::output::{OutputConfig, OutputFormat, csv_output, table};
 
@@ -84,7 +85,7 @@ pub(crate) fn refuse_secret_suppressing_output(
 pub(crate) fn mint_outcome_unknown(err: &CliError) -> bool {
     match err {
         CliError::Http(e) if e.is_builder() || e.is_connect() => false,
-        CliError::Http(_) | CliError::Parse(_) => true,
+        CliError::Http(_) | CliError::Parse(_) | CliError::OutcomeUnknown { .. } => true,
         CliError::Api(api) => {
             api.http_status >= 500
                 || ((200..300).contains(&api.http_status)
@@ -476,11 +477,41 @@ pub fn capture_or_redact_lock_token(
         eprintln!(
             "WARNING: the lock token is REDACTED from stdout to avoid leaking it into logs. \
              Re-run with --lock-token-file <path> to capture it (written 0600); you need it for \
-             `lock release --lock-token`."
+             `lock release --lock-token-file`."
         );
     }
     redact_secret_field(value, "lock_token", "--lock-token-file");
     Ok(())
+}
+
+/// Environment variable read for a lock token that is not given on the command
+/// line.
+const LOCK_TOKEN_ENV: &str = "FASTIO_LOCK_TOKEN";
+
+/// The lock token to send: `flag`, else the content of `file`, else
+/// `FASTIO_LOCK_TOKEN`.
+///
+/// # Errors
+/// When there is no token, or the file cannot be read.
+pub(crate) fn resolve_lock_token(flag: Option<&str>, file: Option<&Path>) -> Result<SecretString> {
+    let token = match (flag, file) {
+        (None, Some(path)) => Some(SecretString::from(
+            std::fs::read_to_string(path)
+                .with_context(|| {
+                    format!("failed to read the lock token from '{}'", path.display())
+                })?
+                .trim(),
+        )),
+        _ => password_from(flag, LOCK_TOKEN_ENV),
+    };
+    token
+        .filter(|token| !token.expose_secret().is_empty())
+        .with_context(|| {
+            format!(
+                "a lock token is required: pass --lock-token-file <path>, set {LOCK_TOKEN_ENV}, \
+                 or pass --lock-token"
+            )
+        })
 }
 
 pub fn redact_secret_field(value: &mut Value, key: &str, capture_flag: &str) {

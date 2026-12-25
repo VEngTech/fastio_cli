@@ -188,6 +188,19 @@ pub enum CliError {
         /// [`HINT_VERSION_CONFLICT`].
         current_version: String,
     },
+
+    /// A request whose effect must not be repeated failed after it may have
+    /// reached the server, so whether it was applied is unknown.
+    ///
+    /// The original failure is a plain field, not a `source()`, so it renders
+    /// once.
+    #[error("the outcome is unknown: the request may have been applied ({cause})")]
+    OutcomeUnknown {
+        /// The failure that hid the outcome.
+        cause: Box<CliError>,
+        /// What to check before repeating the request.
+        check: &'static str,
+    },
 }
 
 impl CliError {
@@ -195,7 +208,9 @@ impl CliError {
     #[must_use]
     pub fn suggestion(&self) -> Option<&'static str> {
         match self {
-            Self::Auth(_) => Some("Run `fastio auth login` to sign in."),
+            Self::Auth(_) => Some(
+                "Run `fastio auth login` to sign in (add `--profile <name>` for a named profile).",
+            ),
             Self::Config(_) => {
                 Some("Run `fastio configure init` to set up a profile, or check your config file.")
             }
@@ -211,6 +226,7 @@ impl CliError {
             Self::FeatureDisabled { hint, .. } => Some(hint),
             Self::InvalidHeaderValue { .. } => Some(HINT_INVALID_HEADER_VALUE),
             Self::VersionConflict { .. } => Some(HINT_VERSION_CONFLICT),
+            Self::OutcomeUnknown { check, .. } => Some(check),
             Self::Http(_) => {
                 Some("Check your network connection and verify the API base URL is correct.")
             }
@@ -220,7 +236,8 @@ impl CliError {
 
     /// Format the error for display on stderr with colors.
     pub fn render_stderr(&self) {
-        eprintln!("{} {self}", "error:".red().bold());
+        let headline = crate::output::strip_terminal_hostile(&self.to_string());
+        eprintln!("{} {headline}", "error:".red().bold());
         if let Some(hint) = self.suggestion() {
             eprintln!("{} {hint}", "hint:".yellow().bold());
         }
@@ -667,6 +684,22 @@ pub const HINT_ATTACHMENT_PROMOTE_DESTINATION: &str = "The destination folder ca
      that it exists, is a folder, is not in the trash, and accepts new files. Use `--parent root` \
      for the workspace root.";
 
+/// Shares — `password_would_be_removed`: the change needs registered users, and
+/// a share limited to them cannot keep a password. Nothing was changed.
+pub const HINT_SHARE_PASSWORD_KEPT: &str = "Nothing was changed: this setting would remove the share's \
+     password. Leave the setting as it is to keep the password, or pass `--access-options` with a \
+     restricted value to give the password up.";
+
+/// Refusal by an organization's AI access policy.
+const HINT_AI_POLICY: &str = "The organization's AI access policy does not allow this. Ask an organization admin to review \
+     it.";
+
+/// Share storage — `folder_contains_others_items`: a guest who may delete only
+/// their own items tried to delete a folder that holds someone else's.
+pub const HINT_FOLDER_HOLDS_OTHERS_ITEMS: &str = "Nothing was deleted, and signing in again will not \
+     help: the folder holds items other people added. Delete your own items one by one, or ask \
+     someone who manages the share to delete the folder.";
+
 /// Map a server `reason` to its recovery hint.
 ///
 /// The single place that knows the reason vocabulary. Unknown reasons return
@@ -707,6 +740,9 @@ fn reason_hint(reason: &str, http_status: u16) -> Option<&'static str> {
         // Member removals and leaves; every other role refusal is mapped in
         // `api::role`, by the commands that can receive it.
         ("role_access_only", _) => Some(HINT_ROLE_ACCESS_ONLY),
+        ("password_would_be_removed", _) => Some(HINT_SHARE_PASSWORD_KEPT),
+        ("ai_policy_denied" | "ai_policy_workspace_not_allowed", 403) => Some(HINT_AI_POLICY),
+        ("folder_contains_others_items", _) => Some(HINT_FOLDER_HOLDS_OTHERS_ITEMS),
         ("comment_not_root", _) => Some(HINT_COMMENT_NOT_ROOT),
         ("comment_is_suggestion", _) => Some(HINT_COMMENT_IS_SUGGESTION),
         ("state_version_conflict", 409) => Some(HINT_COMMENT_STATE_VERSION),
@@ -2243,6 +2279,20 @@ mod tests {
 
     fn api_err(code: u32, http_status: u16) -> ApiError {
         ApiError::new(code, None, "boom".to_owned(), http_status)
+    }
+
+    #[test]
+    fn a_refusal_to_drop_a_share_password_explains_the_choice() {
+        let err = ApiError::new(1, None, "refused".to_owned(), 406)
+            .with_details(json!({"params": {"reason": "password_would_be_removed"}}));
+        assert_eq!(err.suggestion(), Some(HINT_SHARE_PASSWORD_KEPT));
+    }
+
+    #[test]
+    fn a_refused_folder_delete_does_not_suggest_signing_in() {
+        let err = ApiError::new(148_401, None, "refused".to_owned(), 401)
+            .with_details(json!({"params": {"reason": "folder_contains_others_items"}}));
+        assert_eq!(err.suggestion(), Some(HINT_FOLDER_HOLDS_OTHERS_ITEMS));
     }
 
     #[test]

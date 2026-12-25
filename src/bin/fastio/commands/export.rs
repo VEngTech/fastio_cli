@@ -14,9 +14,10 @@ use colored::Colorize;
 use serde_json::Value;
 
 use super::CommandContext;
+use super::download::render_saved;
 use crate::cli::{ExportArgs, ExportCommands};
 use fastio_cli::api::export::{self as api_export, ExportDestination, ExportState, PollOutcome};
-use fastio_cli::client::ApiClient;
+use fastio_cli::client::{ApiClient, is_stdout_path};
 use fastio_cli::output::OutputFormat;
 
 /// Most report entries named on the one-line stderr summary, per list.
@@ -225,14 +226,19 @@ async fn finish_succeeded(
         );
         obj.insert("bytes".to_owned(), Value::from(bytes));
     }
+    if is_stdout_path(path) {
+        print_report(ctx, &record);
+        return render_saved(ctx, path, &record);
+    }
     render_record(ctx, record)
 }
 
 /// Refuse an `--output` that cannot be written before any request is made:
-/// a directory, or a path whose parent directory does not exist.
+/// a directory, a path that ends in a separator, or one whose parent directory
+/// does not exist.
 pub(super) fn check_output_path(path: &Path) -> Result<()> {
     anyhow::ensure!(
-        !path.is_dir(),
+        !path.is_dir() && !ends_in_separator(path),
         "--output must be a file path, not a directory: {}",
         path.display()
     );
@@ -246,6 +252,11 @@ pub(super) fn check_output_path(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether `path` is written as a directory, such as `./downloads/`.
+fn ends_in_separator(path: &Path) -> bool {
+    path.to_string_lossy().ends_with(std::path::is_separator)
 }
 
 /// Render an export record. For table and csv, the `report` moves to one

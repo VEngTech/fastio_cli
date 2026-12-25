@@ -173,10 +173,15 @@ async fn list_without_filters_is_unchanged() {
         seen[0].0,
         format!("GET /comments/workspace/{WORKSPACE}/{NODE_RAW}/")
     );
+    let (path, query) = seen[1].0.split_once('?').expect("a query");
     assert_eq!(
-        seen[1].0,
-        format!("GET /comments/workspace/{WORKSPACE}/{NODE_RAW}/?limit=10")
+        path,
+        format!("GET /comments/workspace/{WORKSPACE}/{NODE_RAW}/")
     );
+    // A limited page asks for the total, which shows whether more follow.
+    let mut query: Vec<&str> = query.split('&').collect();
+    query.sort_unstable();
+    assert_eq!(query, ["include_total=true", "limit=10"]);
     assert_eq!(seen[2].0, format!("GET /comments/workspace/{WORKSPACE}/"));
 }
 

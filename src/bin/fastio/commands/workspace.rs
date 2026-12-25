@@ -97,11 +97,6 @@ pub enum WorkspaceCommand {
         /// `search_in` / `name_match` / `case_sensitive` (files bucket only).
         modes: api::types::SearchModeParams,
     },
-    /// Get workspace limits.
-    Limits {
-        /// Workspace ID.
-        workspace_id: String,
-    },
 }
 
 /// Execute a workspace subcommand.
@@ -178,7 +173,6 @@ pub async fn execute(command: &WorkspaceCommand, ctx: &CommandContext<'_>) -> Re
             offset,
             modes,
         } => search(ctx, workspace_id, query, *limit, *offset, modes.clone()).await,
-        WorkspaceCommand::Limits { workspace_id } => limits(ctx, workspace_id).await,
     }
 }
 
@@ -397,16 +391,6 @@ async fn search(
         .await
         .context("failed to search workspace")?;
     ctx.warn_if_content_search_unavailable(&value);
-    ctx.output.render(&value)?;
-    Ok(())
-}
-
-/// Get workspace limits.
-async fn limits(ctx: &CommandContext<'_>, workspace_id: &str) -> Result<()> {
-    let client = ctx.build_client()?;
-    let value = api::workspace::get_workspace_limits(&client, workspace_id)
-        .await
-        .context("failed to get workspace limits")?;
     ctx.output.render(&value)?;
     Ok(())
 }

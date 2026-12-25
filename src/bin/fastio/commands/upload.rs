@@ -2,7 +2,8 @@
 ///
 /// Handles chunked file uploads with progress bars, text file upload,
 /// and URL imports.
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -11,9 +12,19 @@ use serde_json::{Value, json};
 
 use super::CommandContext;
 use fastio_cli::api;
+use fastio_cli::api::upload::response_id;
 use fastio_cli::api::upload_integrity::{ChunkIntegrity, SequentialChunkCrc32c};
 use fastio_cli::auth::token;
 use fastio_cli::client::ApiClient;
+use fastio_cli::error::CliError;
+use fastio_cli::output::strip_terminal_hostile;
+
+pub(super) mod session;
+
+use session::{
+    SendFailure, SessionKind, UploadClient, WaitError, WaitPolicy, is_unauthorized, last_answer,
+    session_field, session_status, status_hint, still_processing,
+};
 
 /// Fallback chunk size when the plan's limits cannot be read: 4 MB.
 ///
@@ -27,9 +38,9 @@ const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
 /// The chunking parameters resolved from `GET /upload/limits/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChunkPlan {
+pub(super) struct ChunkPlan {
     /// Bytes per chunk for this upload.
-    chunk_size: usize,
+    pub(super) chunk_size: usize,
 }
 
 /// Choose a chunk size that fits BOTH the plan's per-chunk cap and its chunk
@@ -38,17 +49,21 @@ struct ChunkPlan {
 /// Sizing rules, in order:
 /// 1. A file larger than `limits.size` is rejected **before** a session exists,
 ///    rather than after uploading most of it.
-/// 2. Otherwise start from the current 4 MB — small files keep today's memory
-///    profile and today's retry granularity.
+/// 2. Otherwise start from `preferred` bytes per chunk, which sets the memory
+///    use and the retry granularity of small files.
 /// 3. Grow only as far as the chunk COUNT demands (`ceil(size / limits.chunks)`),
 ///    never past `limits.chunk_size`.
 /// 4. If even the maximum chunk size cannot cover the file within the chunk
 ///    count, say so now instead of failing mid-flight.
 ///
-/// A missing or unparseable field falls back to today's behaviour: this must
+/// A missing or unparseable field falls back to `preferred`: this must
 /// never make an upload that used to work start failing because a limits lookup
 /// returned something unexpected.
-fn plan_chunks(limits: Option<&Value>, file_size: u64) -> Result<ChunkPlan> {
+pub(super) fn plan_chunks(
+    limits: Option<&Value>,
+    file_size: u64,
+    preferred: usize,
+) -> Result<ChunkPlan> {
     let read_u64 = |key: &str| -> Option<u64> {
         limits?
             .get("limits")
@@ -71,9 +86,9 @@ fn plan_chunks(limits: Option<&Value>, file_size: u64) -> Result<ChunkPlan> {
 
     let cap = read_u64("chunk_size")
         .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(DEFAULT_CHUNK_SIZE)
+        .unwrap_or(preferred)
         .max(1);
-    let mut chunk_size = DEFAULT_CHUNK_SIZE.min(cap);
+    let mut chunk_size = preferred.min(cap);
 
     if let Some(max_chunks) = read_u64("chunks") {
         let needed = file_size.div_ceil(max_chunks);
@@ -119,7 +134,7 @@ async fn resolve_chunk_plan(
     )
     .await
     .ok();
-    plan_chunks(limits.as_ref(), file_size)
+    plan_chunks(limits.as_ref(), file_size, DEFAULT_CHUNK_SIZE)
 }
 
 /// Upload subcommand variants.
@@ -750,7 +765,7 @@ fn resolve_auth(
 ) -> Result<String> {
     let resolved = token::resolve_token(flag_token, profile_name, config_dir)
         .context("failed to resolve token")?;
-    resolved.ok_or_else(|| anyhow::anyhow!("authentication required. Run: fastio auth login"))
+    resolved.ok_or_else(|| anyhow::anyhow!(token::missing_credentials(profile_name)))
 }
 
 /// Format bytes as a human-readable string.
@@ -818,14 +833,13 @@ pub(super) fn check_read_against_declared(
 
 /// Upload file chunks from a file handle, reporting progress.
 async fn send_chunks(
+    client: &mut UploadClient<'_>,
     file_handle: &mut std::fs::File,
     file_size: u64,
-    token_str: &str,
-    api_base: &str,
     upload_id: &str,
     pb: &ProgressBar,
     plan: ChunkPlan,
-) -> Result<()> {
+) -> Result<(), SendFailure> {
     use std::io::Read;
 
     let chunk_size = plan.chunk_size;
@@ -869,18 +883,21 @@ async fn send_chunks(
             .ok_or_else(|| anyhow::anyhow!("too many chunks"))?;
 
         let integrity = integrity_state.next_chunk(&buf);
-        api::upload::upload_chunk(
-            token_str,
-            api_base,
-            upload_id,
-            chunk_number,
-            buf,
-            &integrity,
-        )
-        .await
-        .with_context(|| format!("failed to upload chunk {chunk_number}/{total_chunks}"))?;
-
         bytes_uploaded = bytes_uploaded.saturating_add(total_read as u64);
+        client
+            .send_chunk(
+                SessionKind::Storage,
+                upload_id,
+                chunk_number,
+                buf,
+                &integrity,
+            )
+            .await
+            .with_context(|| format!("failed to upload chunk {chunk_number}/{total_chunks}"))
+            .map_err(|error| SendFailure {
+                error,
+                may_have_finished: bytes_uploaded == file_size,
+            })?;
         pb.set_position(std::cmp::min(bytes_uploaded, file_size));
     }
 
@@ -888,51 +905,112 @@ async fn send_chunks(
     Ok(())
 }
 
-/// Poll upload status until completion or failure.
-async fn poll_upload_completion(
-    client: &ApiClient,
+/// Send a file to an existing session and have the server assemble it.
+///
+/// Returns the session's details when they had to be read on the way, for
+/// [`wait_until_stored`].
+async fn send_file(
+    client: &mut UploadClient<'_>,
+    file_handle: &mut std::fs::File,
+    file_size: u64,
     upload_id: &str,
-    max_attempts: u32,
-) -> Result<String> {
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let status_resp = api::upload::get_upload_status(client, upload_id)
+    pb: &ProgressBar,
+    plan: ChunkPlan,
+) -> Result<Option<Value>> {
+    if let Err(failure) = send_chunks(client, file_handle, file_size, upload_id, pb, plan).await {
+        return client
+            .settle_failed_send(SessionKind::Storage, upload_id, failure)
             .await
-            .context("failed to get upload status")?;
-
-        let status_str = status_resp
-            .get("session")
-            .and_then(|s| s.get("status"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
-        match status_str {
-            "stored" | "complete" => return Ok(status_str.to_owned()),
-            "assembly_failed" | "store_failed" => {
-                // A whole-file CRC-32C mismatch is terminal: nothing was stored.
-                if let Some(integrity) =
-                    api::upload_integrity::session_integrity_failure(&status_resp)
-                {
-                    anyhow::bail!("upload failed ({status_str}): {integrity}");
-                }
-                let msg = status_resp
-                    .get("session")
-                    .and_then(|s| s.get("status_message"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown error");
-                anyhow::bail!("upload failed ({status_str}): {msg}");
-            }
-            _ => {
-                if attempts >= max_attempts {
-                    anyhow::bail!(
-                        "upload timed out after {max_attempts} attempts (status: {status_str})"
-                    );
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
-        }
+            .map(Some);
     }
+    complete_session(client, upload_id).await
+}
+
+/// Have the server assemble a fully sent session (see
+/// [`UploadClient::complete`]).
+async fn complete_session(client: &mut UploadClient<'_>, upload_id: &str) -> Result<Option<Value>> {
+    client
+        .complete(SessionKind::Storage, upload_id)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to complete upload {upload_id}. {}",
+                status_hint(upload_id)
+            )
+        })
+}
+
+/// A finished upload.
+#[derive(Debug)]
+struct StoredUpload {
+    /// `stored` or `complete`.
+    status: String,
+    /// The new file's node id, when the server reported it.
+    node_id: Option<String>,
+}
+
+/// Read a session with a terminal status: stored, or an error saying why not.
+fn terminal_outcome(details: &Value) -> Result<StoredUpload> {
+    let status = session_status(details);
+    if matches!(status, "stored" | "complete") {
+        return Ok(StoredUpload {
+            status: status.to_owned(),
+            node_id: session_field(details, "new_file_id")
+                .filter(|id| !id.trim().is_empty())
+                .map(ToOwned::to_owned),
+        });
+    }
+    // A whole-file CRC-32C mismatch is terminal: nothing was stored.
+    if let Some(integrity) = api::upload_integrity::session_integrity_failure(details) {
+        anyhow::bail!("upload failed ({status}): {integrity}");
+    }
+    let msg = session_field(details, "status_message").unwrap_or("unknown error");
+    anyhow::bail!("upload failed ({status}): {msg}");
+}
+
+/// Wait until a sent upload is stored; any other outcome is an error. `seen` is
+/// as for [`UploadClient::wait_terminal`].
+async fn wait_until_stored(
+    client: &mut UploadClient<'_>,
+    upload_id: &str,
+    policy: WaitPolicy,
+    seen: Option<Value>,
+) -> Result<StoredUpload> {
+    match client
+        .wait_terminal(SessionKind::Storage, upload_id, policy, seen)
+        .await
+    {
+        Ok(details) => terminal_outcome(&details),
+        Err(WaitError::Unfinished(open)) => {
+            anyhow::bail!("upload {}", still_processing(upload_id, &open))
+        }
+        Err(WaitError::Read(e)) => Err(status_read_error(upload_id, e)),
+    }
+}
+
+/// The error for a sent upload whose status the server refuses to report.
+fn status_read_error(upload_id: &str, cause: CliError) -> anyhow::Error {
+    anyhow::Error::from(cause).context(format!(
+        "failed to get the status of upload {upload_id}. {}",
+        status_hint(upload_id)
+    ))
+}
+
+/// The node id of a single-call upload. When the response does not carry it,
+/// the upload it names is followed until it is stored.
+async fn single_call_node(
+    client: &mut UploadClient<'_>,
+    response: &Value,
+    size: u64,
+) -> Result<Option<String>> {
+    if let Some(node_id) = response_id(response, "new_file_id") {
+        return Ok(Some(node_id.to_owned()));
+    }
+    let upload_id = response_id(response, "id")
+        .ok_or_else(|| anyhow::anyhow!("the upload did not return a session ID"))?;
+    let policy = client.wait_policy(size);
+    let stored = wait_until_stored(client, upload_id, policy, None).await?;
+    Ok(stored.node_id)
 }
 
 /// Build one batch manifest item from a file's bytes, attaching the entry
@@ -958,7 +1036,7 @@ fn batch_item(
 /// position under the batch-level `folder_id`.
 #[derive(Debug, Clone)]
 struct ResolvedInput {
-    absolute_path: std::path::PathBuf,
+    absolute_path: PathBuf,
     filename: String,
     relative_path: Option<String>,
     size: u64,
@@ -985,12 +1063,28 @@ async fn dispatch_upload_file(
     );
 
     if let Some(tree_root) = preserve_tree {
-        let inputs = walk_tree_inputs(tree_root)?;
+        let TreeWalk { inputs, skipped } = walk_tree_inputs(tree_root)?;
+        if skipped > 0 {
+            super::note(
+                ctx,
+                &format!(
+                    "{} skipped {skipped} symlink(s) or special file(s) under {tree_root}",
+                    "warning:".yellow().bold(),
+                ),
+            );
+        }
         anyhow::ensure!(
             !inputs.is_empty(),
             "no files found under --preserve-tree root: {tree_root}"
         );
-        return run_batch_upload(ctx, workspace, folder, &inputs, allow_partial, creator).await;
+        let job = BatchJob {
+            workspace,
+            folder,
+            creator,
+            inputs: &inputs,
+            skipped,
+        };
+        return run_batch_upload(ctx, &job, allow_partial).await;
     }
 
     match file_paths.len() {
@@ -1001,7 +1095,14 @@ async fn dispatch_upload_file(
         1 => upload_file(ctx, workspace, &file_paths[0], folder).await,
         _ => {
             let inputs = resolve_file_inputs(file_paths)?;
-            run_batch_upload(ctx, workspace, folder, &inputs, allow_partial, creator).await
+            let job = BatchJob {
+                workspace,
+                folder,
+                creator,
+                inputs: &inputs,
+                skipped: 0,
+            };
+            run_batch_upload(ctx, &job, allow_partial).await
         }
     }
 }
@@ -1012,6 +1113,9 @@ async fn dispatch_upload_file(
 /// `cat`, `cp`, `tar`). Symlinks are filtered out only during
 /// [`walk_tree_inputs`] where they could create cycles or surface files
 /// outside the user's intended root.
+///
+/// Two inputs with the same destination are refused, because the second would
+/// replace the first.
 fn resolve_file_inputs(file_paths: &[String]) -> Result<Vec<ResolvedInput>> {
     let mut out = Vec::with_capacity(file_paths.len());
     for p in file_paths {
@@ -1034,7 +1138,67 @@ fn resolve_file_inputs(file_paths: &[String]) -> Result<Vec<ResolvedInput>> {
             size: metadata.len(),
         });
     }
+    refuse_shared_destinations(&out)?;
     Ok(out)
+}
+
+/// Refuse inputs that would be stored under the same folder and name.
+fn refuse_shared_destinations(inputs: &[ResolvedInput]) -> Result<()> {
+    let mut seen: HashMap<(&str, &str), &Path> = HashMap::with_capacity(inputs.len());
+    let mut clashes = Vec::new();
+    for input in inputs {
+        let folder = input.relative_path.as_deref().unwrap_or("");
+        match seen.entry((folder, &input.filename)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(&input.absolute_path);
+            }
+            std::collections::hash_map::Entry::Occupied(first) => clashes.push(format!(
+                "{} and {} (both {folder}{})",
+                first.get().display(),
+                input.absolute_path.display(),
+                input.filename,
+            )),
+        }
+    }
+    anyhow::ensure!(
+        clashes.is_empty(),
+        "these files have the same destination, so one would replace the other: {}. \
+         Nothing was uploaded; rename one or upload them to different folders",
+        clashes.join("; "),
+    );
+    Ok(())
+}
+
+/// What a directory walk found.
+struct TreeWalk {
+    inputs: Vec<ResolvedInput>,
+    /// Symlinks and special files that were left out.
+    skipped: usize,
+}
+
+/// The server-side folder path for a directory below the walk root: forward
+/// slashes with a trailing one, or `None` for the root itself.
+///
+/// A folder name that is not UTF-8 or contains a backslash (which the server
+/// reads as a separator) is refused, because its files would land elsewhere.
+fn relative_folder(dir: &Path) -> Result<Option<String>> {
+    let mut path = String::new();
+    for component in dir.components() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        let name = name
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("folder name is not valid UTF-8: {}", dir.display()))?;
+        anyhow::ensure!(
+            !name.contains('\\'),
+            "folder name contains a backslash: {}",
+            dir.display()
+        );
+        path.push_str(name);
+        path.push('/');
+    }
+    Ok((!path.is_empty()).then_some(path))
 }
 
 /// Recursively walk `root`, returning [`ResolvedInput`] entries with
@@ -1042,9 +1206,9 @@ fn resolve_file_inputs(file_paths: &[String]) -> Result<Vec<ResolvedInput>> {
 /// the batch-level `folder_id`.
 ///
 /// `DirEntry::file_type` does not follow symlinks, so symlinks are classified
-/// as neither file nor directory and are silently skipped — preventing cycles
+/// as neither file nor directory and are skipped and counted — preventing cycles
 /// and preventing a symlink target outside `root` from being uploaded.
-fn walk_tree_inputs(root: &str) -> Result<Vec<ResolvedInput>> {
+fn walk_tree_inputs(root: &str) -> Result<TreeWalk> {
     let root_path = Path::new(root);
     let root_meta =
         std::fs::metadata(root_path).with_context(|| format!("failed to stat: {root}"))?;
@@ -1053,6 +1217,7 @@ fn walk_tree_inputs(root: &str) -> Result<Vec<ResolvedInput>> {
     }
 
     let mut out = Vec::new();
+    let mut skipped = 0;
     let mut stack = vec![root_path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = std::fs::read_dir(&dir)
@@ -1070,6 +1235,7 @@ fn walk_tree_inputs(root: &str) -> Result<Vec<ResolvedInput>> {
             // Skip symlinks and other non-regular files (sockets, fifos,
             // devices) — we only upload ordinary files.
             if !file_type.is_file() {
+                skipped += 1;
                 continue;
             }
             // DirEntry::metadata is lstat-equivalent on Unix and cheap on
@@ -1089,28 +1255,7 @@ fn walk_tree_inputs(root: &str) -> Result<Vec<ResolvedInput>> {
                 .to_owned();
             fastio_cli::api::upload::validate_filename(&filename)
                 .map_err(|e| anyhow::anyhow!("invalid filename {:?}: {e}", entry_path.display()))?;
-            let relative_path = rel.parent().and_then(|p| {
-                if p.as_os_str().is_empty() {
-                    None
-                } else {
-                    // Always forward slashes, always trailing slash. Normalizes
-                    // Windows `\` to server-expected `/`.
-                    let joined: Vec<String> = p
-                        .components()
-                        .filter_map(|c| match c {
-                            std::path::Component::Normal(s) => s.to_str().map(ToOwned::to_owned),
-                            _ => None,
-                        })
-                        .collect();
-                    if joined.is_empty() {
-                        None
-                    } else {
-                        let mut s = joined.join("/");
-                        s.push('/');
-                        Some(s)
-                    }
-                }
-            });
+            let relative_path = rel.parent().map(relative_folder).transpose()?.flatten();
             // Validate here, where the path is CONSTRUCTED, so every consumer
             // of a `ResolvedInput` is covered. Validating only inside the batch
             // orchestrator would leave the non-batch upload path forwarding an
@@ -1131,12 +1276,18 @@ fn walk_tree_inputs(root: &str) -> Result<Vec<ResolvedInput>> {
     }
     // Deterministic order — helps reproducibility and diff-friendly output.
     out.sort_by(|a, b| a.absolute_path.cmp(&b.absolute_path));
-    Ok(out)
+    Ok(TreeWalk {
+        inputs: out,
+        skipped,
+    })
 }
 
 /// Aggregate outcome from a multi-batch orchestration run.
+#[derive(Default)]
 struct BatchRun {
     succeeded: Vec<BatchEntryOk>,
+    /// Sent, but not confirmed as stored; `note` says why.
+    pending: Vec<BatchEntryOk>,
     errored: Vec<BatchEntryErr>,
 }
 
@@ -1144,10 +1295,12 @@ struct BatchEntryOk {
     filename: String,
     relative_path: Option<String>,
     upload_id: Option<String>,
-    /// `Some(id)` when finalize completed inline, `None` when storage is async.
+    /// `None` until the server has assigned the node.
     node_id: Option<String>,
     size: u64,
     via: &'static str,
+    /// Why a pending file is not confirmed.
+    note: Option<String>,
 }
 
 struct BatchEntryErr {
@@ -1158,370 +1311,562 @@ struct BatchEntryErr {
     via: &'static str,
 }
 
-/// Orchestrate a multi-file upload:
-/// - Files > 4 MB fall back to the chunked single-file pipeline.
-/// - Files ≤ 4 MB are packed into sequential batches capped by file count
-///   and total body size.
-/// - Rate-limit / retry handling is inherited from `api::upload::upload_batch`.
-#[allow(clippy::too_many_lines)]
+impl BatchEntryErr {
+    fn new(
+        inp: &ResolvedInput,
+        error_code: Option<u32>,
+        error_message: String,
+        via: &'static str,
+    ) -> Self {
+        Self {
+            filename: inp.filename.clone(),
+            relative_path: inp.relative_path.clone(),
+            error_code,
+            error_message,
+            via,
+        }
+    }
+}
+
+/// What a multi-file upload sends, and where.
+struct BatchJob<'a> {
+    workspace: &'a str,
+    folder: &'a str,
+    creator: Option<&'a str>,
+    inputs: &'a [ResolvedInput],
+    /// Entries left out while collecting `inputs`.
+    skipped: usize,
+}
+
+/// Total bytes per batch: the server's cap minus 10% for multipart overhead.
+const BATCH_BODY_BUDGET: u64 =
+    api::upload::BATCH_MAX_BODY_BYTES - api::upload::BATCH_MAX_BODY_BYTES / 10;
+
+/// Upload several files, render what happened to each, and fail unless all of
+/// them were stored or `allow_partial` is set.
 async fn run_batch_upload(
     ctx: &CommandContext<'_>,
-    workspace: &str,
-    folder: &str,
-    inputs: &[ResolvedInput],
+    job: &BatchJob<'_>,
     allow_partial: bool,
-    creator: Option<&str>,
 ) -> Result<()> {
-    use fastio_cli::api::upload::{
-        BATCH_MAX_BODY_BYTES, BATCH_MAX_FILE_BYTES, BATCH_MAX_FILES, BatchUploadItem,
-        validate_creator_tag, validate_relative_path,
-    };
-
     // Fail fast on a bad --creator tag: the server would reject the whole
     // batch (HTTP 4xx) after the request body is uploaded.
-    if let Some(tag) = creator {
-        validate_creator_tag(tag).map_err(|e| anyhow::anyhow!("invalid --creator tag: {e}"))?;
+    if let Some(tag) = job.creator {
+        api::upload::validate_creator_tag(tag)
+            .map_err(|e| anyhow::anyhow!("invalid --creator tag: {e}"))?;
     }
 
     // Validate relative_paths up-front so the user sees input errors without
     // a half-run batch.
-    for inp in inputs {
+    for inp in job.inputs {
         if let Some(rp) = &inp.relative_path {
-            validate_relative_path(rp)
+            api::upload::validate_relative_path(rp)
                 .map_err(|e| anyhow::anyhow!("invalid relative_path for {}: {e}", inp.filename))?;
         }
     }
 
-    let token_str = resolve_auth(ctx.profile_name, ctx.flag_token, ctx.config_dir)?;
-    let client = ApiClient::new(ctx.api_base, Some(token_str.clone()))
-        .context("failed to create API client")?;
+    let mut client = UploadClient::connect(ctx).await?;
+    let run = upload_all(ctx, &mut client, job).await;
+    report_problems(&run);
+    ctx.output.render(&batch_summary(&run, job))?;
+    batch_verdict(&run, job.inputs.len(), allow_partial)
+}
 
-    let total_count = inputs.len();
-    let total_bytes: u64 = inputs.iter().map(|i| i.size).sum();
-
+/// Orchestrate a multi-file upload:
+/// - Files > 4 MB fall back to the chunked single-file pipeline.
+/// - Files ≤ 4 MB are packed into sequential batches capped by file count
+///   and total body size.
+///
+/// A failure is recorded for the files it concerns and the rest still upload,
+/// unless it would hit every later request too (see [`stops_run`]).
+async fn upload_all(
+    ctx: &CommandContext<'_>,
+    client: &mut UploadClient<'_>,
+    job: &BatchJob<'_>,
+) -> BatchRun {
     if !ctx.output.quiet {
         eprintln!(
-            "Uploading {total_count} file(s), {} total",
-            format_bytes(total_bytes),
+            "Uploading {} file(s), {} total",
+            job.inputs.len(),
+            format_bytes(job.inputs.iter().map(|i| i.size).sum()),
         );
     }
 
-    // Split into large (> 4 MB, chunked pipeline) and small (batchable).
-    let (large, small): (Vec<_>, Vec<_>) = inputs
+    let (large, small): (Vec<_>, Vec<_>) = job
+        .inputs
         .iter()
-        .cloned()
-        .partition(|i| i.size > BATCH_MAX_FILE_BYTES);
-
-    let mut run = BatchRun {
-        succeeded: Vec::new(),
-        errored: Vec::new(),
-    };
-
-    // Route oversize files through the existing chunked pipeline, one at a
-    // time. Failures here don't block batches — they land in the errored
-    // bucket alongside per-file batch errors.
-    for inp in large {
-        match upload_large_via_chunked(ctx, &client, &token_str, workspace, folder, &inp).await {
-            Ok((upload_id, node_id)) => run.succeeded.push(BatchEntryOk {
-                filename: inp.filename.clone(),
-                relative_path: inp.relative_path.clone(),
-                upload_id: Some(upload_id),
-                node_id,
-                size: inp.size,
-                via: "chunked",
-            }),
-            Err(e) => {
-                // Preserve the numeric API error code through the anyhow chain
-                // so the aggregated summary's errored[].error_code is
-                // meaningful to scripting callers, not silently `null`.
-                let error_code = e.chain().find_map(|cause| {
-                    cause
-                        .downcast_ref::<fastio_cli::error::CliError>()
-                        .and_then(|ce| match ce {
-                            fastio_cli::error::CliError::Api(api) => Some(api.code),
-                            _ => None,
-                        })
-                });
-                run.errored.push(BatchEntryErr {
-                    filename: inp.filename.clone(),
-                    relative_path: inp.relative_path.clone(),
-                    error_code,
-                    error_message: format!("{e:#}"),
-                    via: "chunked",
-                });
-            }
-        }
-    }
-
-    // Pack small files into batches respecting the 200-file count limit and
-    // the 100 MB total-body cap (minus 10% multipart-overhead headroom so the
-    // server's post-parse check passes).
-    let body_budget = BATCH_MAX_BODY_BYTES - BATCH_MAX_BODY_BYTES / 10;
+        .partition(|i| i.size > api::upload::BATCH_MAX_FILE_BYTES);
     let sizes: Vec<u64> = small.iter().map(|i| i.size).collect();
-    let groups = pack_batches(&sizes, BATCH_MAX_FILES, body_budget);
-    let small_vec: Vec<ResolvedInput> = small;
-    let mut batches: Vec<Vec<ResolvedInput>> = Vec::with_capacity(groups.len());
-    for group in groups {
-        let mut b = Vec::with_capacity(group.len());
-        for idx in group {
-            b.push(small_vec[idx].clone());
+    let batches = pack_batches(&sizes, api::upload::BATCH_MAX_FILES, BATCH_BODY_BUDGET);
+    let total_batches = batches.len();
+
+    let mut run = BatchRun::default();
+    // Why the run stopped early, once it has.
+    let mut stopped: Option<String> = None;
+
+    for inp in large {
+        if let Some(reason) = &stopped {
+            run.errored.push(not_attempted(inp, reason));
+            continue;
         }
-        batches.push(b);
+        match upload_large_via_chunked(ctx, client, job, inp).await {
+            Ok(sent) => record_large_upload(&mut run, inp, sent),
+            Err(e) => {
+                let cause = e.chain().find_map(|c| c.downcast_ref::<CliError>());
+                if cause.is_some_and(stops_run) {
+                    stopped = Some(format!("{e:#}"));
+                }
+                let code = cause.and_then(api_error_code);
+                let mut message = format!("{e:#}");
+                if let Some(CliError::OutcomeUnknown { check, .. }) = cause {
+                    message = format!("{message}. {check}");
+                }
+                run.errored
+                    .push(BatchEntryErr::new(inp, code, message, "chunked"));
+            }
+        }
     }
 
-    let total_batches = batches.len();
-    for (batch_idx, batch) in batches.into_iter().enumerate() {
-        // Build batch items. Defend against TOCTOU: the file's recorded size
-        // came from a stat during tree-walk / resolution, but the file can
-        // grow between stat and read. Failures here stay local to the file —
-        // one unreadable file or one oversize file doesn't sink the whole
-        // orchestration.
-        let mut items: Vec<BatchUploadItem> = Vec::with_capacity(batch.len());
-        let mut kept_inputs: Vec<ResolvedInput> = Vec::with_capacity(batch.len());
-        let mut running_bytes: u64 = 0;
-        for inp in &batch {
-            let raw = match std::fs::read(&inp.absolute_path) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    run.errored.push(BatchEntryErr {
-                        filename: inp.filename.clone(),
-                        relative_path: inp.relative_path.clone(),
-                        error_code: None,
-                        error_message: format!(
-                            "failed to read {}: {e}",
-                            inp.absolute_path.display(),
-                        ),
-                        via: "skipped",
-                    });
-                    continue;
-                }
-            };
-            if raw.len() as u64 > BATCH_MAX_FILE_BYTES {
-                run.errored.push(BatchEntryErr {
-                    filename: inp.filename.clone(),
-                    relative_path: inp.relative_path.clone(),
-                    error_code: None,
-                    error_message: format!(
-                        "file grew past {} between scan and upload (now {} bytes)",
-                        format_bytes(BATCH_MAX_FILE_BYTES),
-                        raw.len(),
-                    ),
-                    via: "skipped",
-                });
-                continue;
-            }
-            // The batch was packed against walk-time sizes. If any file grew
-            // between scan and read, the real batch body can overshoot the
-            // 100 MB server cap. Re-check against the same headroom-adjusted
-            // budget the packer used.
-            let new_total = running_bytes.saturating_add(raw.len() as u64);
-            if new_total > body_budget {
-                run.errored.push(BatchEntryErr {
-                    filename: inp.filename.clone(),
-                    relative_path: inp.relative_path.clone(),
-                    error_code: None,
-                    error_message: format!(
-                        "batch body grew past {} between scan and upload",
-                        format_bytes(body_budget),
-                    ),
-                    via: "skipped",
-                });
-                continue;
-            }
-            running_bytes = new_total;
-            items.push(batch_item(
-                inp.filename.clone(),
-                inp.relative_path.clone(),
-                raw,
-            ));
-            kept_inputs.push(inp.clone());
+    for (batch_idx, group) in batches.into_iter().enumerate() {
+        let batch: Vec<&ResolvedInput> = group.into_iter().map(|idx| small[idx]).collect();
+        if let Some(reason) = &stopped {
+            run.errored
+                .extend(batch.into_iter().map(|inp| not_attempted(inp, reason)));
+            continue;
         }
-
+        let (kept, items) = read_batch_items(&batch, &mut run.errored);
         if items.is_empty() {
-            // Every file in this batch was filtered out (unreadable, grew
-            // past the per-file cap, or blew the body budget).
             continue;
         }
 
-        // Emit the per-batch progress line AFTER the filter so the user sees
-        // the real submission size, not the stale walk-time sum. If any
-        // filter fired above, it already printed its own error line.
+        // Counted after reading, so the line shows what is really sent.
+        let label = format!("Batch {}/{total_batches}", batch_idx + 1);
         if !ctx.output.quiet {
-            eprintln!(
-                "Batch {}/{total_batches}: {} files, {}",
-                batch_idx + 1,
-                items.len(),
-                format_bytes(running_bytes),
-            );
+            let bytes: u64 = items.iter().map(|i| i.data.len() as u64).sum();
+            eprintln!("{label}: {} files, {}", items.len(), format_bytes(bytes));
         }
 
-        let folder_opt = if folder.is_empty() {
-            None
-        } else {
-            Some(folder)
-        };
-        let resp = fastio_cli::api::upload::upload_batch(
-            &token_str,
-            ctx.api_base,
-            workspace,
-            folder_opt,
-            creator,
-            &items,
-        )
-        .await
-        .with_context(|| format!("batch {} failed", batch_idx + 1))?;
-
-        // Pair server results back to submitted inputs by manifest index, not
-        // by zip — guards against a response with reordered, missing, duplicated,
-        // or extra entries. Any submitted input without a matching result is
-        // reported as an error so the total count stays honest.
-        if resp.results.len() != items.len() && !ctx.output.quiet {
-            eprintln!(
-                "{} Batch {}/{total_batches}: server returned {} results for {} submitted files",
-                "warning:".yellow().bold(),
-                batch_idx + 1,
-                resp.results.len(),
-                items.len(),
-            );
-        }
-        let mut matched = vec![false; kept_inputs.len()];
-        for entry in &resp.results {
-            let idx = entry.index as usize;
-            let Some(inp) = kept_inputs.get(idx) else {
-                // Out-of-range index from the server. Record as an orphaned
-                // error instead of a panic.
-                run.errored.push(BatchEntryErr {
-                    filename: entry.filename.clone(),
-                    relative_path: None,
-                    error_code: entry.error_code,
-                    error_message: format!(
-                        "server returned out-of-range result index {idx} for batch of {} files",
+        match send_batch(client, job, &items).await {
+            Ok(resp) => {
+                if resp.results.len() != items.len() && !ctx.output.quiet {
+                    eprintln!(
+                        "{} {label}: server returned {} results for {} submitted files",
+                        "warning:".yellow().bold(),
+                        resp.results.len(),
                         items.len(),
-                    ),
-                    via: "batch",
-                });
-                continue;
-            };
-            if matched[idx] {
-                // Duplicate index from the server. Without this guard the same
-                // file would be booked into both succeeded[] and errored[],
-                // inflating count_total and tripping --allow-partial logic.
-                run.errored.push(BatchEntryErr {
-                    filename: entry.filename.clone(),
-                    relative_path: inp.relative_path.clone(),
-                    error_code: entry.error_code,
-                    error_message: format!(
-                        "server returned duplicate result for manifest index {idx}",
-                    ),
-                    via: "batch",
-                });
-                continue;
+                    );
+                }
+                record_batch_results(&mut run, &kept, &resp.results);
             }
-            matched[idx] = true;
-            if entry.status == "ok" {
-                run.succeeded.push(BatchEntryOk {
-                    filename: entry.filename.clone(),
-                    relative_path: inp.relative_path.clone(),
-                    upload_id: entry.upload_id.clone(),
-                    // Flatten Option<Option<String>>: outer Some means the
-                    // key was present; inner None means async-storage success.
-                    node_id: entry.node_id.clone().and_then(|v| v),
-                    size: inp.size,
-                    via: "batch",
-                });
-            } else {
-                run.errored.push(BatchEntryErr {
-                    filename: entry.filename.clone(),
-                    relative_path: inp.relative_path.clone(),
-                    error_code: entry.error_code,
-                    error_message: entry
-                        .error_message
-                        .clone()
-                        .unwrap_or_else(|| "unknown per-file error".to_owned()),
-                    via: "batch",
-                });
-            }
-        }
-        // Any input we submitted but the server didn't acknowledge must be
-        // surfaced — the caller otherwise sees "all good" while a file was
-        // silently dropped.
-        for (i, inp) in kept_inputs.iter().enumerate() {
-            if !matched[i] {
-                run.errored.push(BatchEntryErr {
-                    filename: inp.filename.clone(),
-                    relative_path: inp.relative_path.clone(),
-                    error_code: None,
-                    error_message:
-                        "server did not return a result for this file (batch response truncated?)"
-                            .to_owned(),
-                    via: "batch",
-                });
+            Err(e) => {
+                if stops_run(&e) {
+                    stopped = Some(e.to_string());
+                }
+                let message = if api::upload::send_outcome_is_unknown(&e) {
+                    format!("{OUTCOME_UNKNOWN} ({e})")
+                } else {
+                    format!("batch failed: {e}")
+                };
+                let code = api_error_code(&e);
+                run.errored.extend(
+                    kept.into_iter()
+                        .map(|inp| BatchEntryErr::new(inp, code, message.clone(), "batch")),
+                );
             }
         }
     }
 
-    // Render aggregated result to the user-selected output format.
-    let succeeded: Vec<serde_json::Value> = run
-        .succeeded
-        .iter()
-        .map(|s| {
-            json!({
-                "filename": s.filename,
-                "relative_path": s.relative_path,
-                "size": s.size,
-                "upload_id": s.upload_id,
-                // node_id is nullable on success — async-storage workspaces
-                // assign it later; poll `/storage/{folder}/list/` or subscribe
-                // to upload events if callers need the final id.
-                "node_id": s.node_id,
-                "via": s.via,
-            })
-        })
-        .collect();
-    let errored: Vec<serde_json::Value> = run
-        .errored
-        .iter()
-        .map(|e| {
-            json!({
-                "filename": e.filename,
-                "relative_path": e.relative_path,
-                "error_code": e.error_code,
-                "error_message": e.error_message,
-                "via": e.via,
-            })
-        })
-        .collect();
-
-    let summary = json!({
-        "count_total": total_count,
-        "count_succeeded": run.succeeded.len(),
-        "count_errored": run.errored.len(),
-        "succeeded": succeeded,
-        "errored": errored,
-    });
-    ctx.output.render(&summary)?;
-
-    if !run.errored.is_empty() && !allow_partial {
-        anyhow::bail!(
-            "{} of {} file(s) failed (pass --allow-partial to exit 0 on partial success)",
-            run.errored.len(),
-            total_count,
-        );
-    }
-    Ok(())
+    settle_pending(client, &mut run).await;
+    run
 }
 
-/// Upload a single > 4 MB file via the existing chunked pipeline, returning
-/// `(upload_id, node_id)` on success. `node_id` may be `None` if the API
-/// finalized asynchronously and did not report it.
+/// Record a large file that was sent, as stored or as pending.
+fn record_large_upload(run: &mut BatchRun, inp: &ResolvedInput, sent: LargeUpload) {
+    let (list, node_id, note) = match sent.stored {
+        Ok(stored) => (&mut run.succeeded, stored.node_id, None),
+        Err(note) => (&mut run.pending, None, Some(note)),
+    };
+    list.push(BatchEntryOk {
+        filename: inp.filename.clone(),
+        relative_path: inp.relative_path.clone(),
+        upload_id: Some(sent.upload_id),
+        node_id,
+        size: inp.size,
+        via: "chunked",
+        note,
+    });
+}
+
+/// The per-file batch error for a file size the server does not take.
+const FILE_SIZE_NOT_VALID: u32 = 194_937;
+
+/// The error of a batch file that may or may not have been stored.
+const OUTCOME_UNKNOWN: &str = "outcome unknown: the server did not confirm this batch, so the \
+     file may already be stored; check the destination before uploading it again";
+
+/// The row for a file that was not sent because the run had stopped.
+fn not_attempted(inp: &ResolvedInput, reason: &str) -> BatchEntryErr {
+    BatchEntryErr::new(
+        inp,
+        None,
+        format!("not uploaded: the run stopped after an earlier error ({reason})"),
+        "skipped",
+    )
+}
+
+/// The numeric code of an API error.
+fn api_error_code(err: &CliError) -> Option<u32> {
+    match last_answer(err) {
+        CliError::Api(api) => Some(api.code),
+        _ => None,
+    }
+}
+
+/// Whether `err` means later uploads would be refused too: the credential is
+/// not accepted, or the account is out of credits or upload quota.
+fn stops_run(err: &CliError) -> bool {
+    /// Too many open upload sessions / too many bytes in them.
+    const SESSION_QUOTA_CODES: [u32; 2] = [10504, 191_740];
+    match last_answer(err) {
+        CliError::Auth(_) => true,
+        CliError::Api(api) => {
+            matches!(api.http_status, 401 | 402)
+                || SESSION_QUOTA_CODES.contains(&api.code)
+                || api.field_reason() == Some("credits_exhausted")
+        }
+        _ => false,
+    }
+}
+
+/// Read the files of one batch, returning the inputs that can be sent and their
+/// manifest items in the same order.
+///
+/// A file can change between the scan and this read, so the limits are checked
+/// again. A file that is unreadable or no longer fits is recorded in `errored`
+/// and left out.
+fn read_batch_items<'i>(
+    batch: &[&'i ResolvedInput],
+    errored: &mut Vec<BatchEntryErr>,
+) -> (Vec<&'i ResolvedInput>, Vec<api::upload::BatchUploadItem>) {
+    let mut kept = Vec::with_capacity(batch.len());
+    let mut items = Vec::with_capacity(batch.len());
+    let mut total: u64 = 0;
+    for &inp in batch {
+        let raw = match std::fs::read(&inp.absolute_path) {
+            Ok(raw) => raw,
+            Err(e) => {
+                let message = format!("failed to read {}: {e}", inp.absolute_path.display());
+                errored.push(BatchEntryErr::new(inp, None, message, "skipped"));
+                continue;
+            }
+        };
+        let len = raw.len() as u64;
+        if len > api::upload::BATCH_MAX_FILE_BYTES {
+            let message = format!(
+                "file grew past {} between scan and upload (now {len} bytes)",
+                format_bytes(api::upload::BATCH_MAX_FILE_BYTES),
+            );
+            errored.push(BatchEntryErr::new(inp, None, message, "skipped"));
+            continue;
+        }
+        if total.saturating_add(len) > BATCH_BODY_BUDGET {
+            let message = format!(
+                "batch body grew past {} between scan and upload",
+                format_bytes(BATCH_BODY_BUDGET),
+            );
+            errored.push(BatchEntryErr::new(inp, None, message, "skipped"));
+            continue;
+        }
+        total += len;
+        items.push(batch_item(
+            inp.filename.clone(),
+            inp.relative_path.clone(),
+            raw,
+        ));
+        kept.push(inp);
+    }
+    (kept, items)
+}
+
+/// Send one batch, once more with a renewed bearer if the first is refused.
+async fn send_batch(
+    client: &mut UploadClient<'_>,
+    job: &BatchJob<'_>,
+    items: &[api::upload::BatchUploadItem],
+) -> Result<api::upload::BatchUploadResponse, CliError> {
+    client.renew().await;
+    let mut renewed = false;
+    loop {
+        let result = api::upload::upload_batch(
+            client.bearer(),
+            client.api_base(),
+            job.workspace,
+            (!job.folder.is_empty()).then_some(job.folder),
+            job.creator,
+            items,
+        )
+        .await;
+        match result {
+            Err(e) if !renewed && is_unauthorized(&e) && client.renew_after_refusal().await => {
+                renewed = true;
+            }
+            other => return other.map_err(|e| client.explain_refusal(e)),
+        }
+    }
+}
+
+/// Book each result of a batch under the input it belongs to.
+///
+/// Results are paired by manifest index, not by position, so a reordered,
+/// truncated or oversized response cannot credit the wrong file. Every input
+/// gets exactly one outcome: one without a result, or with several, is
+/// unconfirmed. A result for no input is not counted.
+fn record_batch_results(
+    run: &mut BatchRun,
+    kept: &[&ResolvedInput],
+    results: &[api::upload::BatchUploadResult],
+) {
+    let mut rows: Vec<Vec<&api::upload::BatchUploadResult>> = vec![Vec::new(); kept.len()];
+    for entry in results {
+        if let Some(own) = rows.get_mut(entry.index as usize) {
+            own.push(entry);
+        }
+    }
+    for (&inp, own) in kept.iter().zip(rows) {
+        let unconfirmed = |why: &str| {
+            BatchEntryErr::new(inp, None, format!("{OUTCOME_UNKNOWN} ({why})"), "batch")
+        };
+        let entry = match own.as_slice() {
+            [entry] => *entry,
+            [] => {
+                run.errored
+                    .push(unconfirmed("the server returned no result for this file"));
+                continue;
+            }
+            _ => {
+                run.errored.push(unconfirmed(
+                    "the server returned more than one result for this file",
+                ));
+                continue;
+            }
+        };
+        if entry.status == "ok" {
+            let present = |id: Option<String>| id.filter(|id| !id.trim().is_empty());
+            let node_id = present(entry.node_id.clone().flatten());
+            let upload_id = present(entry.upload_id.clone());
+            if node_id.is_none() && upload_id.is_none() {
+                run.errored.push(unconfirmed(
+                    "the server named neither the stored file nor the upload",
+                ));
+                continue;
+            }
+            let stored = node_id.is_some();
+            let ok = BatchEntryOk {
+                filename: inp.filename.clone(),
+                relative_path: inp.relative_path.clone(),
+                upload_id,
+                node_id,
+                size: inp.size,
+                via: "batch",
+                note: None,
+            };
+            if stored {
+                run.succeeded.push(ok);
+            } else {
+                run.pending.push(ok);
+            }
+        } else if entry.status == "error" || entry.error_code.is_some() {
+            let message = if inp.size == 0 && entry.error_code == Some(FILE_SIZE_NOT_VALID) {
+                "the file is empty, and empty files cannot be uploaded".to_owned()
+            } else {
+                entry
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "unknown per-file error".to_owned())
+            };
+            run.errored
+                .push(BatchEntryErr::new(inp, entry.error_code, message, "batch"));
+        } else {
+            run.errored.push(unconfirmed(
+                "the server's result does not say whether the file was stored",
+            ));
+        }
+    }
+}
+
+/// Wait for the batch files the server accepted but had not stored yet, moving
+/// each to its outcome. All of them share one deadline; what is still open then,
+/// or when a rate limit outlasts it, stays pending with the reason. A file whose status the server refuses to report is an error
+/// with that cause.
+async fn settle_pending(client: &mut UploadClient<'_>, run: &mut BatchRun) {
+    let (waiting, mut unsettled): (Vec<_>, Vec<_>) = std::mem::take(&mut run.pending)
+        .into_iter()
+        .partition(|entry| entry.via == "batch");
+    let policy = client.wait_policy(waiting.iter().map(|entry| entry.size).sum());
+    let deadline = tokio::time::Instant::now() + policy.deadline;
+    // The refusal of the credential, which the remaining reads would get too.
+    let mut refused: Option<(Option<u32>, String)> = None;
+    for mut entry in waiting {
+        let Some(upload_id) = entry.upload_id.clone() else {
+            unsettled.push(entry);
+            continue;
+        };
+        let (error_code, error_message) = if let Some((code, reason)) = &refused {
+            (
+                *code,
+                format!(
+                    "the status of upload {upload_id} was not read ({reason}). {}",
+                    status_hint(&upload_id)
+                ),
+            )
+        } else {
+            let policy = WaitPolicy {
+                deadline: deadline.saturating_duration_since(tokio::time::Instant::now()),
+                ..policy
+            };
+            match client
+                .wait_terminal(SessionKind::Storage, &upload_id, policy, None)
+                .await
+            {
+                Ok(details) => match terminal_outcome(&details) {
+                    Ok(stored) => {
+                        entry.node_id = stored.node_id;
+                        run.succeeded.push(entry);
+                        continue;
+                    }
+                    Err(e) => (None, format!("{e:#}")),
+                },
+                Err(WaitError::Unfinished(open)) => {
+                    entry.note = Some(still_processing(&upload_id, &open));
+                    unsettled.push(entry);
+                    continue;
+                }
+                Err(WaitError::Read(cause)) => {
+                    let code = api_error_code(&cause);
+                    if is_unauthorized(&cause) {
+                        refused = Some((code, cause.to_string()));
+                    }
+                    (code, format!("{:#}", status_read_error(&upload_id, cause)))
+                }
+            }
+        };
+        run.errored.push(BatchEntryErr {
+            filename: entry.filename,
+            relative_path: entry.relative_path,
+            error_code,
+            error_message,
+            via: "batch",
+        });
+    }
+    run.pending = unsettled;
+}
+
+/// Name every file that failed or is not confirmed on stderr, with the reason.
+/// The rendered table or CSV has room only for the files that succeeded.
+fn report_problems(run: &BatchRun) {
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr().lock();
+    for line in problem_lines(run) {
+        // Best effort: a closed stderr must not hide the summary.
+        let _ = writeln!(stderr, "{line}");
+    }
+}
+
+/// The lines of [`report_problems`], without control characters.
+fn problem_lines(run: &BatchRun) -> Vec<String> {
+    let line = |kind: &str, folder: Option<&str>, name: &str, reason: &str| {
+        let text = format!("{kind}: {}{name}: {reason}", folder.unwrap_or_default());
+        strip_terminal_hostile(&text.replace(['\n', '\t'], " "))
+    };
+    let failed = run.errored.iter().map(|e| {
+        let folder = e.relative_path.as_deref();
+        line(
+            "not uploaded or unconfirmed",
+            folder,
+            &e.filename,
+            &e.error_message,
+        )
+    });
+    let pending = run.pending.iter().map(|e| {
+        let reason = e.note.as_deref().unwrap_or("still being stored");
+        let folder = e.relative_path.as_deref();
+        line("not confirmed yet", folder, &e.filename, reason)
+    });
+    failed.chain(pending).collect()
+}
+
+/// The rendered result of a multi-file upload.
+fn batch_summary(run: &BatchRun, job: &BatchJob<'_>) -> Value {
+    let sent_row = |entry: &BatchEntryOk| {
+        let mut row = json!({
+            "filename": entry.filename,
+            "relative_path": entry.relative_path,
+            "size": entry.size,
+            "upload_id": entry.upload_id,
+            "node_id": entry.node_id,
+            "via": entry.via,
+        });
+        if let Some(note) = &entry.note {
+            row["message"] = json!(note);
+        }
+        row
+    };
+    let error_row = |entry: &BatchEntryErr| {
+        json!({
+            "filename": entry.filename,
+            "relative_path": entry.relative_path,
+            "error_code": entry.error_code,
+            "error_message": entry.error_message,
+            "via": entry.via,
+        })
+    };
+    json!({
+        "count_total": job.inputs.len(),
+        "count_succeeded": run.succeeded.len(),
+        "count_pending": run.pending.len(),
+        "count_errored": run.errored.len(),
+        "count_skipped": job.skipped,
+        "succeeded": run.succeeded.iter().map(sent_row).collect::<Vec<_>>(),
+        "pending": run.pending.iter().map(sent_row).collect::<Vec<_>>(),
+        "errored": run.errored.iter().map(error_row).collect::<Vec<_>>(),
+    })
+}
+
+/// Fail unless every file was stored or partial success is allowed.
+fn batch_verdict(run: &BatchRun, total: usize, allow_partial: bool) -> Result<()> {
+    if allow_partial || (run.errored.is_empty() && run.pending.is_empty()) {
+        return Ok(());
+    }
+    let mut problems = Vec::new();
+    if !run.errored.is_empty() {
+        problems.push(format!("{} failed or unconfirmed", run.errored.len()));
+    }
+    if !run.pending.is_empty() {
+        problems.push(format!(
+            "{} still being stored (see `fastio upload status <upload_id>`)",
+            run.pending.len()
+        ));
+    }
+    anyhow::bail!(
+        "of {total} file(s): {} (pass --allow-partial to exit 0 on partial success)",
+        problems.join(", "),
+    );
+}
+
+/// A > 4 MB file that was sent completely.
+struct LargeUpload {
+    upload_id: String,
+    /// Why it is not confirmed, when the server was not seen to finish.
+    stored: Result<StoredUpload, String>,
+}
+
+/// Upload a single > 4 MB file of a multi-file run via the chunked pipeline.
 async fn upload_large_via_chunked(
     ctx: &CommandContext<'_>,
-    client: &ApiClient,
-    token_str: &str,
-    workspace: &str,
-    folder: &str,
+    client: &mut UploadClient<'_>,
+    job: &BatchJob<'_>,
     inp: &ResolvedInput,
-) -> Result<(String, Option<String>)> {
+) -> Result<LargeUpload> {
     if !ctx.output.quiet {
         eprintln!(
             "Large file (> 4 MB) → chunked: {} ({})",
@@ -1530,20 +1875,24 @@ async fn upload_large_via_chunked(
         );
     }
 
-    // Resolved BEFORE the session exists, so an oversize file is refused without
-    // leaving a dangling session behind.
-    let plan = resolve_chunk_plan(client, workspace, folder, inp.size).await?;
+    client.renew().await;
+    // Resolved, and the file opened, BEFORE the session exists, so a file that
+    // cannot be uploaded leaves no session behind.
+    let plan = resolve_chunk_plan(client.api(), job.workspace, job.folder, inp.size).await?;
+    let mut file_handle = std::fs::File::open(&inp.absolute_path)
+        .with_context(|| format!("failed to open {}", inp.absolute_path.display()))?;
 
-    let session = fastio_cli::api::upload::create_upload_session(
-        client,
-        workspace,
-        "workspace",
-        folder,
-        &inp.filename,
-        inp.size,
-    )
-    .await
-    .context("failed to create upload session")?;
+    let target = api::upload::UploadTarget::Storage {
+        instance_id: job.workspace,
+        profile_type: "workspace",
+        folder_id: job.folder,
+        relative_path: inp.relative_path.as_deref(),
+    };
+    let session =
+        api::upload::create_upload_session_to(client.api(), target, &inp.filename, inp.size)
+            .await
+            .map_err(|e| client.explain_refusal(e))
+            .context("failed to create upload session")?;
     let upload_id = session
         .get("id")
         .and_then(|v| v.as_str())
@@ -1551,33 +1900,21 @@ async fn upload_large_via_chunked(
         .to_owned();
 
     let pb = create_progress_bar(inp.size, ctx.output.quiet, ctx.output.no_color);
-    let mut file_handle = std::fs::File::open(&inp.absolute_path)
-        .with_context(|| format!("failed to open {}", inp.absolute_path.display()))?;
-    send_chunks(
-        &mut file_handle,
-        inp.size,
-        token_str,
-        ctx.api_base,
-        &upload_id,
-        &pb,
-        plan,
-    )
-    .await?;
-    fastio_cli::api::upload::complete_upload(client, &upload_id)
-        .await
-        .context("failed to complete upload")?;
-    poll_upload_completion(client, &upload_id, 60).await?;
+    let seen = send_file(client, &mut file_handle, inp.size, &upload_id, &pb, plan).await?;
 
-    let details = fastio_cli::api::upload::get_upload_status(client, &upload_id)
+    let policy = client.wait_policy(inp.size);
+    let stored = match client
+        .wait_terminal(SessionKind::Storage, &upload_id, policy, seen)
         .await
-        .ok();
-    let node_id = details
-        .as_ref()
-        .and_then(|d| d.get("session"))
-        .and_then(|s| s.get("new_file_id"))
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned);
-    Ok((upload_id, node_id))
+    {
+        Ok(details) => {
+            Ok(terminal_outcome(&details).with_context(|| format!("upload {upload_id} failed"))?)
+        }
+        // The file was sent; only the confirmation is missing.
+        Err(WaitError::Unfinished(open)) => Err(still_processing(&upload_id, &open)),
+        Err(WaitError::Read(e)) => return Err(status_read_error(&upload_id, e)),
+    };
+    Ok(LargeUpload { upload_id, stored })
 }
 
 /// Upload a local file with NO storage destination, billed to `org_id`, and
@@ -1589,76 +1926,78 @@ async fn upload_large_via_chunked(
 /// three minutes, so the session is deliberately NOT deleted here. Files ≤ 4 MB
 /// go in one call; larger ones use the same chunked pipeline (CRC-32C, retry,
 /// plan-sized chunks) as [`upload_file`].
+///
+/// Make the claim with the same `client`: its bearer may have been renewed.
 pub(crate) async fn upload_unplaced(
     ctx: &CommandContext<'_>,
-    client: &ApiClient,
+    client: &mut UploadClient<'_>,
     org_id: &str,
     path: &Path,
     filename: &str,
     file_size: u64,
 ) -> Result<String> {
-    // The client's own credential, so the upload and the claim that follows
-    // are made by the same identity. Borrowed only for the upload calls.
-    let token_str = client
-        .get_token()
-        .ok_or_else(|| anyhow::anyhow!("authentication required to upload an attachment"))?;
+    client.renew().await;
     let target = api::upload::UploadTarget::Unplaced { org_id };
 
     if !ctx.output.quiet {
         eprintln!("Uploading {} ({})", filename, format_bytes(file_size));
     }
 
-    let upload_id = if file_size <= api::upload::SINGLE_CALL_MAX_SIZE {
+    let (upload_id, seen) = if file_size <= api::upload::SINGLE_CALL_MAX_SIZE {
         let file_data =
             std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
         let resp = api::upload::single_call_upload_to(
-            token_str,
+            client.bearer(),
             ctx.api_base,
             target,
             filename,
             file_data,
         )
         .await
+        .map_err(|e| client.explain_refusal(e))
         .context("upload failed")?;
-        resp.get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("the upload did not return a session ID"))?
-            .to_owned()
+        let upload_id = response_id(&resp, "id")
+            .ok_or_else(|| anyhow::anyhow!("the upload did not return a session ID"))?;
+        (upload_id.to_owned(), None)
     } else {
-        let limits = api::upload::upload_limits(client, None, Some(org_id), None, None, None)
+        let limits = api::upload::upload_limits(client.api(), None, Some(org_id), None, None, None)
             .await
             .ok();
-        let plan = plan_chunks(limits.as_ref(), file_size)?;
-        let session = api::upload::create_upload_session_to(client, target, filename, file_size)
-            .await
-            .context("failed to create upload session")?;
+        let plan = plan_chunks(limits.as_ref(), file_size, DEFAULT_CHUNK_SIZE)?;
+        let mut file_handle = std::fs::File::open(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        let session =
+            api::upload::create_upload_session_to(client.api(), target, filename, file_size)
+                .await
+                .map_err(|e| client.explain_refusal(e))
+                .context("failed to create upload session")?;
         let upload_id = session
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("upload session did not return an ID"))?
             .to_owned();
         let pb = create_progress_bar(file_size, ctx.output.quiet, ctx.output.no_color);
-        let mut file_handle = std::fs::File::open(path)
-            .with_context(|| format!("failed to open {}", path.display()))?;
-        send_chunks(
-            &mut file_handle,
-            file_size,
-            token_str,
-            ctx.api_base,
-            &upload_id,
-            &pb,
-            plan,
-        )
-        .await?;
-        api::upload::complete_upload(client, &upload_id)
-            .await
-            .context("failed to complete upload")?;
-        upload_id
+        let seen = send_file(client, &mut file_handle, file_size, &upload_id, &pb, plan).await?;
+        (upload_id, seen)
     };
 
-    poll_upload_completion(client, &upload_id, 60).await?;
+    let policy = client.wait_policy(file_size);
+    wait_until_stored(client, &upload_id, policy, seen).await?;
     Ok(upload_id)
+}
+
+/// The error of an upload sent in one request. When the outcome is `unknown`,
+/// it says so and names the `place` to check before sending the file again; the
+/// lost answer would have carried the upload id, so there is none to report.
+pub(super) fn single_send_error(error: anyhow::Error, unknown: bool, place: &str) -> anyhow::Error {
+    if unknown {
+        error.context(format!(
+            "outcome unknown: the server did not confirm the upload, so the file may already be \
+             stored; check {place} before uploading it again"
+        ))
+    } else {
+        error.context("single-call upload failed")
+    }
 }
 
 /// Upload a local file with chunking and progress bar.
@@ -1688,7 +2027,7 @@ async fn upload_file(
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow::anyhow!("invalid filename"))?;
 
-    let token_str = resolve_auth(ctx.profile_name, ctx.flag_token, ctx.config_dir)?;
+    let mut client = UploadClient::connect(ctx).await?;
 
     if !ctx.output.quiet {
         eprintln!("Uploading {} ({})", filename, format_bytes(file_size));
@@ -1697,11 +2036,9 @@ async fn upload_file(
     // Use single-call upload for small files (≤ 4 MB)
     if file_size <= api::upload::SINGLE_CALL_MAX_SIZE {
         let file_data = std::fs::read(path).context("failed to read file")?;
-        let client = ApiClient::new(ctx.api_base, Some(token_str.clone()))
-            .context("failed to create API client")?;
 
         let resp = api::upload::single_call_upload(
-            &token_str,
+            client.bearer(),
             ctx.api_base,
             workspace,
             "workspace",
@@ -1710,42 +2047,19 @@ async fn upload_file(
             file_data,
         )
         .await
-        .context("single-call upload failed")?;
+        .map_err(|e| {
+            let unknown = api::upload::send_outcome_is_unknown(&e);
+            single_send_error(anyhow::Error::from(e), unknown, "the destination folder")
+        })?;
 
-        let upload_id = resp
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
-
-        // The API may return new_file_id immediately or after brief processing.
-        // Poll if not immediately available.
-        let mut new_file_id = resp
-            .get("new_file_id")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        if new_file_id.is_none() && !upload_id.is_empty() {
-            let final_status = poll_upload_completion(&client, &upload_id, 30).await?;
-            if final_status == "stored" || final_status == "complete" {
-                let details = api::upload::get_upload_status(&client, &upload_id)
-                    .await
-                    .ok();
-                new_file_id = details
-                    .as_ref()
-                    .and_then(|d| d.get("session"))
-                    .and_then(|s| s.get("new_file_id"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-            }
-        }
+        let new_file_id = single_call_node(&mut client, &resp, file_size).await?;
 
         let value = json!({
             "status": "uploaded",
             "filename": filename,
             "size": file_size,
             "size_human": format_bytes(file_size),
-            "upload_id": if upload_id.is_empty() { None } else { Some(&upload_id) },
+            "upload_id": response_id(&resp, "id"),
             "new_file_id": new_file_id.as_deref().unwrap_or("unknown"),
             "final_status": "stored",
         });
@@ -1753,14 +2067,13 @@ async fn upload_file(
         return Ok(());
     }
 
-    // Multi-step chunked upload for larger files
-    let client = ApiClient::new(ctx.api_base, Some(token_str.clone()))
-        .context("failed to create API client")?;
-
-    let plan = resolve_chunk_plan(&client, workspace, folder, file_size).await?;
+    // Multi-step chunked upload for larger files. The file is opened before the
+    // session exists, so an unreadable one leaves no session behind.
+    let mut file_handle = std::fs::File::open(path).context("failed to open file for reading")?;
+    let plan = resolve_chunk_plan(client.api(), workspace, folder, file_size).await?;
 
     let session = api::upload::create_upload_session(
-        &client,
+        client.api(),
         workspace,
         "workspace",
         folder,
@@ -1777,42 +2090,27 @@ async fn upload_file(
         .to_owned();
 
     let pb = create_progress_bar(file_size, ctx.output.quiet, ctx.output.no_color);
-    let mut file_handle = std::fs::File::open(path).context("failed to open file for reading")?;
-    send_chunks(
+    let seen = send_file(
+        &mut client,
         &mut file_handle,
         file_size,
-        &token_str,
-        ctx.api_base,
         &upload_id,
         &pb,
         plan,
     )
     .await?;
 
-    api::upload::complete_upload(&client, &upload_id)
-        .await
-        .context("failed to complete upload")?;
+    let policy = client.wait_policy(file_size);
+    let stored = wait_until_stored(&mut client, &upload_id, policy, seen).await?;
 
-    let final_status = poll_upload_completion(&client, &upload_id, 60).await?;
-
-    let final_details = api::upload::get_upload_status(&client, &upload_id)
-        .await
-        .ok();
-    let new_file_id = final_details
-        .as_ref()
-        .and_then(|d| d.get("session"))
-        .and_then(|s| s.get("new_file_id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-
-    // `poll_upload_completion` returns ONLY "stored" or "complete" — every other
-    // status either bails or times out — so this branch fires only on "complete",
+    // `wait_until_stored` returns ONLY "stored" or "complete" — every other
+    // status is an error — so this branch fires only on "complete",
     // which that fn already treats as terminal success. On a finished session the
     // DELETE reaps the session record and leaves the stored file alone (the web
     // client does the same on every successful upload), so this is session
     // reaping, not cancellation. Reads like data loss; is not.
-    if final_status != "stored" {
-        let _ = api::upload::cancel_upload(&client, &upload_id).await;
+    if stored.status != "stored" {
+        let _ = api::upload::cancel_upload(client.api(), &upload_id).await;
     }
 
     let value = json!({
@@ -1821,8 +2119,8 @@ async fn upload_file(
         "size": file_size,
         "size_human": format_bytes(file_size),
         "upload_id": upload_id,
-        "new_file_id": new_file_id,
-        "final_status": final_status,
+        "new_file_id": stored.node_id.as_deref().unwrap_or("unknown"),
+        "final_status": stored.status,
     });
     ctx.output.render(&value)?;
     Ok(())
@@ -1840,7 +2138,7 @@ async fn upload_text(
     content: &str,
     folder: &str,
 ) -> Result<()> {
-    let token_str = resolve_auth(ctx.profile_name, ctx.flag_token, ctx.config_dir)?;
+    let mut client = UploadClient::connect(ctx).await?;
 
     let content_bytes = content.as_bytes();
     let file_size = u64::try_from(content_bytes.len()).context("content size exceeds u64 range")?;
@@ -1851,11 +2149,8 @@ async fn upload_text(
 
     // Use single-call upload for small content (≤ 4 MB)
     if file_size <= api::upload::SINGLE_CALL_MAX_SIZE {
-        let client = ApiClient::new(ctx.api_base, Some(token_str.clone()))
-            .context("failed to create API client")?;
-
         let resp = api::upload::single_call_upload(
-            &token_str,
+            client.bearer(),
             ctx.api_base,
             instance_id,
             profile_type,
@@ -1864,33 +2159,12 @@ async fn upload_text(
             content_bytes.to_vec(),
         )
         .await
-        .context("single-call upload failed")?;
+        .map_err(|e| {
+            let unknown = api::upload::send_outcome_is_unknown(&e);
+            single_send_error(anyhow::Error::from(e), unknown, "the destination folder")
+        })?;
 
-        let upload_id = resp
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
-
-        let mut new_file_id = resp
-            .get("new_file_id")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        if new_file_id.is_none() && !upload_id.is_empty() {
-            let final_status = poll_upload_completion(&client, &upload_id, 30).await?;
-            if final_status == "stored" || final_status == "complete" {
-                let details = api::upload::get_upload_status(&client, &upload_id)
-                    .await
-                    .ok();
-                new_file_id = details
-                    .as_ref()
-                    .and_then(|d| d.get("session"))
-                    .and_then(|s| s.get("new_file_id"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-            }
-        }
+        let new_file_id = single_call_node(&mut client, &resp, file_size).await?;
 
         let value = json!({
             "status": "uploaded",
@@ -1904,11 +2178,8 @@ async fn upload_text(
     }
 
     // Multi-step chunked upload for larger content
-    let client = ApiClient::new(ctx.api_base, Some(token_str.clone()))
-        .context("failed to create API client")?;
-
     let session = api::upload::create_upload_session(
-        &client,
+        client.api(),
         instance_id,
         profile_type,
         folder,
@@ -1927,31 +2198,39 @@ async fn upload_text(
     // Upload as single chunk — it is also the last, so it carries the
     // whole-file CRC-32C.
     let integrity = ChunkIntegrity::for_only_chunk(content_bytes);
-    api::upload::upload_chunk(
-        &token_str,
-        ctx.api_base,
-        &upload_id,
-        1,
-        content_bytes.to_vec(),
-        &integrity,
-    )
-    .await
-    .context("failed to upload content")?;
+    let sent = client
+        .send_chunk(
+            SessionKind::Storage,
+            &upload_id,
+            1,
+            content_bytes.to_vec(),
+            &integrity,
+        )
+        .await;
+    let seen = if let Err(e) = sent {
+        let failure = SendFailure {
+            error: anyhow::Error::from(e).context("failed to upload content"),
+            may_have_finished: true,
+        };
+        let details = client
+            .settle_failed_send(SessionKind::Storage, &upload_id, failure)
+            .await?;
+        Some(details)
+    } else {
+        complete_session(&mut client, &upload_id).await?
+    };
 
-    api::upload::complete_upload(&client, &upload_id)
-        .await
-        .context("failed to complete upload")?;
+    let policy = client.wait_policy(file_size);
+    let stored = wait_until_stored(&mut client, &upload_id, policy, seen).await?;
 
-    let final_status = poll_upload_completion(&client, &upload_id, 30).await?;
-
-    // `poll_upload_completion` returns ONLY "stored" or "complete" — every other
-    // status either bails or times out — so this branch fires only on "complete",
+    // `wait_until_stored` returns ONLY "stored" or "complete" — every other
+    // status is an error — so this branch fires only on "complete",
     // which that fn already treats as terminal success. On a finished session the
     // DELETE reaps the session record and leaves the stored file alone (the web
     // client does the same on every successful upload), so this is session
     // reaping, not cancellation. Reads like data loss; is not.
-    if final_status != "stored" {
-        let _ = api::upload::cancel_upload(&client, &upload_id).await;
+    if stored.status != "stored" {
+        let _ = api::upload::cancel_upload(client.api(), &upload_id).await;
     }
 
     let value = json!({
@@ -2043,16 +2322,15 @@ async fn stream_file(
         );
     }
     let data_bytes = bytes::Bytes::from(data);
-    let token_str = resolve_auth(ctx.profile_name, ctx.flag_token, ctx.config_dir)?;
-    let client = ApiClient::new(ctx.api_base, Some(token_str.clone()))
-        .context("failed to create API client")?;
+    // Resolved after the input is read, which can take long for a pipe.
+    let mut client = UploadClient::connect(ctx).await?;
 
     if !ctx.output.quiet {
         eprintln!("Streaming upload {} ({})", filename, format_bytes(data_len));
     }
 
     let session = api::upload::create_stream_session(
-        &client,
+        client.api(),
         instance_id,
         profile_type,
         folder,
@@ -2089,8 +2367,8 @@ async fn stream_file(
     };
 
     let result = api::upload::stream_upload(
-        &token_str,
-        ctx.api_base,
+        client.bearer(),
+        client.api_base(),
         &upload_id,
         data_bytes,
         hash,
@@ -2099,36 +2377,16 @@ async fn stream_file(
     .await
     .context("failed to stream upload data");
 
-    match result {
-        Ok(_) => {
-            spinner.finish_with_message(format!(
-                "{} ({}) — complete",
-                filename,
-                format_bytes(data_len)
-            ));
-        }
-        Err(e) => {
-            spinner.finish_with_message("failed");
-            let _ = api::upload::cancel_upload(&client, &upload_id).await;
-            return Err(e);
-        }
+    let stored = finish_stream(&mut client, &upload_id, data_len, result).await;
+    match &stored {
+        Ok(_) => spinner.finish_with_message(format!(
+            "{} ({}) — complete",
+            filename,
+            format_bytes(data_len)
+        )),
+        Err(_) => spinner.finish_with_message("failed"),
     }
-
-    let final_details = api::upload::get_upload_status(&client, &upload_id)
-        .await
-        .ok();
-    let final_status = final_details
-        .as_ref()
-        .and_then(|d| d.get("session"))
-        .and_then(|s| s.get("status"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let new_file_id = final_details
-        .as_ref()
-        .and_then(|d| d.get("session"))
-        .and_then(|s| s.get("new_file_id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+    let stored = stored?;
 
     let value = json!({
         "status": "uploaded",
@@ -2137,11 +2395,35 @@ async fn stream_file(
         "size": data_len,
         "size_human": format_bytes(data_len),
         "upload_id": upload_id,
-        "new_file_id": new_file_id,
-        "final_status": final_status,
+        "new_file_id": stored.node_id.as_deref().unwrap_or("unknown"),
+        "final_status": stored.status,
     });
     ctx.output.render(&value)?;
     Ok(())
+}
+
+/// Follow a stream request to the outcome of its session. The stream finalizes
+/// the session by itself, so a failed request may still have stored the file.
+async fn finish_stream(
+    client: &mut UploadClient<'_>,
+    upload_id: &str,
+    size: u64,
+    sent: Result<Value>,
+) -> Result<StoredUpload> {
+    let seen = if let Err(error) = sent {
+        let failure = SendFailure {
+            error,
+            may_have_finished: true,
+        };
+        let details = client
+            .settle_failed_send(SessionKind::Storage, upload_id, failure)
+            .await?;
+        Some(details)
+    } else {
+        None
+    };
+    let policy = client.wait_policy(size);
+    wait_until_stored(client, upload_id, policy, seen).await
 }
 
 /// Create a streaming upload session manually.
@@ -2202,7 +2484,19 @@ async fn stream_send(
     let value =
         api::upload::stream_upload(&token_str, ctx.api_base, upload_key, data, hash, hash_algo)
             .await
-            .context("failed to stream upload data")?;
+            .map_err(|e| {
+                let unknown = api::upload::send_outcome_is_unknown(&e);
+                let error = anyhow::Error::from(e).context("failed to stream upload data");
+                if unknown {
+                    error.context(format!(
+                        "outcome unknown: the server did not confirm the data, so upload \
+                         {upload_key} may already be stored. {}",
+                        status_hint(upload_key)
+                    ))
+                } else {
+                    error
+                }
+            })?;
     ctx.output.render(&value)?;
     Ok(())
 }
@@ -2259,7 +2553,8 @@ async fn upload_url(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::DEFAULT_CHUNK_SIZE;
 
     // ─── chunk planning: the 2 GB cap ──────────────────────────────────────
 
@@ -2281,7 +2576,8 @@ mod tests {
     #[test]
     fn a_ten_gigabyte_file_grows_its_chunks_to_fit_the_chunk_ceiling() {
         let ten_gb = 10 * 1024 * 1024 * 1024_u64;
-        let plan = super::plan_chunks(Some(&plan_limits()), ten_gb).expect("must be uploadable");
+        let plan = super::plan_chunks(Some(&plan_limits()), ten_gb, DEFAULT_CHUNK_SIZE)
+            .expect("must be uploadable");
         let chunks = ten_gb.div_ceil(plan.chunk_size as u64);
         assert!(
             chunks <= 500,
@@ -2304,7 +2600,8 @@ mod tests {
     /// granularity are unchanged for the common case.
     #[test]
     fn a_small_file_still_uses_four_megabyte_chunks() {
-        let plan = super::plan_chunks(Some(&plan_limits()), 50 * 1024 * 1024).expect("ok");
+        let plan = super::plan_chunks(Some(&plan_limits()), 50 * 1024 * 1024, DEFAULT_CHUNK_SIZE)
+            .expect("ok");
         assert_eq!(plan.chunk_size, super::DEFAULT_CHUNK_SIZE);
     }
 
@@ -2312,8 +2609,12 @@ mod tests {
     /// most of it — that is the difference this change is really about.
     #[test]
     fn an_oversize_file_is_refused_before_anything_is_uploaded() {
-        let err = super::plan_chunks(Some(&plan_limits()), 50 * 1024 * 1024 * 1024)
-            .expect_err("50 GB exceeds the 40 GB plan maximum");
+        let err = super::plan_chunks(
+            Some(&plan_limits()),
+            50 * 1024 * 1024 * 1024,
+            DEFAULT_CHUNK_SIZE,
+        )
+        .expect_err("50 GB exceeds the 40 GB plan maximum");
         let msg = err.to_string();
         assert!(
             msg.contains("40") && msg.contains("refusing before starting"),
@@ -2332,7 +2633,7 @@ mod tests {
             Some(serde_json::json!({"limits": {"chunk_size": 0, "chunks": 0, "size": 0}})),
             Some(serde_json::json!({"limits": {"chunk_size": "big"}})),
         ] {
-            let plan = super::plan_chunks(limits.as_ref(), 100 * 1024 * 1024)
+            let plan = super::plan_chunks(limits.as_ref(), 100 * 1024 * 1024, DEFAULT_CHUNK_SIZE)
                 .expect("a bad limits payload must not fail the upload");
             assert_eq!(
                 plan.chunk_size,
@@ -2349,7 +2650,7 @@ mod tests {
     fn limits_are_read_wrapped_or_unwrapped() {
         let flat = serde_json::json!({"chunk_size": 104_857_600_u64, "chunks": 500_u64});
         let ten_gb = 10 * 1024 * 1024 * 1024_u64;
-        let plan = super::plan_chunks(Some(&flat), ten_gb).expect("ok");
+        let plan = super::plan_chunks(Some(&flat), ten_gb, DEFAULT_CHUNK_SIZE).expect("ok");
         assert!(ten_gb.div_ceil(plan.chunk_size as u64) <= 500);
     }
 
@@ -2422,7 +2723,7 @@ mod tests {
 
     // ─── CRC-32C on the sequential chunk loop ──────────────────────────────
 
-    use super::{ApiClient, ChunkPlan, ProgressBar, poll_upload_completion, send_chunks};
+    use super::{ApiClient, ChunkPlan, ProgressBar, send_chunks};
 
     /// Minimal scripted loopback server: answers request `i` with
     /// `responses[i]` (the last repeats) and records each request line.
@@ -2526,16 +2827,18 @@ mod tests {
         std::fs::write(&path, &data).expect("write temp file");
         let (base, log) = scripted_server(vec![(200, r#"{"result":"yes"}"#)]).await;
         let mut handle = std::fs::File::open(&path).expect("open temp file");
+        let output = quiet_output();
+        let ctx = context(&output, &base, Some("tok"), Path::new("/nonexistent"));
         let result = send_chunks(
+            &mut quick_client(&ctx, "tok"),
             &mut handle,
             declared,
-            "tok",
-            &base,
             "sess",
             &ProgressBar::hidden(),
             ChunkPlan { chunk_size },
         )
-        .await;
+        .await
+        .map_err(|failure| failure.error);
         let _ = std::fs::remove_file(&path);
         let lines = log.lock().expect("log lock").clone();
         (data, result, lines)
@@ -2619,6 +2922,13 @@ mod tests {
         }
     }
 
+    async fn wait_for(base: &str) -> anyhow::Result<super::StoredUpload> {
+        let output = quiet_output();
+        let ctx = context(&output, base, Some("tok"), Path::new("/nonexistent"));
+        let mut client = quick_client(&ctx, "tok");
+        super::wait_until_stored(&mut client, "sess", quick_policy(0), None).await
+    }
+
     #[tokio::test]
     async fn poll_treats_crc32c_assembly_failure_as_terminal() {
         let (base, log) = scripted_server(vec![(
@@ -2626,8 +2936,7 @@ mod tests {
             r#"{"result":"yes","session":{"status":"assembly_failed","file_crc32c":"7a3c19e4","integrity_failure":{"reason":"file_crc32c_mismatch","expected_crc32c":"7a3c19e4","computed_crc32c":"1c2f9a07","error_code":10778}}}"#,
         )])
         .await;
-        let client = ApiClient::new(&base, Some("tok".to_owned())).expect("client");
-        let err = poll_upload_completion(&client, "sess", 5)
+        let err = wait_for(&base)
             .await
             .expect_err("assembly_failed is a failure");
         let msg = format!("{err:#}");
@@ -2651,10 +2960,1101 @@ mod tests {
             r#"{"result":"yes","session":{"status":"uploading"}}"#,
         )])
         .await;
-        let client = ApiClient::new(&base, Some("tok".to_owned())).expect("client");
-        let err = poll_upload_completion(&client, "sess", 1)
+        let err = wait_for(&base)
             .await
             .expect_err("a non-terminal status is not success");
         assert!(format!("{err:#}").contains("uploading"));
+    }
+
+    // ─── Whole upload flows against a routed loopback server ───────────────
+
+    use super::session::{UploadClient, WaitPolicy};
+    use super::{BatchJob, ResolvedInput, batch_summary, batch_verdict, upload_all};
+    use crate::commands::CommandContext;
+    use fastio_cli::auth::credentials::{CredentialsFile, StoredCredentials};
+    use fastio_cli::output::{OutputConfig, OutputFormat};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// One request as the server saw it.
+    #[derive(Clone, Debug)]
+    pub(in crate::commands) struct Seen {
+        /// `METHOD /path?query`
+        pub(in crate::commands) line: String,
+        pub(in crate::commands) bearer: String,
+        pub(in crate::commands) body: String,
+    }
+
+    pub(in crate::commands) type Requests = Arc<Mutex<Vec<Seen>>>;
+
+    /// Loopback server answering each request with `route(request)`; `None`
+    /// drops the connection without an answer.
+    pub(in crate::commands) async fn routed_server(
+        route: impl Fn(&Seen) -> Option<(u16, String)> + Send + 'static,
+    ) -> (String, Requests) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let log: Requests = Arc::default();
+        let sink = Arc::clone(&log);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = vec![0u8; 64 * 1024];
+                let mut want = usize::MAX;
+                let mut head = String::new();
+                while buf.len() < want {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                    if head.is_empty()
+                        && let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                        let len = header(&head, "content-length")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        want = end + 4 + len;
+                    }
+                }
+                if head.is_empty() {
+                    continue;
+                }
+                let line = head.lines().next().unwrap_or_default();
+                let seen = Seen {
+                    line: line.trim_end_matches(" HTTP/1.1").to_owned(),
+                    bearer: header(&head, "authorization")
+                        .unwrap_or_default()
+                        .trim_start_matches("Bearer ")
+                        .to_owned(),
+                    body: String::from_utf8_lossy(&buf[head.len() + 4..]).into_owned(),
+                };
+                let answer = route(&seen);
+                sink.lock().expect("log lock").push(seen);
+                let Some((status, body)) = answer else {
+                    continue;
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        (format!("http://{addr}"), log)
+    }
+
+    fn header(head: &str, name: &str) -> Option<String> {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    }
+
+    pub(in crate::commands) fn count(log: &Requests, needle: &str) -> usize {
+        let log = log.lock().expect("log lock");
+        log.iter().filter(|r| r.line.contains(needle)).count()
+    }
+
+    #[allow(clippy::unnecessary_wraps)] // the shape a route returns
+    pub(in crate::commands) fn ok(body: &str) -> Option<(u16, String)> {
+        Some((200, body.to_owned()))
+    }
+
+    fn details(status: &str) -> Option<(u16, String)> {
+        ok(&format!(
+            r#"{{"result":true,"session":{{"status":"{status}","new_file_id":"node-1"}}}}"#
+        ))
+    }
+
+    #[allow(clippy::unnecessary_wraps)] // the shape a route returns
+    pub(in crate::commands) fn refusal(status: u16, code: u32) -> Option<(u16, String)> {
+        Some((
+            status,
+            format!(r#"{{"result":false,"error":{{"code":{code},"text":"refused"}}}}"#),
+        ))
+    }
+
+    fn quick_policy(_size: u64) -> WaitPolicy {
+        WaitPolicy {
+            deadline: Duration::from_millis(300),
+            interval: Duration::from_millis(5),
+            long_poll: Duration::ZERO,
+        }
+    }
+
+    /// A temp directory removed on drop.
+    pub(in crate::commands) struct Scratch(pub(in crate::commands) PathBuf);
+
+    impl Scratch {
+        pub(in crate::commands) fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("fastio-up-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create scratch dir");
+            Self(dir)
+        }
+
+        pub(in crate::commands) fn file(&self, name: &str, len: usize) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+            std::fs::write(&path, vec![7u8; len]).expect("write scratch file");
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(in crate::commands) fn quiet_output() -> OutputConfig {
+        OutputConfig {
+            format: OutputFormat::Json,
+            fields: None,
+            no_color: true,
+            quiet: true,
+            detail: None,
+            page_flags: Vec::new(),
+        }
+    }
+
+    pub(in crate::commands) fn context<'a>(
+        output: &'a OutputConfig,
+        base: &'a str,
+        flag_token: Option<&'a str>,
+        config_dir: &'a Path,
+    ) -> CommandContext<'a> {
+        CommandContext {
+            output,
+            profile_name: "default",
+            api_base: base,
+            flag_token,
+            config_dir,
+        }
+    }
+
+    fn quick_client<'a>(ctx: &CommandContext<'a>, bearer: &str) -> UploadClient<'a> {
+        let api = ApiClient::new(ctx.api_base, Some(bearer.to_owned())).expect("client");
+        UploadClient::from_client(ctx, api).with_wait_policy(quick_policy)
+    }
+
+    fn input(path: &Path, relative_path: Option<&str>) -> ResolvedInput {
+        ResolvedInput {
+            absolute_path: path.to_path_buf(),
+            filename: path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("name")
+                .to_owned(),
+            relative_path: relative_path.map(ToOwned::to_owned),
+            size: std::fs::metadata(path).expect("stat").len(),
+        }
+    }
+
+    /// Run a multi-file upload and return its summary and exit verdict.
+    async fn run_batch(
+        base: &str,
+        dir: &Scratch,
+        inputs: &[ResolvedInput],
+    ) -> (serde_json::Value, anyhow::Result<()>) {
+        let output = quiet_output();
+        let ctx = context(&output, base, Some("tok"), &dir.0);
+        let mut client = quick_client(&ctx, "tok");
+        let job = BatchJob {
+            workspace: "1",
+            folder: "root",
+            creator: None,
+            inputs,
+            skipped: 0,
+        };
+        let run = upload_all(&ctx, &mut client, &job).await;
+        (
+            batch_summary(&run, &job),
+            batch_verdict(&run, inputs.len(), false),
+        )
+    }
+
+    /// Send a 128-byte file as two chunks through a session `sess`.
+    async fn send_two_chunks(
+        base: &str,
+        dir: &Scratch,
+        flag_token: Option<&str>,
+        bearer: &str,
+    ) -> anyhow::Result<super::StoredUpload> {
+        let output = quiet_output();
+        let ctx = context(&output, base, flag_token, &dir.0);
+        let mut client = quick_client(&ctx, bearer);
+        let path = dir.file("two-chunks.bin", 128);
+        let mut handle = std::fs::File::open(path).expect("open");
+        let seen = super::send_file(
+            &mut client,
+            &mut handle,
+            128,
+            "sess",
+            &ProgressBar::hidden(),
+            ChunkPlan { chunk_size: 64 },
+        )
+        .await?;
+        super::wait_until_stored(&mut client, "sess", quick_policy(0), seen).await
+    }
+
+    const LARGE: usize = 4 * 1024 * 1024 + 1;
+
+    #[tokio::test]
+    async fn large_tree_files_keep_their_folder() {
+        let dir = Scratch::new("tree");
+        let (base, log) = routed_server(|r| {
+            if r.line == "POST /upload/" {
+                ok(r#"{"result":true,"id":"sess"}"#)
+            } else if r.line.contains("/details/") {
+                details("complete")
+            } else {
+                ok(r#"{"result":true}"#)
+            }
+        })
+        .await;
+        let inputs = [input(&dir.file("a/video.mp4", LARGE), Some("a/"))];
+        let (summary, verdict) = run_batch(&base, &dir, &inputs).await;
+        verdict.expect("stored");
+        assert_eq!(summary["succeeded"][0]["node_id"], "node-1");
+        let log = log.lock().expect("log lock");
+        let create = log
+            .iter()
+            .find(|r| r.line == "POST /upload/")
+            .expect("session create");
+        assert!(
+            create.body.contains("relative_path=a%2F"),
+            "{}",
+            create.body
+        );
+    }
+
+    /// Store a browser sign-in, with the fields that `auth login` stores.
+    pub(in crate::commands) fn write_sign_in(
+        dir: &Path,
+        token: &str,
+        refresh: Option<&str>,
+        expires_in: i64,
+    ) {
+        let creds = StoredCredentials {
+            token: Some(token.to_owned().into()),
+            refresh_token: refresh.map(|r| r.to_owned().into()),
+            api_key: None,
+            expires_at: Some(chrono::Utc::now().timestamp() + expires_in),
+            user_id: None,
+            email: None,
+            auth_method: Some("pkce".to_owned()),
+            scopes: None,
+        };
+        let mut file = CredentialsFile::load(dir).expect("load credentials");
+        file.set("default", creds, dir).expect("store credentials");
+    }
+
+    #[tokio::test]
+    async fn a_refused_chunk_is_sent_again_with_the_renewed_token() {
+        if crate::commands::credential_given(None) {
+            return; // the environment overrides the stored sign-in
+        }
+        let dir = Scratch::new("renew401");
+        write_sign_in(&dir.0, "old", Some("refresh"), 86_400);
+        let config = dir.0.clone();
+        let (base, log) = routed_server(move |r| {
+            if r.line.contains("/details/") {
+                details("complete")
+            } else if r.line.contains("order=2") && r.bearer == "old" {
+                write_sign_in(&config, "new", Some("refresh"), 86_400);
+                refusal(401, 10011)
+            } else {
+                ok(r#"{"result":true}"#)
+            }
+        })
+        .await;
+        send_two_chunks(&base, &dir, None, "old")
+            .await
+            .expect("the renewed token is accepted");
+        assert_eq!(count(&log, "order=1"), 1);
+        assert_eq!(count(&log, "order=2"), 2);
+        assert_eq!(count(&log, "DELETE"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_token_near_expiry_is_renewed_before_the_next_chunk() {
+        if crate::commands::credential_given(None) {
+            return; // the environment overrides the stored sign-in
+        }
+        let dir = Scratch::new("renewsoon");
+        write_sign_in(&dir.0, "old", Some("refresh"), 60);
+        let (base, log) = routed_server(|r| {
+            if r.line.contains("/oauth/token/") {
+                ok(r#"{"access_token":"new","token_type":"Bearer","expires_in":3600}"#)
+            } else if r.line.contains("/details/") {
+                details("complete")
+            } else {
+                ok(r#"{"result":true}"#)
+            }
+        })
+        .await;
+        send_two_chunks(&base, &dir, None, "old")
+            .await
+            .expect("upload succeeds");
+        assert_eq!(count(&log, "/oauth/token/"), 1);
+        let log = log.lock().expect("log lock");
+        assert!(
+            log.iter()
+                .filter(|r| r.line.contains("/chunk/"))
+                .all(|r| r.bearer == "new"),
+            "{log:?}"
+        );
+    }
+
+    /// A sign-in to the same profile during an upload is not used for the rest
+    /// of it, whether the first token is refused or about to expire.
+    #[tokio::test]
+    async fn another_login_in_the_profile_is_never_adopted() {
+        if crate::commands::credential_given(None) {
+            return; // the environment overrides the stored sign-in
+        }
+        for (tag, expires_in, other) in [
+            ("refused", 86_400, Some("refresh-b")),
+            ("expiring", 60, Some("refresh-b")),
+            ("without-refresh", 86_400, None),
+        ] {
+            let dir = Scratch::new(&format!("otherlogin-{tag}"));
+            write_sign_in(&dir.0, "a", Some("refresh-a"), expires_in);
+            let config = dir.0.clone();
+            let (base, log) = routed_server(move |r| {
+                if r.line.contains("/oauth/token/") {
+                    refusal(503, 1)
+                } else if r.line.contains("order=1") {
+                    write_sign_in(&config, "b", other, 86_400);
+                    ok(r#"{"result":true}"#)
+                } else if r.line.contains("/chunk/") {
+                    refusal(401, 10011)
+                } else {
+                    details("uploading")
+                }
+            })
+            .await;
+            let err = send_two_chunks(&base, &dir, None, "a")
+                .await
+                .expect_err("the first login is refused");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("signed out or now holds another"), "{msg}");
+            let log = log.lock().expect("log lock");
+            assert!(log.iter().all(|r| r.bearer != "b"), "{tag}: {log:?}");
+        }
+    }
+
+    /// Only the selected profile can renew a token, not `default` holding the
+    /// same one.
+    #[tokio::test]
+    async fn a_token_is_never_renewed_through_another_profile() {
+        if crate::commands::credential_given(None) {
+            return; // the environment overrides the stored sign-in
+        }
+        let dir = Scratch::new("otherprofile");
+        write_sign_in(&dir.0, "old", Some("refresh"), 86_400);
+        let output = quiet_output();
+        let ctx = CommandContext {
+            profile_name: "work",
+            ..context(&output, "http://127.0.0.1:1", None, &dir.0)
+        };
+        let mut client = quick_client(&ctx, "old");
+        write_sign_in(&dir.0, "new", Some("refresh"), 86_400);
+        assert!(!client.renew_after_refusal().await);
+        assert_eq!(client.bearer(), "old");
+    }
+
+    #[tokio::test]
+    async fn a_given_token_is_never_replaced_by_the_stored_one() {
+        let dir = Scratch::new("giventoken");
+        write_sign_in(&dir.0, "stored", Some("refresh"), 86_400);
+        let (base, log) = routed_server(|r| {
+            if r.line.contains("/chunk/") {
+                refusal(401, 10011)
+            } else {
+                ok(r#"{"result":true}"#)
+            }
+        })
+        .await;
+        send_two_chunks(&base, &dir, Some("given"), "given")
+            .await
+            .expect_err("a refused token fails the upload");
+        assert_eq!(count(&log, "/chunk/"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_batch_does_not_stop_later_batches() {
+        let dir = Scratch::new("batch406");
+        let (base, _log) = routed_server(|r| {
+            if r.body.contains("f000.txt") {
+                refusal(406, 113_702)
+            } else {
+                ok(
+                    r#"{"result":true,"results":[{"index":0,"filename":"f200.txt","status":"ok","upload_id":"s","node_id":"n"}]}"#,
+                )
+            }
+        })
+        .await;
+        let inputs: Vec<_> = (0..201)
+            .map(|i| input(&dir.file(&format!("f{i:03}.txt"), 1), None))
+            .collect();
+        let (summary, verdict) = run_batch(&base, &dir, &inputs).await;
+        assert_eq!(summary["count_total"], 201);
+        assert_eq!(summary["count_errored"], 200);
+        assert_eq!(summary["succeeded"][0]["filename"], "f200.txt");
+        assert_eq!(summary["errored"][0]["error_code"], 113_702);
+        verdict.expect_err("a partial failure exits non-zero");
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_or_spent_account_stops_the_run() {
+        for status in [401, 402] {
+            let dir = Scratch::new(&format!("stop{status}"));
+            let (base, log) = routed_server(move |_| refusal(status, 10713)).await;
+            let inputs: Vec<_> = (0..201)
+                .map(|i| input(&dir.file(&format!("f{i:03}.txt"), 1), None))
+                .collect();
+            let (summary, _) = run_batch(&base, &dir, &inputs).await;
+            assert_eq!(count(&log, "/upload/batch/"), 1, "HTTP {status}");
+            assert_eq!(summary["count_errored"], 201);
+            let last = summary["errored"][200]["error_message"]
+                .as_str()
+                .expect("message");
+            assert!(last.contains("not uploaded"), "{last}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_without_a_clear_answer_is_reported_as_unknown() {
+        for status in [None, Some(502), Some(504)] {
+            let dir = Scratch::new(&format!("unknown{status:?}"));
+            let (base, log) =
+                routed_server(move |_| status.map(|s| (s, "<html></html>".to_owned()))).await;
+            let inputs = [input(&dir.file("a.txt", 1), None)];
+            let (summary, _) = run_batch(&base, &dir, &inputs).await;
+            let message = summary["errored"][0]["error_message"]
+                .as_str()
+                .expect("message");
+            assert!(message.contains("outcome unknown"), "{status:?}: {message}");
+            assert_eq!(count(&log, "/upload/batch/"), 1, "{status:?}: sent once");
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_files_without_a_node_are_followed_to_their_outcome() {
+        let dir = Scratch::new("pending");
+        let (base, _log) = routed_server(|r| {
+            if r.line.contains("/upload/batch/") {
+                let rows: Vec<String> = ["done", "failed", "slow"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        format!(
+                            r#"{{"index":{i},"filename":"{id}.txt","status":"ok","upload_id":"{id}","node_id":null}}"#
+                        )
+                    })
+                    .collect();
+                ok(&format!(r#"{{"result":true,"results":[{}]}}"#, rows.join(",")))
+            } else if r.line.contains("/done/") {
+                details("complete")
+            } else if r.line.contains("/failed/") {
+                details("store_failed")
+            } else {
+                details("storing")
+            }
+        })
+        .await;
+        let inputs =
+            ["done.txt", "failed.txt", "slow.txt"].map(|name| input(&dir.file(name, 1), None));
+        let (summary, verdict) = run_batch(&base, &dir, &inputs).await;
+        assert_eq!(summary["succeeded"][0]["filename"], "done.txt");
+        assert_eq!(summary["succeeded"][0]["node_id"], "node-1");
+        assert_eq!(summary["errored"][0]["filename"], "failed.txt");
+        assert_eq!(summary["pending"][0]["filename"], "slow.txt");
+        assert_eq!(summary["count_succeeded"], 1);
+        verdict.expect_err("a pending file is not a success");
+    }
+
+    /// A batch response accepting `ids` without a node for any of them.
+    fn accepted(ids: &[&str]) -> Option<(u16, String)> {
+        let rows: Vec<String> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                format!(
+                    r#"{{"index":{i},"filename":"{i}.txt","status":"ok","upload_id":"{id}","node_id":null}}"#
+                )
+            })
+            .collect();
+        ok(&format!(
+            r#"{{"result":true,"results":[{}]}}"#,
+            rows.join(",")
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_batch_file_whose_status_is_refused_is_an_error_with_the_cause() {
+        for (status, code, reads) in [(404, 10_509, 2), (401, 10_011, 1)] {
+            let dir = Scratch::new(&format!("status{status}"));
+            let (base, log) = routed_server(move |r| {
+                if r.line.contains("/upload/batch/") {
+                    accepted(&["s0", "s1"])
+                } else {
+                    refusal(status, code)
+                }
+            })
+            .await;
+            let inputs = ["0.txt", "1.txt"].map(|name| input(&dir.file(name, 1), None));
+            let (summary, _) = run_batch(&base, &dir, &inputs).await;
+            assert_eq!(summary["count_pending"], 0, "HTTP {status}");
+            assert_eq!(summary["count_errored"], 2);
+            for (row, id) in [(0, "s0"), (1, "s1")] {
+                assert_eq!(summary["errored"][row]["error_code"], code);
+                let message = summary["errored"][row]["error_message"]
+                    .as_str()
+                    .expect("message");
+                assert!(message.contains("refused"), "{message}");
+                assert!(message.contains(id), "{message}");
+            }
+            assert_eq!(count(&log, "/details/"), reads, "HTTP {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_file_whose_status_is_refused_is_an_error_with_the_cause() {
+        let dir = Scratch::new("largestatus");
+        let (base, _log) = routed_server(|r| {
+            if r.line == "POST /upload/" {
+                ok(r#"{"result":true,"id":"sess"}"#)
+            } else if r.line.contains("/details/") {
+                refusal(404, 10_509)
+            } else {
+                ok(r#"{"result":true}"#)
+            }
+        })
+        .await;
+        let inputs = [input(&dir.file("big.bin", LARGE), None)];
+        let (summary, _) = run_batch(&base, &dir, &inputs).await;
+        assert_eq!(summary["count_pending"], 0);
+        assert_eq!(summary["errored"][0]["error_code"], 10_509);
+    }
+
+    /// Every input gets one outcome, whatever rows the server returns.
+    #[tokio::test]
+    async fn each_batch_file_gets_exactly_one_outcome() {
+        let dir = Scratch::new("batchrows");
+        let (base, _log) = routed_server(|_| {
+            ok(r#"{"result":true,"results":[
+                {"index":0,"filename":"0.txt","status":"ok","node_id":"n0"},
+                {"index":0,"filename":"0.txt","status":"error","error_code":1},
+                {"index":2,"filename":"2.txt","status":"ok","node_id":" ","upload_id":" "},
+                {"index":3,"filename":"3.txt","status":"error","error_code":194937,
+                 "error_message":"size not valid"},
+                {"index":4,"filename":"other","status":"ok","node_id":"n4"},
+                {"index":9,"filename":"9.txt","status":"error","error_code":1}
+            ]}"#)
+        })
+        .await;
+        let inputs: Vec<_> = [
+            ("0.txt", 1),
+            ("1.txt", 1),
+            ("2.txt", 1),
+            ("3.txt", 0),
+            ("4.txt", 1),
+        ]
+        .iter()
+        .map(|(name, len)| input(&dir.file(name, *len), None))
+        .collect();
+        let (summary, verdict) = run_batch(&base, &dir, &inputs).await;
+        verdict.expect_err("not every file is stored");
+        assert_eq!(summary["count_succeeded"], 1, "{summary}");
+        assert_eq!(summary["succeeded"][0]["filename"], "4.txt");
+        let errored = summary["errored"].as_array().expect("rows");
+        assert_eq!(errored.len(), 4, "{summary}");
+        for (row, name) in errored.iter().zip(["0.txt", "1.txt", "2.txt"]) {
+            assert_eq!(row["filename"], name);
+            let message = row["error_message"].as_str().unwrap_or_default();
+            assert!(message.contains("outcome unknown"), "{row}");
+        }
+        assert_eq!(errored[3]["filename"], "3.txt");
+        assert_eq!(
+            errored[3]["error_message"],
+            "the file is empty, and empty files cannot be uploaded"
+        );
+    }
+
+    /// A rate limit longer than the time left ends the checks of every file.
+    #[tokio::test]
+    async fn a_long_rate_limit_ends_the_checks_of_the_whole_batch() {
+        let dir = Scratch::new("batchlimit");
+        let (base, log) = routed_server(|r| {
+            if r.line.contains("/upload/batch/") {
+                accepted(&["s0", "s1", "s2"])
+            } else {
+                Some((
+                    429,
+                    r#"{"result":false,"error":{"code":1671,"text":"slow down","params":{"retry_after_seconds":300}}}"#
+                        .to_owned(),
+                ))
+            }
+        })
+        .await;
+        let inputs = ["0.txt", "1.txt", "2.txt"].map(|name| input(&dir.file(name, 1), None));
+        let (summary, _) = run_batch(&base, &dir, &inputs).await;
+        assert_eq!(count(&log, "/details/"), 1, "no check before it is over");
+        assert_eq!(summary["count_pending"], 3, "{summary}");
+        for row in summary["pending"].as_array().expect("rows") {
+            let message = row["message"].as_str().unwrap_or_default();
+            assert!(message.contains("rate limit"), "{row}");
+        }
+    }
+
+    /// Each file that is not stored is named with its reason, on one clean line.
+    #[test]
+    fn problem_lines_name_every_file_with_its_reason() {
+        let run = super::BatchRun {
+            errored: vec![super::BatchEntryErr {
+                filename: "a\u{1b}[2J.txt".to_owned(),
+                relative_path: Some("sub/".to_owned()),
+                error_code: Some(1),
+                error_message: "no\nroom".to_owned(),
+                via: "batch",
+            }],
+            pending: vec![super::BatchEntryOk {
+                filename: "b.txt".to_owned(),
+                relative_path: None,
+                upload_id: Some("s".to_owned()),
+                node_id: None,
+                size: 1,
+                via: "batch",
+                note: Some("timed out".to_owned()),
+            }],
+            ..super::BatchRun::default()
+        };
+        let lines = super::problem_lines(&run);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("sub/a[2J.txt: no room"), "{lines:?}");
+        assert!(lines[1].contains("b.txt: timed out"), "{lines:?}");
+    }
+
+    /// The details read after a failed request decide the result, without a
+    /// second read.
+    #[tokio::test]
+    async fn a_failure_seen_after_a_failed_request_is_reported_as_it_is() {
+        for lost in ["order=2", "/complete/"] {
+            let dir = Scratch::new(&format!("seen{}", lost.trim_matches('/')));
+            let (base, log) = routed_server(move |r| {
+                if r.line.contains("/details/") {
+                    ok(r#"{"result":true,"session":{"status":"assembly_failed","integrity_failure":{"reason":"file_crc32c_mismatch","expected_crc32c":"7a3c19e4","computed_crc32c":"1c2f9a07"}}}"#)
+                } else if r.line.contains(lost) {
+                    Some((504, "<html></html>".to_owned()))
+                } else {
+                    ok(r#"{"result":true}"#)
+                }
+            })
+            .await;
+            let err = send_two_chunks(&base, &dir, Some("tok"), "tok")
+                .await
+                .expect_err("assembly failed");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("7a3c19e4"), "{lost}: {msg}");
+            assert_eq!(count(&log, "/details/"), 1, "{lost}");
+            assert_eq!(count(&log, "DELETE"), 0, "{lost}");
+        }
+    }
+
+    /// A last chunk without an answer may have arrived, so its session is kept.
+    #[tokio::test]
+    async fn a_last_chunk_without_an_answer_keeps_its_session() {
+        let dir = Scratch::new("lostlast");
+        let (base, log) = routed_server(|r| {
+            if r.line.contains("/details/") {
+                details("uploading")
+            } else if r.line.contains("order=2") {
+                refusal(503, 90213)
+            } else {
+                ok(r#"{"result":true}"#)
+            }
+        })
+        .await;
+        let err = send_two_chunks(&base, &dir, Some("tok"), "tok")
+            .await
+            .expect_err("nothing shows that the file is stored");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("outcome unknown"), "{msg}");
+        assert!(msg.contains("fastio upload status sess"), "{msg}");
+        assert_eq!(count(&log, "DELETE"), 0);
+    }
+
+    /// The refusal of a retry does not show what became of the first attempt.
+    #[tokio::test]
+    async fn a_last_chunk_refused_after_a_lost_answer_keeps_its_session() {
+        let dir = Scratch::new("busylast");
+        let sends = std::sync::atomic::AtomicUsize::new(0);
+        let (base, log) = routed_server(move |r| {
+            if r.line.contains("/details/") {
+                details("uploading")
+            } else if !r.line.contains("order=2") {
+                ok(r#"{"result":true}"#)
+            } else if sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Some((504, "<html></html>".to_owned()))
+            } else {
+                refusal(503, 10513)
+            }
+        })
+        .await;
+        let err = send_two_chunks(&base, &dir, Some("tok"), "tok")
+            .await
+            .expect_err("nothing shows that the file is stored");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("outcome unknown"), "{msg}");
+        assert_eq!(count(&log, "order=2"), 4);
+        assert_eq!(count(&log, "DELETE"), 0);
+    }
+
+    /// Reads that follow a failed request keep to the rate limit as well.
+    #[tokio::test]
+    async fn recovery_reads_share_the_rate_limit() {
+        use super::session::SessionKind;
+        let dir = Scratch::new("sharedlimit");
+        let (base, log) = routed_server(|r| {
+            if r.line.contains("/details/") {
+                Some((
+                    429,
+                    r#"{"result":false,"error":{"code":1671,"text":"slow down","params":{"retry_after_seconds":300}}}"#
+                        .to_owned(),
+                ))
+            } else {
+                refusal(406, 10507)
+            }
+        })
+        .await;
+        let output = quiet_output();
+        let ctx = context(&output, &base, Some("tok"), &dir.0);
+        let mut client = quick_client(&ctx, "tok");
+        for id in ["s0", "s1"] {
+            let err = client
+                .complete(SessionKind::Storage, id)
+                .await
+                .expect_err("refused");
+            assert_eq!(super::api_error_code(&err), Some(10507), "{err:?}");
+        }
+        let failure = super::SendFailure {
+            error: anyhow::anyhow!("refused"),
+            may_have_finished: true,
+        };
+        let settled = client.settle_failed_send(SessionKind::Storage, "s2", failure);
+        settled.await.expect_err("the status is not known");
+        assert_eq!(count(&log, "/details/"), 1);
+        assert_eq!(count(&log, "DELETE"), 0);
+    }
+
+    #[tokio::test]
+    async fn an_accepted_batch_file_without_any_id_is_an_unknown_outcome() {
+        let dir = Scratch::new("batchnoid");
+        let (base, _log) = routed_server(|_| accepted(&[""])).await;
+        let inputs = [input(&dir.file("0.txt", 1), None)];
+        let (summary, _) = run_batch(&base, &dir, &inputs).await;
+        assert_eq!(summary["count_pending"], 0);
+        let message = summary["errored"][0]["error_message"]
+            .as_str()
+            .expect("message");
+        assert!(message.contains("outcome unknown"), "{message}");
+    }
+
+    /// Run the end of a stream upload whose request had the given result.
+    async fn run_finish_stream(
+        base: &str,
+        dir: &Scratch,
+        sent: anyhow::Result<serde_json::Value>,
+    ) -> anyhow::Result<super::StoredUpload> {
+        let output = quiet_output();
+        let ctx = context(&output, base, Some("tok"), &dir.0);
+        let mut client = quick_client(&ctx, "tok");
+        super::finish_stream(&mut client, "sess", 1, sent).await
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_was_not_stored_is_an_error() {
+        let dir = Scratch::new("streamfail");
+        let (base, _log) = routed_server(|_| details("store_failed")).await;
+        let err = run_finish_stream(&base, &dir, Ok(serde_json::json!({"result": true})))
+            .await
+            .expect_err("store_failed is a failure");
+        assert!(format!("{err:#}").contains("store_failed"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_with_a_lost_answer_is_followed_to_its_outcome() {
+        let dir = Scratch::new("streamlost");
+        let (base, log) = routed_server(|_| details("complete")).await;
+        let stored = run_finish_stream(&base, &dir, Err(anyhow::anyhow!("timed out")))
+            .await
+            .expect("the server stored the file");
+        assert_eq!(stored.node_id.as_deref(), Some("node-1"));
+        assert_eq!(count(&log, "DELETE"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refused_last_chunk_of_a_finished_session_is_a_success() {
+        let dir = Scratch::new("lastchunk");
+        let (base, log) = routed_server(|r| {
+            if r.line.contains("/details/") {
+                details("complete")
+            } else if r.line.contains("order=2") {
+                refusal(406, 10507)
+            } else {
+                ok(r#"{"result":true}"#)
+            }
+        })
+        .await;
+        send_two_chunks(&base, &dir, Some("tok"), "tok")
+            .await
+            .expect("the session already has the whole file");
+        assert_eq!(count(&log, "DELETE"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_cancels_its_session_and_names_it() {
+        // Refused before the last chunk, and on the last one with the session
+        // still waiting for data.
+        for refused in ["order=1", "order=2"] {
+            let dir = Scratch::new(&format!("cancel{refused}"));
+            let (base, log) = routed_server(move |r| {
+                if r.line.contains("/details/") {
+                    details("uploading")
+                } else if r.line.contains(refused) {
+                    refusal(406, 10511)
+                } else {
+                    ok(r#"{"result":true}"#)
+                }
+            })
+            .await;
+            let err = send_two_chunks(&base, &dir, Some("tok"), "tok")
+                .await
+                .expect_err("the send failed");
+            assert!(format!("{err:#}").contains("upload sess failed"), "{err:#}");
+            assert_eq!(count(&log, "DELETE /upload/sess/"), 1, "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poll_timeout_keeps_the_session_and_says_how_to_check_it() {
+        let dir = Scratch::new("polltimeout");
+        let (base, log) = routed_server(|r| {
+            if r.line.contains("/details/") {
+                details("assembling")
+            } else {
+                ok(r#"{"result":true}"#)
+            }
+        })
+        .await;
+        let err = send_two_chunks(&base, &dir, Some("tok"), "tok")
+            .await
+            .expect_err("never finishes");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("fastio upload status sess"), "{msg}");
+        assert!(msg.contains("assembling"), "{msg}");
+        assert_eq!(count(&log, "DELETE"), 0);
+    }
+
+    /// Poll a session whose first status request is rate limited for
+    /// `pause_secs`, within `deadline`. Returns the outcome and the requests.
+    async fn poll_rate_limited(
+        pause_secs: u64,
+        deadline: Duration,
+    ) -> (anyhow::Result<super::StoredUpload>, usize) {
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let (base, log) = routed_server(move |_| {
+            if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Some((
+                    429,
+                    format!(
+                        r#"{{"result":false,"error":{{"code":1671,"text":"slow down","params":{{"retry_after_seconds":{pause_secs}}}}}}}"#
+                    ),
+                ))
+            } else {
+                details("complete")
+            }
+        })
+        .await;
+        let output = quiet_output();
+        let ctx = context(&output, &base, Some("tok"), Path::new("/nonexistent"));
+        let policy = WaitPolicy {
+            deadline,
+            ..quick_policy(0)
+        };
+        let mut client = quick_client(&ctx, "tok");
+        let result = super::wait_until_stored(&mut client, "sess", policy, None).await;
+        let requests = count(&log, "/details/");
+        (result, requests)
+    }
+
+    #[tokio::test]
+    async fn polling_survives_a_rate_limit_that_fits_the_deadline() {
+        let (result, requests) = poll_rate_limited(1, Duration::from_secs(20)).await;
+        result.expect("completes after the rate limit");
+        assert_eq!(requests, 2);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_longer_than_the_time_left_ends_the_wait() {
+        let started = std::time::Instant::now();
+        let (result, requests) = poll_rate_limited(300, Duration::from_secs(20)).await;
+        let msg = format!("{:#}", result.expect_err("no time left to ask again"));
+        assert!(msg.contains("rate limit"), "{msg}");
+        assert_eq!(requests, 1, "never asked before the limit is over");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_wait_grows_with_the_file_up_to_an_hour() {
+        let secs = |size| WaitPolicy::for_size(size).deadline.as_secs();
+        assert_eq!(secs(0), 120);
+        assert_eq!(secs(8 * 1024 * 1024 * 1024), 120 + 1024);
+        assert_eq!(secs(u64::MAX), 3600);
+    }
+
+    // ─── Collecting inputs ─────────────────────────────────────────────────
+
+    #[test]
+    fn inputs_with_the_same_destination_are_refused() {
+        let dir = Scratch::new("clash");
+        let paths = ["jan/report.pdf", "feb/report.pdf", "feb/Report.pdf"]
+            .map(|name| dir.0.join(name).display().to_string());
+        // Checked without the third name on disk: file systems may ignore case.
+        dir.file("jan/report.pdf", 1);
+        dir.file("feb/report.pdf", 1);
+        let err = super::resolve_file_inputs(&paths[..2]).expect_err("same name twice");
+        let msg = err.to_string();
+        assert!(msg.contains(&paths[0]) && msg.contains(&paths[1]), "{msg}");
+
+        let at = |name: &str, folder: Option<&str>| ResolvedInput {
+            absolute_path: PathBuf::from(name),
+            filename: name.to_owned(),
+            relative_path: folder.map(ToOwned::to_owned),
+            size: 1,
+        };
+        let distinct = [
+            at("report.pdf", None),
+            at("Report.pdf", None),
+            at("report.pdf", Some("feb/")),
+        ];
+        assert!(super::refuse_shared_destinations(&distinct).is_ok());
+    }
+
+    #[test]
+    fn folder_names_the_server_would_misread_are_refused() {
+        assert_eq!(super::relative_folder(Path::new("")).expect("root"), None);
+        assert_eq!(
+            super::relative_folder(Path::new("a/b"))
+                .expect("plain")
+                .as_deref(),
+            Some("a/b/")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let bad = Path::new("a").join(std::ffi::OsStr::from_bytes(b"\xff"));
+            assert!(super::relative_folder(&bad).is_err());
+            assert!(super::relative_folder(Path::new("a\\b")).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_walk_counts_the_symlinks_it_leaves_out() {
+        let dir = Scratch::new("walk");
+        let target = dir.file("a/real.txt", 1);
+        std::os::unix::fs::symlink(&target, dir.0.join("link.txt")).expect("symlink");
+        let walk = super::walk_tree_inputs(&dir.0.display().to_string()).expect("walk");
+        assert_eq!(walk.skipped, 1);
+        assert_eq!(walk.inputs.len(), 1);
+        assert_eq!(walk.inputs[0].relative_path.as_deref(), Some("a/"));
+        let job = BatchJob {
+            workspace: "1",
+            folder: "root",
+            creator: None,
+            inputs: &walk.inputs,
+            skipped: walk.skipped,
+        };
+        assert_eq!(
+            batch_summary(&super::BatchRun::default(), &job)["count_skipped"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_small_file_or_text_without_an_answer_is_reported_as_unknown() {
+        assert_single_calls_unknown("single", None).await;
+    }
+
+    #[tokio::test]
+    async fn a_small_file_or_text_without_an_id_is_reported_as_unknown() {
+        let body = r#"{"result":true,"id":"","new_file_id":""}"#;
+        assert_single_calls_unknown("noid", Some(body)).await;
+    }
+
+    /// An empty node id is not the stored file: the upload is followed.
+    #[tokio::test]
+    async fn a_small_file_with_an_empty_node_id_is_followed_to_its_outcome() {
+        let dir = Scratch::new("emptynode");
+        let (base, log) = routed_server(|r| {
+            if r.line.contains("/details/") {
+                details("store_failed")
+            } else {
+                ok(r#"{"result":true,"id":"sess","new_file_id":""}"#)
+            }
+        })
+        .await;
+        let output = quiet_output();
+        let ctx = context(&output, &base, Some("tok"), &dir.0);
+        let path = dir.file("a.txt", 3).display().to_string();
+        let err = super::upload_file(&ctx, "1", &path, "root")
+            .await
+            .expect_err("the file was not stored");
+        assert!(format!("{err:#}").contains("store_failed"), "{err:#}");
+        assert_eq!(count(&log, "/details/"), 1);
+    }
+
+    #[tokio::test]
+    async fn sending_a_stream_without_a_clear_answer_names_the_upload() {
+        let dir = Scratch::new("streamsend");
+        let (base, log) = routed_server(|_| Some((307, String::new()))).await;
+        let output = quiet_output();
+        let ctx = context(&output, &base, Some("tok"), &dir.0);
+        let path = dir.file("a.bin", 3).display().to_string();
+        let err = super::stream_send(&ctx, "sess", &path, None, None, None)
+            .await
+            .expect_err("a redirect is not a success");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("outcome unknown"), "{msg}");
+        assert!(msg.contains("fastio upload status sess"), "{msg}");
+        assert_eq!(count(&log, "/stream/"), 1);
+    }
+
+    async fn assert_single_calls_unknown(tag: &str, answer: Option<&'static str>) {
+        let dir = Scratch::new(tag);
+        let (base, log) = routed_server(move |_| answer.and_then(ok)).await;
+        let output = quiet_output();
+        let ctx = context(&output, &base, Some("tok"), &dir.0);
+        let path = dir.file("a.txt", 3).display().to_string();
+        let file = super::upload_file(&ctx, "1", &path, "root").await;
+        let text = super::upload_text(&ctx, "1", "workspace", "a.txt", "abc", "root").await;
+        for result in [file, text] {
+            let msg = format!("{:#}", result.expect_err("no proof of storage"));
+            assert!(msg.contains("outcome unknown"), "{msg}");
+            assert!(msg.contains("check the destination folder"), "{msg}");
+        }
+        assert_eq!(count(&log, "POST /upload/"), 2, "each is sent once");
     }
 }

@@ -6,16 +6,30 @@
 /// 1. `--token` flag
 /// 2. `FASTIO_TOKEN` env var
 /// 3. `FASTIO_API_KEY` env var
-/// 4. `--profile` flag stored credentials
-/// 5. Default profile credentials (fallback when a non-default profile
-///    was requested but had no usable credentials)
+/// 4. Stored credentials of the active profile (`--profile`, else the
+///    configured default). No other profile is ever consulted.
 use std::path::Path;
 
-use crate::auth::credentials::CredentialsFile;
+use secrecy::{ExposeSecret as _, SecretString};
+
+use crate::auth::credentials::{CredentialsFile, StoredCredentials};
 use crate::error::CliError;
 
-/// The default profile name used when no `--profile` flag is supplied.
-const DEFAULT_PROFILE: &str = "default";
+/// The command that signs in to `profile`.
+#[must_use]
+pub fn login_command(profile: &str) -> String {
+    format!("fastio --profile {profile} auth login")
+}
+
+/// The error text for a command that needs a credential when `profile` holds
+/// none.
+#[must_use]
+pub fn missing_credentials(profile: &str) -> String {
+    format!(
+        "authentication required: profile \"{profile}\" has no stored credentials. Run: {}",
+        login_command(profile)
+    )
+}
 
 /// Resolve the active bearer token using the precedence chain.
 ///
@@ -79,29 +93,19 @@ pub fn resolve_token_with_env(
         return Ok(Some(k.to_owned()));
     }
 
-    // 4. Profile stored credentials (specified profile)
-    let creds_file = CredentialsFile::load(config_dir)?;
-
-    if let Some(token) = resolve_from_profile(&creds_file, profile_name)? {
-        return Ok(Some(token));
-    }
-
-    // 5. Fallback to default profile when a different profile was requested
-    if profile_name != DEFAULT_PROFILE
-        && let Some(token) = resolve_from_profile(&creds_file, DEFAULT_PROFILE)?
-    {
-        return Ok(Some(token));
-    }
-
-    Ok(None)
+    // 4. Stored credentials of this profile only
+    resolve_from_profile(&CredentialsFile::load(config_dir)?, profile_name)
 }
 
-/// Attempt to extract a usable token from a stored profile.
+/// The usable bearer that `profile` holds in an already loaded credentials file.
+///
+/// Use this when the credential's other fields are needed too: one loaded file
+/// always describes one login, two reads may not.
 ///
 /// Returns an error if the token is expired so the caller can
 /// direct the user to re-login instead of silently proceeding
 /// without authentication.
-fn resolve_from_profile(
+pub fn resolve_from_profile(
     creds_file: &CredentialsFile,
     profile: &str,
 ) -> Result<Option<String>, CliError> {
@@ -118,7 +122,8 @@ fn resolve_from_profile(
         // Check expiry — return an error instead of silently dropping
         if is_expired(creds.expires_at) {
             return Err(CliError::Auth(format!(
-                "token for profile \"{profile}\" has expired — please run `fastio auth login` to refresh"
+                "token for profile \"{profile}\" has expired — please run `{}` to refresh",
+                login_command(profile)
             )));
         }
 
@@ -154,6 +159,13 @@ fn is_expiring_soon(expires_at: Option<i64>) -> bool {
 
 // ─── Refresh ─────────────────────────────────────────────────────────────────
 
+/// Whether an access token with this expiry should be renewed before use: it
+/// has expired, or will within 5 minutes.
+#[must_use]
+pub fn needs_renewal(expires_at: Option<i64>) -> bool {
+    is_expired(expires_at) || is_expiring_soon(expires_at)
+}
+
 /// Outcome of an attempted proactive token refresh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -184,9 +196,7 @@ pub enum RefreshOutcome {
 /// Skips entirely when a higher-precedence credential is in play (`--token`,
 /// `FASTIO_TOKEN`, `FASTIO_API_KEY`) or when the profile holds an API key —
 /// those never expire client-side, so there is nothing to refresh and no reason
-/// to spend a network round-trip. Picks its target via [`select_refresh_target`],
-/// which mirrors [`resolve_token`]'s fallback so it only ever refreshes the
-/// profile the invocation would actually use.
+/// to spend a network round-trip. Only `profile_name` itself is ever refreshed.
 ///
 /// # Errors
 /// Never returns `Err` for a refresh failure — that is reported as
@@ -236,26 +246,36 @@ async fn refresh_if_needed_with_env(
 
     let creds_file = CredentialsFile::load(config_dir)?;
 
-    let Some(target) = select_refresh_target(&creds_file, profile_name) else {
+    if !profile_needs_refresh(&creds_file, profile_name) {
+        return Ok(RefreshOutcome::NotNeeded);
+    }
+    let Some(login) = creds_file.get(profile_name) else {
         return Ok(RefreshOutcome::NotNeeded);
     };
+    Ok(refresh_login(api_base, profile_name, config_dir, login).await)
+}
 
-    // Only the refresh token is carried across the `await`; every other field
-    // written below comes from the RE-LOAD after the round-trip, so a
-    // concurrent write is not reverted by stale values.
-    let Some(refresh) = creds_file
-        .get(&target)
-        .and_then(|c| c.expose_refresh_token().map(ToOwned::to_owned))
-    else {
-        return Ok(RefreshOutcome::NotNeeded);
+/// Renew the access token of `login`, as read from `profile_name`, and store it
+/// there while the profile still holds that login with that access token.
+async fn refresh_login(
+    api_base: &str,
+    profile_name: &str,
+    config_dir: &Path,
+    login: &StoredCredentials,
+) -> RefreshOutcome {
+    // `login` only identifies what is renewed; every other field written below
+    // comes from the file as it is after the round-trip, so a concurrent write
+    // is not reverted by stale values.
+    let Some(refresh) = login.expose_refresh_token() else {
+        return RefreshOutcome::NotNeeded;
     };
 
     // Unauthenticated client: the refresh grant carries its own credential.
     let Ok(client) = crate::client::ApiClient::new(api_base, None) else {
-        return Ok(RefreshOutcome::Failed);
+        return RefreshOutcome::Failed;
     };
     let resp =
-        match crate::api::auth::pkce_refresh(&client, &refresh, crate::auth::pkce::PKCE_CLIENT_ID)
+        match crate::api::auth::pkce_refresh(&client, refresh, crate::auth::pkce::PKCE_CLIENT_ID)
             .await
         {
             Ok(resp) => resp,
@@ -263,107 +283,118 @@ async fn refresh_if_needed_with_env(
                 // The reason is worth a trace line — "revoked" and "offline" need
                 // different user action. Safe to render: an OAuth failure body is
                 // `{"error":"invalid_grant",…}` and carries no token material.
-                tracing::debug!(error = %e, profile = %target, "token refresh failed");
-                return Ok(RefreshOutcome::Failed);
+                tracing::debug!(error = %e, profile = %profile_name, "token refresh failed");
+                return RefreshOutcome::Failed;
             }
         };
 
-    // Re-load immediately before writing. `set` re-serializes the WHOLE profile
-    // map, so the copy read before the network round-trip is stale by seconds —
-    // long enough for a concurrent `auth login` / `set-api-key` / `logout` to be
-    // silently reverted by this write. Re-reading shrinks that window to the
-    // write itself. (`write_secure_file` already makes the write atomic, so the
-    // file can never be torn — this is about lost updates, not corruption.)
-    let mut creds_file = CredentialsFile::load(config_dir)?;
-
-    // Bail if the profile stopped being refreshable while we were on the
-    // network — a `logout` in that window must not be undone by resurrecting
-    // the credential it just removed.
-    if !profile_needs_refresh(&creds_file, &target) {
-        return Ok(RefreshOutcome::NotNeeded);
-    }
-
-    // The record the write is built FROM is the re-loaded one, so anything a
-    // concurrent process changed during the round-trip is carried forward
-    // rather than overwritten with the pre-network copy.
-    let Some(current) = creds_file.get(&target).cloned() else {
-        return Ok(RefreshOutcome::NotNeeded);
+    let expires_at = chrono::Utc::now().timestamp().checked_add(resp.expires_in);
+    let Some(expires_at) = expires_at else {
+        tracing::debug!(profile = %profile_name, "token refresh returned an unusable expiry");
+        return RefreshOutcome::Failed;
     };
-    let kept_refresh = current.refresh_token.clone();
-    // Overwrite the stored grant ONLY when the response states one. A refresh
-    // response that omits `scopes` says nothing about the grant, so keeping the
-    // stored value is the only reading that cannot silently widen or erase it.
-    // The legacy `scope` word is deliberately never consulted.
-    let scopes = resp.scopes.or_else(|| current.scopes.clone());
 
-    let now = chrono::Utc::now().timestamp();
-    if creds_file
-        .set(
-            &target,
-            crate::auth::credentials::StoredCredentials {
-                token: Some(secrecy::SecretString::from(resp.access_token)),
-                // A refresh response MAY omit a new refresh token; keep the old
-                // one rather than dropping the credential that makes this work
-                // at all. (This server does not rotate — the published API docs
-                // say the refresh token is "returned unchanged (no per-refresh
-                // rotation)" — and RFC 6749 §6 says the same, so this stays
-                // correct if rotation is ever added.)
-                refresh_token: resp
-                    .refresh_token
-                    .map(secrecy::SecretString::from)
-                    .or(kept_refresh)
-                    .or_else(|| Some(secrecy::SecretString::from(refresh))),
-                expires_at: Some(now + resp.expires_in),
-                auth_method: Some("pkce".to_owned()),
-                scopes,
-                // Every other field is carried over rather than re-listed, so a
-                // field added to `StoredCredentials` later is not silently
-                // dropped on every refresh.
-                ..current
-            },
-            config_dir,
-        )
-        .is_err()
-    {
-        // A refresh that succeeded on the wire but could not be persisted is a
-        // failure from the caller's point of view — it must produce the warning,
-        // not silently look like success.
-        return Ok(RefreshOutcome::Failed);
+    // The record is rebuilt from the file as it is now, and only while the
+    // profile still holds the login that was refreshed: a sign-out or another
+    // sign-in during the request must not be undone. A changed access token
+    // means another process renewed the same login meanwhile. The refresh token
+    // is the same then, so nothing says which reply is newer: the stored one
+    // stays.
+    let saved = CredentialsFile::update(config_dir, |file| {
+        let current = file
+            .get(profile_name)
+            .filter(|c| c.same_login(login) && c.expose_token() == login.expose_token())?
+            .clone();
+        let renewed = StoredCredentials {
+            token: Some(SecretString::from(resp.access_token)),
+            // A response may leave the refresh token out: it stays valid.
+            refresh_token: resp
+                .refresh_token
+                .map(SecretString::from)
+                .or_else(|| current.refresh_token.clone()),
+            expires_at: Some(expires_at),
+            auth_method: Some("pkce".to_owned()),
+            // A response without scopes says nothing about the grant.
+            scopes: resp.scopes.or_else(|| current.scopes.clone()),
+            ..current
+        };
+        file.profiles.insert(profile_name.to_owned(), renewed);
+        Some(())
+    });
+    match saved {
+        Ok(Some(())) => RefreshOutcome::Refreshed,
+        Ok(None) => RefreshOutcome::NotNeeded,
+        // Renewed on the server but not stored: the caller has to be told.
+        Err(_) => RefreshOutcome::Failed,
     }
-
-    Ok(RefreshOutcome::Refreshed)
 }
 
-/// Whether `resolve_token` would STOP at this profile rather than fall back to
-/// the default — i.e. it holds a credential of any kind.
-///
-/// Mirrors [`resolve_from_profile`]'s `Ok(None)` condition: an API key or a
-/// token (expired or not) makes the profile terminal. An expired token is
-/// deliberately terminal — `resolve_token` errors there and never reaches the
-/// default.
-fn profile_is_terminal(creds_file: &CredentialsFile, profile: &str) -> bool {
-    creds_file
-        .get(profile)
-        .is_some_and(|c| c.expose_api_key().is_some() || c.expose_token().is_some())
+/// What [`renew_login`] found.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum LoginRenewal {
+    /// The profile still holds the login. This is its access token now, renewed
+    /// if it was due, by this process or another one.
+    Current {
+        /// The access token.
+        token: SecretString,
+        /// When it expires, as a UTC Unix timestamp.
+        expires_at: Option<i64>,
+        /// The refresh token to pass next time.
+        refresh_token: SecretString,
+    },
+    /// The profile was signed out, or holds another login. Its credentials must
+    /// not be used to continue work started under the old one.
+    Replaced,
+    /// The login is due for renewal and could not be renewed now.
+    Failed,
 }
 
-/// Pick the profile to refresh, mirroring [`resolve_token`]'s fallback exactly.
+/// Renew the access token of one login: the one that `profile_name` held when
+/// `refresh_token` was read from it.
 ///
-/// The subtlety: falling back merely because the named profile does not *need*
-/// refreshing is wrong. A healthy or API-key-holding named profile is the one
-/// the command will use, so refreshing the default in that case spends a
-/// network round-trip and rewrites a credential the invocation never touches.
-fn select_refresh_target(creds_file: &CredentialsFile, profile_name: &str) -> Option<String> {
-    if profile_needs_refresh(creds_file, profile_name) {
-        return Some(profile_name.to_owned());
+/// Use this, rather than reading the profile again, whenever work continues
+/// under credentials resolved earlier: someone may have signed in to the same
+/// profile with another account since.
+///
+/// # Errors
+/// Only when the credentials file cannot be read.
+pub async fn renew_login(
+    api_base: &str,
+    profile_name: &str,
+    config_dir: &Path,
+    refresh_token: &SecretString,
+) -> Result<LoginRenewal, CliError> {
+    let stored = || -> Result<Option<StoredCredentials>, CliError> {
+        Ok(CredentialsFile::load(config_dir)?
+            .get(profile_name)
+            .filter(|c| {
+                c.expose_api_key().is_none()
+                    && c.expose_refresh_token() == Some(refresh_token.expose_secret())
+            })
+            .cloned())
+    };
+    let Some(mut login) = stored()? else {
+        return Ok(LoginRenewal::Replaced);
+    };
+    if needs_renewal(login.expires_at) {
+        let outcome = refresh_login(api_base, profile_name, config_dir, &login).await;
+        let Some(latest) = stored()? else {
+            return Ok(LoginRenewal::Replaced);
+        };
+        if outcome == RefreshOutcome::Failed && needs_renewal(latest.expires_at) {
+            return Ok(LoginRenewal::Failed);
+        }
+        login = latest;
     }
-    if profile_name != DEFAULT_PROFILE
-        && !profile_is_terminal(creds_file, profile_name)
-        && profile_needs_refresh(creds_file, DEFAULT_PROFILE)
-    {
-        return Some(DEFAULT_PROFILE.to_owned());
-    }
-    None
+    Ok(match (login.token, login.refresh_token) {
+        (Some(token), Some(refresh_token)) => LoginRenewal::Current {
+            token,
+            expires_at: login.expires_at,
+            refresh_token,
+        },
+        _ => LoginRenewal::Replaced,
+    })
 }
 
 /// Whether a profile holds a PKCE credential that is expired or expiring soon
@@ -379,17 +410,18 @@ fn profile_needs_refresh(creds_file: &CredentialsFile, profile: &str) -> bool {
     if creds.expose_token().is_none() || creds.expose_refresh_token().is_none() {
         return false;
     }
-    is_expired(creds.expires_at) || is_expiring_soon(creds.expires_at)
+    needs_renewal(creds.expires_at)
 }
 
 #[cfg(test)]
 mod refresh_tests {
     use super::{
-        DEFAULT_PROFILE, RefreshOutcome, profile_needs_refresh, refresh_if_needed_with_env,
-        select_refresh_target,
+        RefreshOutcome, profile_needs_refresh, refresh_if_needed_with_env, resolve_token_with_env,
     };
     use crate::auth::credentials::{CredentialsFile, StoredCredentials};
     use secrecy::SecretString;
+
+    const DEFAULT_PROFILE: &str = "default";
 
     fn creds(
         token: Option<&str>,
@@ -417,6 +449,9 @@ mod refresh_tests {
 
     fn past() -> i64 {
         chrono::Utc::now().timestamp() - 60
+    }
+    fn future() -> i64 {
+        chrono::Utc::now().timestamp() + 3600
     }
     fn soon() -> i64 {
         chrono::Utc::now().timestamp() + 60
@@ -489,93 +524,279 @@ mod refresh_tests {
         assert!(!profile_needs_refresh(&f, "no-such-profile"));
     }
 
-    // ─── Target selection (mirrors `resolve_token`'s fallback) ───────────────
-    //
-    // The bug these pin: falling back to `default` merely because the NAMED
-    // profile did not need refreshing. `resolve_token` stops at any profile
-    // holding a credential, so refreshing `default` in that case rewrites a
-    // credential the invocation never uses — and widens the concurrent-write
-    // window on the shared credentials file for no benefit.
+    // ─── A named profile never borrows another profile's credential ──────────
 
-    fn expiring() -> i64 {
-        chrono::Utc::now().timestamp() - 60
-    }
-    fn healthy() -> i64 {
-        chrono::Utc::now().timestamp() + 86_400
+    /// A credentials file holding only `default`, with an expired token.
+    fn dir_with_expired_default(tag: &str) -> std::path::PathBuf {
+        let dir = unique_dir(tag);
+        CredentialsFile::default()
+            .set(
+                DEFAULT_PROFILE,
+                creds(Some("default-token"), Some("r"), None, Some(past())),
+                &dir,
+            )
+            .expect("seed credentials");
+        dir
     }
 
     #[test]
-    fn healthy_named_profile_stops_fallback_to_default() {
-        let mut f = CredentialsFile::default();
-        f.profiles.insert(
-            "work".to_owned(),
-            creds(Some("t"), Some("r"), None, Some(healthy())),
+    fn a_profile_without_credentials_resolves_to_nothing() {
+        let dir = unique_dir("no-fallback");
+        let mut file = CredentialsFile::default();
+        file.set(
+            DEFAULT_PROFILE,
+            creds(Some("default-token"), Some("r"), None, Some(far())),
+            &dir,
+        )
+        .expect("seed credentials");
+
+        let resolve = |flag, token, key, profile| {
+            resolve_token_with_env(flag, token, key, profile, &dir).expect("resolution succeeds")
+        };
+        assert_eq!(resolve(None, None, None, "work"), None);
+        assert_eq!(
+            resolve(None, None, None, DEFAULT_PROFILE).as_deref(),
+            Some("default-token")
         );
-        f.profiles.insert(
-            DEFAULT_PROFILE.to_owned(),
-            creds(Some("t2"), Some("r2"), None, Some(expiring())),
+        // Given credentials keep their precedence over any profile.
+        assert_eq!(
+            resolve(Some("flag"), Some("env"), Some("key"), "work").as_deref(),
+            Some("flag")
         );
         assert_eq!(
-            select_refresh_target(&f, "work"),
-            None,
-            "a healthy named profile is the one resolve_token uses; default must not be refreshed"
-        );
-    }
-
-    #[test]
-    fn api_key_named_profile_stops_fallback_to_default() {
-        let mut f = CredentialsFile::default();
-        f.profiles
-            .insert("work".to_owned(), creds(None, None, Some("k"), None));
-        f.profiles.insert(
-            DEFAULT_PROFILE.to_owned(),
-            creds(Some("t2"), Some("r2"), None, Some(expiring())),
-        );
-        assert_eq!(select_refresh_target(&f, "work"), None);
-    }
-
-    /// An EXPIRED but non-refreshable named profile is still terminal:
-    /// `resolve_token` errors there and never reaches the default.
-    #[test]
-    fn expired_unrefreshable_named_profile_stops_fallback() {
-        let mut f = CredentialsFile::default();
-        f.profiles.insert(
-            "work".to_owned(),
-            creds(Some("t"), None, None, Some(expiring())),
-        );
-        f.profiles.insert(
-            DEFAULT_PROFILE.to_owned(),
-            creds(Some("t2"), Some("r2"), None, Some(expiring())),
-        );
-        assert_eq!(select_refresh_target(&f, "work"), None);
-    }
-
-    /// The fallback that IS legitimate: the named profile holds nothing at all.
-    #[test]
-    fn absent_named_profile_falls_back_to_default() {
-        let mut f = CredentialsFile::default();
-        f.profiles.insert(
-            DEFAULT_PROFILE.to_owned(),
-            creds(Some("t"), Some("r"), None, Some(expiring())),
+            resolve(None, Some("env"), Some("key"), "work").as_deref(),
+            Some("env")
         );
         assert_eq!(
-            select_refresh_target(&f, "work"),
-            Some(DEFAULT_PROFILE.to_owned())
+            resolve(None, None, Some("key"), "work").as_deref(),
+            Some("key")
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn named_profile_needing_refresh_is_chosen_over_default() {
-        let mut f = CredentialsFile::default();
-        f.profiles.insert(
-            "work".to_owned(),
-            creds(Some("t"), Some("r"), None, Some(expiring())),
+    fn another_profiles_expiry_is_not_reported() {
+        let dir = dir_with_expired_default("other-expiry");
+        assert_eq!(
+            resolve_token_with_env(None, None, None, "work", &dir).expect("not an error"),
+            None
         );
-        f.profiles.insert(
-            DEFAULT_PROFILE.to_owned(),
-            creds(Some("t2"), Some("r2"), None, Some(expiring())),
+        let err = resolve_token_with_env(None, None, None, DEFAULT_PROFILE, &dir)
+            .expect_err("the profile's own expiry is an error");
+        assert!(
+            err.to_string()
+                .contains("fastio --profile default auth login"),
+            "{err}"
         );
-        assert_eq!(select_refresh_target(&f, "work"), Some("work".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No refresh token may leave for a profile that was not asked for.
+    #[tokio::test]
+    async fn refresh_never_targets_another_profile() {
+        let dir = dir_with_expired_default("other-refresh");
+        let addr =
+            spawn_token_server(r#"{"access_token":"new","token_type":"Bearer","expires_in":3600}"#)
+                .await;
+        let outcome =
+            refresh_if_needed_with_env(&format!("http://{addr}"), "work", &dir, None, None, None)
+                .await
+                .expect("refresh runs");
+        assert_eq!(outcome, RefreshOutcome::NotNeeded);
+        let file = CredentialsFile::load(&dir).expect("reload");
+        assert_eq!(
+            file.get(DEFAULT_PROFILE).and_then(|c| c.expose_token()),
+            Some("default-token")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn renew(addr: &str, dir: &std::path::Path, refresh: &str) -> super::LoginRenewal {
+        super::renew_login(
+            &format!("http://{addr}"),
+            "work",
+            dir,
+            &SecretString::from(refresh),
+        )
+        .await
+        .expect("credentials file is readable")
+    }
+
+    /// Work started under one login never continues under another one, and a
+    /// renewal is never stored over it.
+    #[tokio::test]
+    async fn a_renewal_follows_its_login_and_no_other() {
+        use super::LoginRenewal;
+        use secrecy::ExposeSecret as _;
+
+        let dir = unique_dir("login");
+        let store = |c| {
+            CredentialsFile::default()
+                .set("work", c, &dir)
+                .expect("store");
+        };
+        let reply = r#"{"access_token":"new","token_type":"Bearer","expires_in":3600}"#;
+
+        store(creds(Some("old"), Some("r1"), None, Some(past())));
+        let addr = spawn_token_server(reply).await;
+        let LoginRenewal::Current {
+            token,
+            refresh_token,
+            ..
+        } = renew(&addr, &dir, "r1").await
+        else {
+            panic!("the login is still there");
+        };
+        assert_eq!(token.expose_secret(), "new");
+        assert_eq!(refresh_token.expose_secret(), "r1");
+
+        // Renewed already: no request is needed.
+        assert!(matches!(
+            renew("127.0.0.1:1", &dir, "r1").await,
+            LoginRenewal::Current { .. }
+        ));
+
+        // Another account signed in to the profile, healthy or expired.
+        for expiry in [future(), past()] {
+            store(creds(Some("other"), Some("r2"), None, Some(expiry)));
+            assert!(matches!(
+                renew("127.0.0.1:1", &dir, "r1").await,
+                LoginRenewal::Replaced
+            ));
+        }
+        store(creds(None, None, Some("key"), None));
+        assert!(matches!(
+            renew("127.0.0.1:1", &dir, "r1").await,
+            LoginRenewal::Replaced
+        ));
+
+        store(creds(Some("old"), Some("r1"), None, Some(past())));
+        assert!(matches!(
+            renew("127.0.0.1:1", &dir, "r1").await,
+            LoginRenewal::Failed
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When another process renews the same login during the request, its token
+    /// stays and is used.
+    #[tokio::test]
+    async fn a_token_renewed_meanwhile_is_kept() {
+        use secrecy::ExposeSecret as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = unique_dir("late-reply");
+        let store = |dir: &std::path::Path, token, expiry| {
+            CredentialsFile::default()
+                .set(
+                    "work",
+                    creds(Some(token), Some("r"), None, Some(expiry)),
+                    dir,
+                )
+                .expect("store");
+        };
+        store(&dir, "old", past());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let other = dir.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let _ = sock.read(&mut [0u8; 4096]).await;
+            store(&other, "newer", far());
+            let body = r#"{"access_token":"late","token_type":"Bearer","expires_in":3600}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        });
+        let super::LoginRenewal::Current { token, .. } = renew(&addr, &dir, "r").await else {
+            panic!("the login is still there");
+        };
+        assert_eq!(token.expose_secret(), "newer");
+        let file = CredentialsFile::load(&dir).expect("reload");
+        assert_eq!(
+            file.get("work").and_then(|c| c.expose_token()),
+            Some("newer")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the login that was asked for is sent for renewal, even when the
+    /// profile holds another one by then.
+    #[tokio::test]
+    async fn a_renewal_sends_only_the_login_it_was_given() {
+        use tokio::io::AsyncReadExt as _;
+
+        let dir = unique_dir("given-login");
+        CredentialsFile::default()
+            .set(
+                "work",
+                creds(Some("b"), Some("refresh-b"), None, Some(past())),
+                &dir,
+            )
+            .expect("store");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let base = format!("http://{}", listener.local_addr().expect("local addr"));
+        let request = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut seen = String::new();
+            let mut buf = [0u8; 4096];
+            while !seen.contains("refresh-") {
+                match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => seen.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    _ => break,
+                }
+            }
+            seen
+        });
+        let given = creds(Some("a"), Some("refresh-a"), None, Some(past()));
+        let outcome = super::refresh_login(&base, "work", &dir, &given).await;
+        assert_eq!(outcome, RefreshOutcome::Failed);
+        let request = request.await.expect("request");
+        assert!(request.contains("refresh-a"), "{request}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An expiry that cannot be represented fails the refresh and changes
+    /// nothing.
+    #[tokio::test]
+    async fn an_unusable_expiry_is_not_stored() {
+        let dir = unique_dir("expiry");
+        CredentialsFile::default()
+            .set(
+                "work",
+                creds(Some("old"), Some("r"), None, Some(past())),
+                &dir,
+            )
+            .expect("store");
+        let addr = spawn_token_server(
+            r#"{"access_token":"new","token_type":"Bearer","expires_in":9223372036854775807}"#,
+        )
+        .await;
+        let outcome =
+            refresh_if_needed_with_env(&format!("http://{addr}"), "work", &dir, None, None, None)
+                .await
+                .expect("refresh runs");
+        assert_eq!(outcome, RefreshOutcome::Failed);
+        let file = CredentialsFile::load(&dir).expect("reload");
+        assert_eq!(file.get("work").and_then(|c| c.expose_token()), Some("old"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_missing_credentials_error_names_the_profile_and_the_command() {
+        let message = super::missing_credentials("work");
+        assert!(message.contains("profile \"work\""), "{message}");
+        assert!(
+            message.contains("fastio --profile work auth login"),
+            "{message}"
+        );
     }
 
     // ─── Scope carry-forward across a refresh ────────────────────────────────

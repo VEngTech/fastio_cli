@@ -511,7 +511,7 @@ pub(super) fn check_new_output(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Ok(_) => anyhow::bail!(
-            "refusing to overwrite an existing file: {} (choose another --output)",
+            "refusing to overwrite an existing file: {} (pass --output to choose another path)",
             path.display()
         ),
         Err(e) => Err(anyhow::Error::from(e))

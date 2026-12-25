@@ -34,7 +34,7 @@ pub fn render(value: &Value) -> Result<(), io::Error> {
     // key containing stripped characters still resolves its column values.
     let display_headers: Vec<String> = headers
         .iter()
-        .map(|h| super::strip_terminal_hostile(h))
+        .map(|h| guard_formula(super::strip_terminal_hostile(h)))
         .collect();
     wtr.write_record(&display_headers)
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -92,9 +92,23 @@ fn format_field(key: &str, value: &Value) -> String {
     if key == super::PARTS_KEY
         && let Some(rendered) = super::format_reference_parts(value)
     {
-        return rendered;
+        return guard_formula(rendered);
     }
     scalar_to_string(value)
+}
+
+/// Prefix `'` to text a spreadsheet would run as a formula: anything that
+/// starts with `=`, a tab or a carriage return, and text that starts with `+`,
+/// `-` or `@` and holds a function call, sheet reference or command separator.
+/// Plain text such as `-draft.txt`, a mention or a token stays exact.
+fn guard_formula(text: String) -> String {
+    let runs_as_formula = text.starts_with(['=', '\t', '\r'])
+        || (text.starts_with(['+', '-', '@']) && text.contains(['(', '!', '|', '=']));
+    if runs_as_formula {
+        format!("'{text}")
+    } else {
+        text
+    }
 }
 
 /// Convert a JSON value to a string for CSV output.
@@ -103,13 +117,14 @@ fn format_field(key: &str, value: &Value) -> String {
 /// prints raw — see [`crate::output::strip_terminal_hostile`]); JSON output
 /// remains the byte-faithful format. Serialized arrays/objects are
 /// sanitized after encoding: `to_string` escapes C0 controls but passes
-/// bidi / zero-width / BOM through unchanged.
+/// bidi / zero-width / BOM through unchanged. Strings also go through
+/// [`guard_formula`].
 fn scalar_to_string(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => super::strip_terminal_hostile(s),
+        Value::String(s) => guard_formula(super::strip_terminal_hostile(s)),
         // Serialized JSON is sanitized too: `to_string` escapes C0 controls
         // but emits bidi / zero-width / BOM code points verbatim, and this is
         // the path a peer-authored `parts` array lands on when it is malformed
@@ -128,7 +143,7 @@ fn scalar_to_string(value: &Value) -> String {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{build_row, format_field, scalar_to_string};
+    use super::{build_row, format_field, guard_formula, scalar_to_string};
 
     /// CSV fields must not carry ANSI escapes / bidi controls to a terminal;
     /// ordinary whitespace survives (the csv crate quotes it correctly).
@@ -138,6 +153,46 @@ mod tests {
             scalar_to_string(&json!("a\u{1b}[2Jb\u{200b}c\nd")),
             "a[2Jbc\nd"
         );
+    }
+
+    #[test]
+    fn formula_like_text_is_prefixed() {
+        for text in [
+            "=1+1",
+            "+cmd|' /C calc'!A0",
+            "-2+HYPERLINK(A1)",
+            "@SUM(A1)",
+            "+Sheet2!A1",
+            "\t=1",
+        ] {
+            assert_eq!(scalar_to_string(&json!(text)), format!("'{text}"));
+        }
+        // The carriage return is stripped before the check.
+        assert_eq!(scalar_to_string(&json!("\r=1")), "'=1");
+        assert_eq!(guard_formula("\r=1".to_owned()), "'\r=1");
+        let parts = json!([{"type": "reference", "id": "i", "text": "=1"}]);
+        assert_eq!(format_field("parts", &parts), "'=1 (i)");
+    }
+
+    #[test]
+    fn numbers_and_ordinary_text_are_not_prefixed() {
+        for text in [
+            "-12.5",
+            "+3",
+            "-1e5",
+            "a=b",
+            "",
+            "x-y",
+            "'=1",
+            "-",
+            "-draft.txt",
+            "@someone",
+            "-Ab3_token-value",
+        ] {
+            assert_eq!(scalar_to_string(&json!(text)), text);
+        }
+        assert_eq!(scalar_to_string(&json!(-12.5)), "-12.5");
+        assert_eq!(scalar_to_string(&json!(-3)), "-3");
     }
 
     // ── Room-message `parts` rendering ──────────────────────────────────

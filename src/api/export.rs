@@ -246,6 +246,19 @@ pub async fn download_export(
         .map_err(map_export_route_error)
 }
 
+/// [`download_export`] that never replaces an existing file: it fails with an
+/// `AlreadyExists` I/O error instead.
+pub async fn download_export_no_clobber(
+    client: &ApiClient,
+    export_id: &str,
+    output_path: &std::path::Path,
+) -> Result<u64, CliError> {
+    client
+        .download_file_stream_strict_no_clobber(&export_path(export_id, "download/"), output_path)
+        .await
+        .map_err(map_export_route_error)
+}
+
 /// The export record inside a start or status payload: `export`, or
 /// `response.export` when the envelope was not unwrapped.
 #[must_use]

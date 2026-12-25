@@ -140,6 +140,13 @@ page, not through the CLI, so it is unaffected by this scope; `auth 2fa send`
 / `auth 2fa verify` manage a pending 2FA code outside of login and are also
 not gated by it.
 
+Pass account passwords in the environment, not as arguments, which `ps` and
+your shell history show: `FASTIO_NEW_PASSWORD` and `FASTIO_CURRENT_PASSWORD`.
+`user update` reads the new password only when no other setting is given.
+`user email-change confirm` reads its token from `FASTIO_EMAIL_CHANGE_TOKEN`,
+and `lock release` / `lock heartbeat` theirs from `--lock-token-file` or
+`FASTIO_LOCK_TOKEN`.
+
 ### Issuing and narrowing credentials
 
 ```bash
@@ -160,6 +167,9 @@ Points that bite agents:
 - **An `api-key update` REPLACES the key's entire scope set.** There is no
   "add one scope" call. Run `fastio auth api-key get <key-id>` first, then
   re-state every scope the key should keep alongside the new one.
+- **Empty scopes and a blank expiry are refused.** `--scopes "$SCOPES"` with an
+  unset variable is an error, not a full-access key. Use `--all` for the whole
+  account, and `--expires null` on an update to remove an expiry.
 - **Key changes apply immediately; OAuth narrowing applies at the session's
   next token refresh.** An access token already issued keeps its original
   scopes until then.
@@ -212,9 +222,13 @@ narrowed to something that credential can already satisfy.
   `--read-only`, or re-issue the key read-write (again: an update replaces the
   whole scope set, so read it back with `api-key get` first). Write is not
   admin — `--admin` asks for a higher ceiling than this needs and is not the
-  fix. Sign-out is the one special case: a read-only credential cannot revoke
-  its own session, so `fastio auth signout` discards the credential locally,
-  reports `server_signout_completed: false`, and exits `0`.
+  fix. Sign-out is the one special case: `fastio auth signout` still works with
+  a stored read-only credential and exits `0`. It revokes a stored browser
+  sign-in without needing write access, and then reports
+  `oauth_refresh_revoked: true`, plus `server_signout_completed: true` if its
+  access token had not expired yet.
+  When there is nothing it can revoke (a read-only API key), or the revocation
+  fails, it only discards the credential locally and reports `false`.
 
 Changing a credential's scopes is a compare-and-swap: `auth api-key update` and
 `auth oauth narrow` write against the set they read, so a concurrent change
@@ -242,14 +256,18 @@ fastio org list --format json
 fastio files list --workspace WS_ID --detail terse --format json
 ```
 
+In CSV, text that a spreadsheet would run as a formula (such as `=SUM(A1)` or
+`@SUM(A1)`) is prefixed with `'`. Use `--format json` for exact values.
+
 Use `--quiet` to suppress output (useful for write operations where you only
 care about the exit code).
 
 ### Viewing markdown
 
 `fastio view <workspace_id> <node_id>` renders a markdown note (or a `.md`
-file) in the terminal. It always emits rendered markdown — or verbatim with
-`--raw`, when piped, or with `--no-color` — and ignores `--format`/`--fields`.
+file) in the terminal. It emits rendered markdown, the unstyled source with
+`--raw` or `--no-color`, or the exact bytes when piped, and ignores
+`--format`/`--fields`. On a terminal, control characters are removed.
 Only note nodes and markdown files are supported; other file types are rejected.
 Add `--include-suggestions` (notes only, not combinable with `--raw`) to also
 get the note's pending suggested edits. With `--format json` or `markdown` the
@@ -326,9 +344,12 @@ fastio workspace list --org ORG_ID --format json
 
 fastio files list --workspace WS_ID --folder NODE_ID --format json
 fastio files search --workspace WS_ID --limit 25 "query" --format json
-fastio files create-folder --workspace WS_ID --parent NODE_ID --name "My Folder"
+fastio files create-folder --workspace WS_ID --parent NODE_ID "My Folder"
 fastio files delete --workspace WS_ID NODE_ID        # → trash
 fastio files purge  --workspace WS_ID NODE_ID        # permanent
+
+# Copy into another workspace (the original stays); --parent defaults to root
+fastio files transfer --workspace WS_ID NODE_ID --to-workspace OTHER_WS_ID --parent FOLDER_NODE_ID
 
 # A file's EXTRACTED TEXT (what search and AI indexed), not its raw bytes
 fastio files content --workspace WS_ID NODE_ID --query "termination clause"
@@ -338,6 +359,10 @@ fastio files content --workspace WS_ID NODE_ID --chunk-from 40 --chunk-to 42
 fastio files count --workspace WS_ID --format json              # the whole workspace
 fastio files count FOLDER_NODE_ID --share SHARE_ID --timeout 120
 ```
+
+**Transferring.** `files transfer` is sent once and never repeated, because a
+repeat can leave a second copy. When it says the outcome is unknown, check the
+destination folder before you run it again.
 
 **Counting files.** Use `files count` (MCP: `files` action `count`), never a
 walk over `files list`.
@@ -357,6 +382,8 @@ walk over `files list`.
 ### Members and access
 
 ```bash
+fastio org members invite ORG_ID someone@example.com --role member   # --role is required
+fastio member add    --workspace WS_ID someone@example.com --role guest
 fastio member info   --workspace WS_ID USER_ID --format json
 fastio member remove --workspace WS_ID USER_ID --format json
 fastio share members remove SHARE_ID USER_ID --format json
@@ -377,16 +404,19 @@ Someone can have direct access, access through an organization role, or both.
   while a role gives access; the end of the direct access is in
   `direct_expires`.
 - `email_address` is `null` for service accounts and agents.
+- **Adding someone who is already a member can change their role.** Without
+  `--role`, adding to a workspace or share keeps the role they have; a new
+  person becomes a member.
 
 ### Upload / download
 
 ```bash
 fastio upload file --workspace WS_ID --folder FOLDER_NODE_ID ./path/to/file
 fastio upload text --workspace WS_ID --name "notes.txt" "File content here"
-fastio upload url  --workspace WS_ID --url "https://example.com/file.pdf"
+fastio upload url  --workspace WS_ID --name "file.pdf" "https://example.com/file.pdf"
 
-fastio download file   --workspace WS_ID --node-id NODE_ID
-fastio download folder --workspace WS_ID --node-id FOLDER_NODE_ID   # ZIP
+fastio download file   --workspace WS_ID NODE_ID
+fastio download folder --workspace WS_ID FOLDER_NODE_ID   # ZIP
 ```
 
 ### Shares (data rooms)
@@ -396,7 +426,23 @@ fastio share list --format json
 fastio share create "Share Name" --workspace WS_ID
 fastio share info SHARE_ID --format json
 fastio share guest-auth SHARE_ID
+FASTIO_SHARE_PASSWORD=... fastio share create "Share Name" --workspace WS_ID \
+  --share-type send --access-options "Anyone with the link"
 ```
+
+- **Passwords.** `FASTIO_SHARE_PASSWORD` is read when no password is given, so
+  the password stays out of `ps` and your shell history. `share create` and
+  `share update` use it when `--access-options` is `Anyone with the link`,
+  `share update` also when no other setting is given, and `share password-auth`
+  always.
+- **A password works only with `Anyone with the link`,** without comments and
+  with `--notify never`. A command that asks for both is refused before anything
+  is sent.
+- **When you set an access level or a password, the share is read back.** The
+  command exits non-zero when the access is not the one you asked for, or could
+  not be checked. The share exists at that point: check it with `share info`
+  before you give anyone the link, and do not create it again.
+- `share update --name` and `--title` are the same setting; pass one.
 
 ### Ripley (AI agent)
 
@@ -423,6 +469,22 @@ and `remove`, `download`, `link` and `claim` manage attachments directly.
 `--attachment ID` (repeatable) sends an existing attachment by id: a claimed
 draft, or one already sent earlier in the same chat. Attachments and workspace
 file references share the 20-file limit per message.
+
+`ripley list`, `ripley messages` and `ripley history` return at most 150 items
+per page (MCP: `chat-list`, `message-list`). When more may exist, a line on
+stderr (MCP: an entry in `warnings`) gives the next `--offset`. With `--kind all`
+the server drops internal chats from each page of 150, so a page can hold fewer
+and still not be the last: follow the offsets until a page is empty. A page cut by
+`--limit` has no next offset then. Because a page of only internal chats is empty
+too, list `--kind user` and `--kind agent` separately when every chat matters.
+Deleted chats cannot be paged.
+
+When sending a question with `ripley ask` or `ripley chat` fails, the error gives
+an `--idempotency-key=KEY` (MCP: `idempotency_key`), since an earlier automatic
+attempt may have been accepted. To send the same question again, repeat the same
+command with it: the turn is returned if it exists, instead of a
+second one being created and billed. `ripley autotitle` has no such key and is
+sent once: check the share's title before running it again.
 
 ### Unified search
 
@@ -581,7 +643,8 @@ fastio watch listen --port 8787 --secret-file ./whsec.txt \
   listing.
 
 Over MCP, the `watch` tool covers `create`, `list`, `details`, `pause`,
-`resume`, `delete` and `destinations` (list only). Destinations cannot be
+`resume`, `delete` (requires `confirm_delete=true`) and `destinations` (list
+only). Destinations cannot be
 created or changed over MCP, and no URL, secret or key is accepted or
 returned; use the CLI for those.
 
@@ -680,8 +743,8 @@ output and refusals), with these differences:
 
 The built-in MCP server (`fastio mcp`) has two webhook tools. `webhook` is
 read-only: list, details, events, limits, deliveries, delivery-stats and
-delivery-details. `webhook_manage` changes endpoints: create, update, delete,
-verify (with an optional `code`), rotate-secret, test, pause, resume and
+delivery-details. `webhook_manage` changes endpoints: create, update, delete
+(requires `confirm_delete=true`), verify (with an optional `code`), rotate-secret, test, pause, resume and
 resend. Every action except `describe` needs exactly one of `org_id`,
 `workspace_id` or `share_id`. `create` and `rotate-secret` return the
 `whsec_` secret once, in that result only, so store it straight away. No
@@ -842,7 +905,9 @@ fastio knowledge status --workspace WS_ID
 
 A root comment and its replies form a **thread**, which can be resolved,
 reopened, and assigned to one person. `--entity-type` is `workspace`, `share`,
-or `fileshare`; `--entity-id` is that workspace or share id.
+or `fileshare`; `--entity-id` is the ID of that workspace, share or File Share.
+`comment list-all` takes only `workspace` or `share`; for a File Share use
+`comment list NODE_ID --entity-type fileshare --entity-id FS_ID`.
 
 ```bash
 # Open threads assigned to you or mentioning you (--for-me=agents: assigned through one of your agents)
@@ -1013,7 +1078,7 @@ job fails, the error still carries the `export_id`: call `export-status` with
 it rather than starting another export. `export-status` (`export_id`, optional
 local `output_path`) is a single check that returns the status and report;
 given `output_path` and a finished `download`-destination export, it saves the
-file locally. A failed export is returned as an error result, with its record
+file locally (see *Local files over MCP* for the paths allowed). A failed export is returned as an error result, with its record
 and hint. Neither action returns credentials or a download URL.
 
 ## Converting files
@@ -1127,12 +1192,13 @@ with `clear_password=true` on `update`) is rejected explicitly. Two actions are
 
 - **`upload`** (write-back) — it needs the local file bytes and is destructive;
   run `fastio fileshare upload …`.
-- **`ws-token`** (realtime mint) — the token is a long-lived secret that must not
+- **`ws-token`** (realtime mint) — the token is a secret that must not
   be parked in an MCP transcript (the CLI redacts it and writes 0600); run
   `fastio fileshare ws-token … --token-file <path>`.
 
-`download` / `preview` write bytes to the agent's local filesystem (default under
-`.fastio/downloads/`, created 0700) and return a path + byte count. The
+`download` / `preview` write bytes to the agent's local filesystem (default: a free
+name under `.fastio/downloads/`, created 0700) and return a path + byte count; see
+*Local files over MCP* for the paths `output_path` may name. The
 `password` arg authorizes a protected link (x-ve-password; never echoed).
 
 ## Service accounts
@@ -1283,6 +1349,14 @@ it can be replaced (`can_replace`, `reason`). Replacing it needs a payment form 
 a browser, so that is done in the web app. When `reason` is `payment_due`, use
 `payment_recovery` from `org billing details` instead.
 
+**`subscribe` also changes the plan of an organization that already pays, and
+can charge the card at once.** Get the person's agreement first; the command does
+not ask. When a payment still has to be completed, a note on stderr says so, and
+the plan is not active, or not changed, until then.
+
+`cancel` takes effect at the end of the billing period, except for a past-due
+subscription, which ends immediately and cannot be reactivated.
+
 A `402` / billing error surfaces an actionable hint pointing at
 `fastio org billing plans` / `subscribe`.
 
@@ -1310,10 +1384,16 @@ cursor / `--starting-after`):
 fastio org members list ORG_ID --limit 50 --offset 0
 ```
 
+When more pages follow, `table` and `csv` output print one line on stderr with
+the flag for the next page. JSON and markdown keep the paging fields in the
+body, also under `--fields`.
+
 ## Error Handling
 
 - Exit code `0` = success
-- Exit code `1` = error (check stderr)
+- Exit code `1` = error (check stderr). This includes `ripley ask` / `ripley chat`
+  when the wait ends before the answer: the turn may still finish, and the
+  message gives the command to re-check it
 - Exit code `2` = invalid arguments (clap parsing error)
 - Exit code `3` = a compare-and-swap conflict (the version or thread state you
   sent is no longer current) — re-read, then decide again
@@ -1343,7 +1423,15 @@ It speaks MCP over stdio and exposes the CLI's operations as action-routed tools
 tool mirrors the three ways to reach a file's words: `read` for raw bytes,
 `content` for one file's extracted text as addressed chunks, and `content-many`
 to score up to 10 files against one question in a single call. Its `count` action
-counts everything below a folder. Tool results are
+counts everything below a folder.
+
+Some actions are refused, before anything is sent, until you confirm them:
+`org` `billing-subscribe` needs `confirm_subscribe=true`, `org` `transfer` and
+`member` `transfer-ownership` need `confirm_transfer=true`, and `files` `purge`
+needs `confirm_purge=true`. The `share` tool refuses parameters an action does
+not take and values of the wrong type.
+
+Tool results are
 rendered as GitHub-flavored Markdown for compact, high-signal consumption. This
 same guide is available as the `skill://guide` MCP resource and via
 `fastio skill`.
@@ -1351,4 +1439,44 @@ same guide is available as the `skill://guide` MCP resource and via
 Auth and backend follow the standard CLI precedence: the server honors the
 global `--token` / `--profile` / `--api-base` flags (and `FASTIO_TOKEN` /
 `FASTIO_API_KEY` env), so `fastio --profile staging mcp` or
-`fastio --api-base <url> mcp` point it at a non-default backend.
+`fastio --api-base <url> mcp` point it at a non-default backend. A server without
+a credential uses the profile's stored one as soon as there is one, so
+`fastio auth login` in a terminal needs no restart. A browser sign-in stored in the
+profile is renewed before it expires; a `--token` or environment credential is used
+as given. When another account signs in to the same profile, a running server does
+not switch to it: it keeps its own login until that expires, then says so. The `auth`
+tool's `signout`, or a restart, switches to the new login.
+
+The `auth` tool lists, updates and deletes API keys but does not create them: run
+`fastio auth api-key create` in a terminal. To use a key, start the server with the
+`FASTIO_API_KEY` environment variable set.
+
+`signout` ends only the server's own login. `fastio auth invalidate-all` ends all of
+your website sessions and the browser sign-in stored in the profile it runs with (not
+with a `--token` or environment credential); it needs a sign-in made with
+`fastio auth login --account-settings`. API keys and other connected apps stay valid,
+including `fastio` on other computers: `fastio auth oauth revoke-all` ends the apps.
+
+The `upload` tool's `text`, `stream` and `stream-send` actions wait up to about 25
+seconds for the file to be stored and return the `upload_id`. `still processing`
+means the bytes were sent: check with `status`, do not upload again. An error that
+says the file may have been stored names the `upload_id` too: check that upload first.
+
+### Local files over MCP
+
+Tool parameters that name a local file (`output_path`, and `file` / `output` of the
+`user` tool) must stay inside one of these directories:
+
+- `.fastio/downloads` in the server's working directory; a bare file name goes there
+- `~/Downloads`
+- the system temp directory
+- the directories in the `FASTIO_MCP_FILE_DIRS` environment variable (absolute
+  paths, separated like `PATH`)
+
+Hidden files and folders are refused, symbolic links cannot lead outside, and an
+existing file is never replaced: choose another name. The rest of the working
+directory is not writable unless it is listed in `FASTIO_MCP_FILE_DIRS`.
+
+`user` `asset-upload` takes only a PNG, JPEG, GIF or WebP image of up to 25 MB. It
+may also read from the working directory, unless that is `/`, the home directory,
+or a directory that contains it.
