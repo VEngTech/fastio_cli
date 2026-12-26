@@ -178,6 +178,8 @@ pub enum FilesCommand {
         share: Option<String>,
         /// Node ID to purge.
         node_id: String,
+        /// Skip the confirmation prompt.
+        yes: bool,
     },
     /// List items in the trash.
     Trash {
@@ -561,7 +563,8 @@ pub async fn execute(command: &FilesCommand, ctx: &CommandContext<'_>) -> Result
             workspace,
             share,
             node_id,
-        } => purge_node(ctx, workspace.as_deref(), share.as_deref(), node_id).await,
+            yes,
+        } => purge_node(ctx, workspace.as_deref(), share.as_deref(), node_id, *yes).await,
         FilesCommand::Trash {
             workspace,
             share,
@@ -1321,13 +1324,21 @@ async fn restore_node(
     let (context_type, workspace) = resolve_storage_ctx(workspace, share)?;
     validate_node_id(node_id, "node ID")?;
     let client = ctx.build_client()?;
-    api::storage::restore_node(&client, context_type, workspace, node_id)
+    let answer = api::storage::restore_node(&client, context_type, workspace, node_id)
         .await
         .context("failed to restore node from trash")?;
-    let value = json!({
+    let mut value = json!({
         "status": "restored",
         "node_id": node_id,
     });
+    // The name it has now: another one than before when that name was taken.
+    // The server may leave the node out.
+    if let Some(name) = answer
+        .pointer("/node/name")
+        .and_then(serde_json::Value::as_str)
+    {
+        value["name"] = json!(name);
+    }
     ctx.output.render(&value)?;
     Ok(())
 }
@@ -1338,9 +1349,15 @@ async fn purge_node(
     workspace: Option<&str>,
     share: Option<&str>,
     node_id: &str,
+    yes: bool,
 ) -> Result<()> {
     let (context_type, workspace) = resolve_storage_ctx(workspace, share)?;
     validate_node_id(node_id, "node ID")?;
+    super::confirm::confirm_destructive(
+        "files purge",
+        "permanently deletes the file or folder, and nothing can bring it back",
+        yes,
+    )?;
     let client = ctx.build_client()?;
     api::storage::purge_node(&client, context_type, workspace, node_id)
         .await

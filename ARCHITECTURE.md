@@ -222,6 +222,9 @@ Each module handles one command group, orchestrating API calls and output render
 #### `local_files.rs`
 - Which local paths tools may read and write: allowed directories (extended by `FASTIO_MCP_FILE_DIRS`), no hidden components, links resolved first, existing files never replaced
 
+#### `person.rs`
+- Which tool calls need the person's own agreement, and the question they are asked (`elicitation/create`). It runs before every tool call, and refuses the call when the client cannot ask
+
 #### `resources.rs`
 - `session://status` — whether this process holds a credential (`authenticated`, `api_base`,
   and a `hint`). A purely LOCAL read: it never calls the API, and it makes no claim about

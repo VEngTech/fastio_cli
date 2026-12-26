@@ -222,6 +222,7 @@ fn subscribe_prints_no_payment_secret_and_says_payment_is_due() {
         ID,
         "--plan",
         "solo_monthly",
+        "--yes",
     ];
     let output = run(&addr, &[], &args);
     let text = stderr(&output);
@@ -246,7 +247,15 @@ fn change_plan(length: usize, body: &str) -> Output {
             "HTTP/1.1 202 Accepted\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
         );
     });
-    let args = ["org", "billing", "subscribe", ID, "--plan", "solo_monthly"];
+    let args = [
+        "org",
+        "billing",
+        "subscribe",
+        ID,
+        "--plan",
+        "solo_monthly",
+        "--yes",
+    ];
     run(&addr, &[], &args)
 }
 
@@ -279,7 +288,15 @@ fn refused(status: u16, code: u32) -> (u16, String) {
 
 #[test]
 fn a_subscription_update_failure_leaves_the_outcome_open() {
-    let args = ["org", "billing", "subscribe", ID, "--plan", "solo_monthly"];
+    let args = [
+        "org",
+        "billing",
+        "subscribe",
+        ID,
+        "--plan",
+        "solo_monthly",
+        "--yes",
+    ];
     for (code, open) in [(10183, true), (10184, false)] {
         let (addr, seen) = server(vec![refused(406, code)]);
         let output = run(&addr, &[], &args);
@@ -920,5 +937,80 @@ fn files_info_asks_a_share_for_each_node_on_its_own() {
         let output = run(&addr, &[], &args);
         assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
         assert_eq!(lines(&seen).len(), 1);
+    }
+}
+
+#[test]
+fn what_cannot_be_undone_is_not_sent_without_yes() {
+    for args in [
+        &["org", "billing", "subscribe", ID, "--plan", "solo_monthly"][..],
+        &["org", "transfer", ID, "9876543210987654321"],
+        &["share", "members", "transfer", ID, "9876543210987654321"],
+        &["files", "purge", "--workspace", ID, "n1"],
+    ] {
+        let (addr, seen) = server(vec![ok()]);
+        let output = run(&addr, &[], args);
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {text}");
+        assert!(text.contains("Re-run with --yes"), "{args:?}: {text}");
+        assert!(lines(&seen).is_empty(), "{args:?}");
+
+        let mut confirmed = args.to_vec();
+        confirmed.push("--yes");
+        let _ = run(&addr, &[], &confirmed);
+        assert_eq!(lines(&seen).len(), 1, "{args:?}");
+    }
+}
+
+#[test]
+fn restore_shows_the_name_the_item_has_now() {
+    let args = [
+        "--format",
+        "json",
+        "files",
+        "restore",
+        "--workspace",
+        ID,
+        "n1",
+    ];
+    for (reply, name) in [
+        (
+            r#"{"result":"yes","node":{"id":"n1","name":"report (2).txt"},"job":null}"#,
+            Some("report (2).txt"),
+        ),
+        (r#"{"result":"yes","node":null,"job":null}"#, None),
+        (r#"{"result":"yes","job":null}"#, None),
+    ] {
+        let (addr, _) = server(vec![(200, reply.to_owned())]);
+        let output = run(&addr, &[], &args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let body: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON on stdout");
+        assert_eq!(body["status"], "restored");
+        assert_eq!(body.get("name").and_then(|n| n.as_str()), name);
+    }
+}
+
+#[test]
+fn adding_a_current_member_says_the_role_was_kept() {
+    let args = [
+        "org",
+        "members",
+        "invite",
+        ID,
+        "a@example.com",
+        "--role",
+        "admin",
+    ];
+    let said = "a@example.com is already a member. Their role was not changed.";
+    for (kept, reply) in [
+        (true, r#"{"result":"yes","already_member":true}"#),
+        (false, r#"{"result":"yes","already_member":false}"#),
+        (false, r#"{"result":"yes"}"#),
+    ] {
+        let (addr, _) = server(vec![(200, reply.to_owned())]);
+        let output = run(&addr, &[], &args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stderr(&output).contains(said), kept, "{reply}");
     }
 }

@@ -2102,11 +2102,17 @@ pub enum OrgCommands {
     #[command(subcommand)]
     Members(OrgMembersCommands),
     /// Transfer organization ownership.
+    ///
+    /// Asks first, because you cannot take ownership back yourself. In a
+    /// script, pass `--yes`.
     Transfer {
         /// Organization ID.
         org_id: String,
         /// User ID of the new owner.
         new_owner_id: String,
+        /// Confirm without being asked. Required when no one can answer a prompt.
+        #[arg(long)]
+        yes: bool,
     },
     /// Discover organizations you can join.
     Discover {
@@ -2347,9 +2353,9 @@ pub enum OrgBillingCommands {
     /// Subscribe to a paid plan, or change the plan of a paying organization.
     ///
     /// On an organization that already pays, this changes the existing plan and
-    /// can charge the card on file at once; there is no confirmation. When a
-    /// payment still has to be completed, a note on stderr says so, and the plan
-    /// is not active or not changed until then.
+    /// can charge the card on file at once, so it asks first. In a script, pass
+    /// `--yes`. When a payment still has to be completed, a note on stderr says
+    /// so, and the plan is not active or not changed until then.
     #[command(alias = "create")]
     Subscribe {
         /// Organization ID.
@@ -2361,6 +2367,9 @@ pub enum OrgBillingCommands {
         /// parsing for one-release back-compat.
         #[arg(long, alias = "plan-id")]
         plan: String,
+        /// Confirm without being asked. Required when no one can answer a prompt.
+        #[arg(long)]
+        yes: bool,
     },
     /// List billing invoices (cursor-paginated).
     Invoices {
@@ -2397,8 +2406,8 @@ pub enum OrgMembersCommands {
         /// Email address (sends an invitation) OR a 19-digit user ID (adds the
         /// existing user directly).
         email: String,
-        /// Role: admin or member. Required, so that adding someone who is
-        /// already a member never changes their role unasked.
+        /// Role: admin or member. Someone who is already a member keeps their
+        /// role; use `org members update-role` to change it.
         #[arg(long)]
         role: String,
     },
@@ -3193,6 +3202,9 @@ pub enum FilesCommands {
         node_id: String,
     },
     /// Restore a file or folder from trash.
+    ///
+    /// `name` in the answer is the name it has now, when the server reports it.
+    /// It differs from the old one when that name was taken.
     Restore {
         /// Workspace ID (omit when targeting a share).
         #[arg(long, required_unless_present = "share", conflicts_with = "share")]
@@ -3204,6 +3216,8 @@ pub enum FilesCommands {
         node_id: String,
     },
     /// Permanently delete a trashed file or folder.
+    ///
+    /// Asks first, because nothing can bring it back. In a script, pass `--yes`.
     Purge {
         /// Workspace ID (omit when targeting a share).
         #[arg(long, required_unless_present = "share", conflicts_with = "share")]
@@ -3213,6 +3227,9 @@ pub enum FilesCommands {
         share: Option<String>,
         /// Node ID to permanently delete.
         node_id: String,
+        /// Confirm without being asked. Required when no one can answer a prompt.
+        #[arg(long)]
+        yes: bool,
     },
     /// List items in the trash.
     Trash {
@@ -4573,11 +4590,17 @@ pub enum ShareMembersCommands {
         member_id: String,
     },
     /// Transfer share ownership to another member (current owner → admin).
+    ///
+    /// Asks first, because you cannot take ownership back yourself. In a
+    /// script, pass `--yes`.
     Transfer {
         /// Share ID.
         share_id: String,
         /// Member user ID to transfer ownership to.
         member_id: String,
+        /// Confirm without being asked. Required when no one can answer a prompt.
+        #[arg(long)]
+        yes: bool,
     },
     /// Leave a share (self-removal). Owners must transfer ownership first.
     ///
@@ -10843,6 +10866,7 @@ mod ripley_alias_tests {
                 Commands::Org(OrgCommands::Billing(OrgBillingCommands::Subscribe {
                     org_id,
                     plan,
+                    ..
                 })) => {
                     assert_eq!(org_id, "org123");
                     assert_eq!(plan, "business_v2_monthly", "via {flag}");
@@ -10867,7 +10891,11 @@ mod ripley_alias_tests {
         ])
         .expect("`billing create --plan-id` should still parse");
         match cli.command {
-            Commands::Org(OrgCommands::Billing(OrgBillingCommands::Subscribe { org_id, plan })) => {
+            Commands::Org(OrgCommands::Billing(OrgBillingCommands::Subscribe {
+                org_id,
+                plan,
+                ..
+            })) => {
                 assert_eq!(org_id, "org123");
                 assert_eq!(plan, "solo_monthly");
             }

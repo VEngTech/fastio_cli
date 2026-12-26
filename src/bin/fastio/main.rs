@@ -935,9 +935,11 @@ fn map_org_command(cmd: cli::OrgCommands) -> OrgCommand {
         cli::OrgCommands::Transfer {
             org_id,
             new_owner_id,
+            yes,
         } => OrgCommand::Transfer {
             org_id,
             new_owner_id,
+            yes,
         },
         cli::OrgCommands::Discover { limit, offset } => {
             OrgCommand::Discover(DiscoverCommand::List { limit, offset })
@@ -1089,9 +1091,10 @@ fn map_org_billing_command(b: cli::OrgBillingCommands) -> BillingCommand {
             limit,
             offset,
         },
-        cli::OrgBillingCommands::Subscribe { org_id, plan } => BillingCommand::Subscribe {
+        cli::OrgBillingCommands::Subscribe { org_id, plan, yes } => BillingCommand::Subscribe {
             org_id,
             plan_id: Some(plan),
+            yes,
         },
         cli::OrgBillingCommands::Invoices {
             org_id,
@@ -1439,10 +1442,12 @@ fn map_files_command(cmd: cli::FilesCommands) -> FilesCommand {
             workspace,
             share,
             node_id,
+            yes,
         } => FilesCommand::Purge {
             workspace,
             share,
             node_id,
+            yes,
         },
         cli::FilesCommands::Trash {
             workspace,
@@ -2047,9 +2052,11 @@ fn map_share_members_command(m: cli::ShareMembersCommands) -> ShareMembersComman
         cli::ShareMembersCommands::Transfer {
             share_id,
             member_id,
+            yes,
         } => ShareMembersCommand::Transfer {
             share_id,
             member_id,
+            yes,
         },
         cli::ShareMembersCommands::Leave { share_id } => ShareMembersCommand::Leave { share_id },
         cli::ShareMembersCommands::Join { share_id } => ShareMembersCommand::Join { share_id },

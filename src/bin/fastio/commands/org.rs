@@ -77,6 +77,8 @@ pub enum OrgCommand {
         org_id: String,
         /// New owner user ID.
         new_owner_id: String,
+        /// Skip the confirmation prompt.
+        yes: bool,
     },
     /// Discover subcommands.
     Discover(DiscoverCommand),
@@ -246,6 +248,8 @@ pub enum BillingCommand {
         org_id: String,
         /// Plan ID (required at the CLI surface).
         plan_id: Option<String>,
+        /// Skip the confirmation prompt.
+        yes: bool,
     },
     /// List billing invoices (cursor-paginated via `starting_after`).
     Invoices {
@@ -471,7 +475,8 @@ pub async fn execute(command: &OrgCommand, ctx: &CommandContext<'_>) -> Result<(
         OrgCommand::Transfer {
             org_id,
             new_owner_id,
-        } => transfer(ctx, org_id, new_owner_id).await,
+            yes,
+        } => transfer(ctx, org_id, new_owner_id, *yes).await,
         OrgCommand::Discover(cmd) => execute_discover(cmd, ctx).await,
         OrgCommand::PublicDetails { org_id } => public_details(ctx, org_id).await,
         OrgCommand::Limits { org_id } => limits(ctx, org_id).await,
@@ -724,8 +729,17 @@ async fn billing(cmd: &BillingCommand, ctx: &CommandContext<'_>) -> Result<()> {
                 .context("failed to list billable members")?;
             ctx.output.render(&value)?;
         }
-        BillingCommand::Subscribe { org_id, plan_id } => {
+        BillingCommand::Subscribe {
+            org_id,
+            plan_id,
+            yes,
+        } => {
             validate_org_id(org_id)?;
+            super::confirm::confirm_destructive(
+                "org billing subscribe",
+                "starts or changes the paid plan and can charge the card on file at once",
+                *yes,
+            )?;
             let mut value = api::org::billing_create(&client, org_id, plan_id.as_deref())
                 .await
                 .context("failed to subscribe to plan")?;
@@ -1031,6 +1045,7 @@ async fn members(cmd: &OrgMembersCommand, ctx: &CommandContext<'_>) -> Result<()
                 .await
                 .context("failed to invite member")?;
             ctx.output.render(&value)?;
+            super::member::note_role_kept(ctx, &value, Some(role), email);
         }
         OrgMembersCommand::Remove { org_id, member_id } => {
             validate_org_id(org_id)?;
@@ -1081,8 +1096,18 @@ async fn members(cmd: &OrgMembersCommand, ctx: &CommandContext<'_>) -> Result<()
 }
 
 /// Transfer organization ownership.
-async fn transfer(ctx: &CommandContext<'_>, org_id: &str, new_owner_id: &str) -> Result<()> {
+async fn transfer(
+    ctx: &CommandContext<'_>,
+    org_id: &str,
+    new_owner_id: &str,
+    yes: bool,
+) -> Result<()> {
     validate_org_id(org_id)?;
+    super::confirm::confirm_destructive(
+        "org transfer",
+        "makes someone else the owner, and you cannot take ownership back yourself",
+        yes,
+    )?;
     let client = ctx.build_client()?;
     let value = api::org::transfer_org_ownership(&client, org_id, new_owner_id)
         .await
