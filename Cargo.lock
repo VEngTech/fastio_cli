@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "fastio-cli"
-version = "0.2.115"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1719,6 +1719,7 @@ dependencies = [
  "tracing",
  "unicode-general-category",
  "unicode-normalization",
+ "url",
  "uuid",
 ]
 

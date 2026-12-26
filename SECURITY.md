@@ -30,6 +30,7 @@ We recommend always using the latest release.
 - **Secret handling**: Stored credentials and the client's bearer token use `secrecy::SecretString` with memory zeroization on drop
 - **TLS**: The default API address uses HTTPS with platform-native TLS; an address given with `--api-base` is used as written
 - **PKCE**: OAuth authentication uses RFC 7636 S256 challenge method
+- **Your own yes in MCP**: The MCP server asks you before it gives people access, changes roles, makes something public, copies to another workspace, or deletes an organization. No argument written by the AI model can replace your answer
 - **No shell execution**: The CLI does not execute shell commands with user-supplied input
 - **URL encoding**: All API path parameters are encoded to prevent injection
 - **Filename sanitization**: Downloaded filenames are sanitized to prevent path traversal

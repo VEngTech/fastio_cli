@@ -96,7 +96,7 @@ fn strip_assignee_credential_ids(value: &mut Value) {
 }
 
 /// Build an error MCP tool result (`is_error` = true).
-fn error_text(msg: &str) -> CallToolResult {
+pub(super) fn error_text(msg: &str) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(msg.to_owned())])
 }
 
@@ -121,7 +121,10 @@ pub fn canonical_tool_name(name: &str) -> &str {
 }
 
 /// Extract a required string parameter.
-fn required_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, CallToolResult> {
+pub(super) fn required_str<'a>(
+    args: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a str, CallToolResult> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| {
         CallToolResult::error(vec![ContentBlock::text(format!(
             "Missing required parameter: {key}"
@@ -149,7 +152,7 @@ fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> 
 ///   string is an EXPLICIT empty value and is not the same request as omission.
 /// - any other JSON type → `Err(..)`, naming the parameter, so a mistyped value
 ///   is refused rather than reinterpreted.
-fn optional_str_strict<'a>(
+pub(super) fn optional_str_strict<'a>(
     args: &'a Map<String, Value>,
     key: &str,
 ) -> Result<Option<&'a str>, CallToolResult> {
@@ -224,7 +227,7 @@ fn wait_number_out_of_range(args: &Map<String, Value>) -> Option<CallToolResult>
 }
 
 /// Extract an optional bool parameter.
-fn optional_bool(args: &Map<String, Value>, key: &str) -> Option<bool> {
+pub(super) fn optional_bool(args: &Map<String, Value>, key: &str) -> Option<bool> {
     args.get(key).and_then(|v| {
         v.as_bool()
             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
@@ -371,7 +374,7 @@ fn optional_u64_strict(
 }
 
 /// Require authentication before proceeding. Returns an error result if not authed.
-async fn require_auth(state: &McpState) -> Result<(), CallToolResult> {
+pub(super) async fn require_auth(state: &McpState) -> Result<(), CallToolResult> {
     match state.auth_problem().await {
         None => Ok(()),
         Some(problem) => Err(error_text(&problem)),
@@ -4052,7 +4055,7 @@ impl ToolRouter {
     /// the callable set. The cloud-import rule is applied ALONGSIDE this (see
     /// `tool_visible` / the `import` match arm), not inside it, because the two
     /// gates surface DIFFERENT refuse messages (not-enabled vs not-yet-available).
-    fn filter_admits(&self, name: &str) -> bool {
+    pub(super) fn filter_admits(&self, name: &str) -> bool {
         match &self.tools_filter {
             None => true,
             Some(set) => set.contains(name),
@@ -6231,7 +6234,10 @@ async fn handle_org_members_invite(
         Err(e) => return Ok(e),
     };
     match api::org::invite_org_member(&client, org_id, email, role).await {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => {
+            let note = api::member::role_kept_note(&v, Some(role), email);
+            Ok(success_json_with_warning(&v, note.as_deref()))
+        }
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -6279,7 +6285,7 @@ async fn handle_org_members_update_role(
 }
 
 /// Rejection message for an ownership transfer without `confirm_transfer=true`.
-const TRANSFER_REJECTION: &str = "this makes someone else the owner, and you cannot take \
+pub(super) const TRANSFER_REJECTION: &str = "this makes someone else the owner, and you cannot take \
      ownership back yourself; pass confirm_transfer=true to proceed.";
 
 async fn handle_org_transfer(
@@ -10432,7 +10438,10 @@ async fn handle_share_members_add(
     )
     .await
     {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => {
+            let note = api::member::role_kept_note(&v, role, email);
+            Ok(success_json_with_warning(&v, note.as_deref()))
+        }
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -11739,7 +11748,10 @@ async fn handle_member_add(
         Err(e) => return Ok(e),
     };
     match api::member::add_member(&client, entity_type, entity_id, email, role).await {
-        Ok(v) => Ok(success_json(&v)),
+        Ok(v) => {
+            let note = api::member::role_kept_note(&v, role, email);
+            Ok(success_json_with_warning(&v, note.as_deref()))
+        }
         Err(e) => Ok(cli_err_to_result(&e)),
     }
 }
@@ -13970,6 +13982,40 @@ async fn handle_role(
         .unwrap_or_else(|refused| refused))
 }
 
+/// The preview's plan token, which every access change needs.
+fn role_plan_token<'a>(name: &str, input: &'a RoleArgs) -> Result<&'a str, CallToolResult> {
+    input
+        .plan_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            error_text(&format!(
+                "Missing required parameter: plan_token. {name} changes who has access: call the \
+                 role tool's preview with change {name} and the same inputs, show the outcome to \
+                 the person, then call {name} with the plan_token it returned. Nothing was sent."
+            ))
+        })
+}
+
+/// Validate a `role_manage` access change (no I/O), so that the person is only
+/// asked about a call that can be made.
+pub(super) fn check_role_change(
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<(), CallToolResult> {
+    let allowed = role_action_params("role_manage", name, None);
+    reject_undeclared_action_args(
+        "role_manage",
+        name,
+        allowed.as_deref(),
+        ROLE_MANAGE_ACTIONS,
+        args,
+    )?;
+    let input = RoleArgs::read(args)?;
+    input.change(name)?;
+    role_plan_token(name, &input).map(|_| ())
+}
+
 async fn run_role_call(
     state: &McpState,
     tool: &str,
@@ -14024,14 +14070,7 @@ async fn run_role_call(
         (_, "create" | "update") => run_role_edit(state, action, &input).await,
         (_, name) => {
             let change = input.change(name)?;
-            let Some(token) = input.plan_token.as_deref().filter(|t| !t.is_empty()) else {
-                return Err(error_text(&format!(
-                    "Missing required parameter: plan_token. {name} changes who has access: call \
-                     the role tool's preview with change {name} and the same inputs, show the \
-                     outcome to the person, then call {name} with the plan_token it returned. \
-                     Nothing was sent."
-                )));
-            };
+            let token = role_plan_token(name, &input)?;
             let client = role_client(state).await?;
             api::role::role_apply(&client, &change, token)
                 .await
@@ -18370,7 +18409,7 @@ const FILESHARE_REVOKE_CONFIRM: &str = "fileshare grants-remove revokes this use
 /// such as `"60"` is still accepted. Absent keys resolve to `None`. The mutual
 /// exclusion of `expires` / `expires_at` is enforced later by the library
 /// validator (`CreateFileShareParams::validate` / `UpdateFileShareParams`).
-fn fileshare_strict_expiry(
+pub(super) fn fileshare_strict_expiry(
     args: &Map<String, Value>,
 ) -> Result<(Option<u64>, Option<String>), CallToolResult> {
     let expires = match args.get("expires") {

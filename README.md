@@ -320,6 +320,24 @@ global `--api-base`, `--token`, and `--profile` flags (and the `FASTIO_TOKEN` /
 profile — e.g. `fastio --profile staging mcp` or
 `fastio --api-base https://api.example/current mcp`.
 
+### Questions to you
+
+Some actions give other people access or cannot be taken back. For these, the
+server asks you, not the AI model, and sends nothing until you say yes:
+
+- inviting or adding people, and File Share grants
+- changing someone's role, or who has an organization role
+- transferring ownership
+- opening a share or File Share to people outside the organization, removing
+  the password of a link, or changing when it expires
+- unarchiving a share, or moving one into a workspace
+- letting everyone with a verified email address at a domain join an organization
+- copying a file or folder to another workspace
+- deleting an organization
+
+Your MCP client shows the question, so it has to support *elicitation*. When it
+does not, the action is refused, with the CLI command you can run yourself.
+
 ### Local files
 
 MCP tools read and write local files only inside these directories:

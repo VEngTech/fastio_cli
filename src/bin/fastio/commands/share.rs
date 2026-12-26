@@ -280,6 +280,8 @@ pub enum ShareMembersCommand {
         share_id: String,
         /// Member user ID to transfer ownership to.
         member_id: String,
+        /// Skip the confirmation prompt.
+        yes: bool,
     },
     /// Leave a share (self-removal).
     Leave {
@@ -706,6 +708,7 @@ async fn members(cmd: &ShareMembersCommand, ctx: &CommandContext<'_>) -> Result<
             .await
             .context("failed to add share member")?;
             ctx.output.render(&value)?;
+            super::member::note_role_kept(ctx, &value, role.as_deref(), email);
         }
         ShareMembersCommand::Update {
             share_id,
@@ -753,8 +756,14 @@ async fn members(cmd: &ShareMembersCommand, ctx: &CommandContext<'_>) -> Result<
         ShareMembersCommand::Transfer {
             share_id,
             member_id,
+            yes,
         } => {
             validate_share_id(share_id)?;
+            super::confirm::confirm_destructive(
+                "share members transfer",
+                "makes someone else the owner, and you cannot take ownership back yourself",
+                *yes,
+            )?;
             let value = api::member::transfer_ownership(&client, "share", share_id, member_id)
                 .await
                 .context("failed to transfer share ownership")?;

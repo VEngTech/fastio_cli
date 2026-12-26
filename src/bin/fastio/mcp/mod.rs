@@ -5,6 +5,8 @@
 
 /// Which local files tools may read and write.
 mod local_files;
+/// Questions only the person can answer.
+mod person;
 /// Built-in MCP prompt definitions.
 pub mod prompts;
 /// MCP resource listings and readers.
@@ -15,16 +17,16 @@ pub mod tools;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, GetPromptRequestParams,
-    GetPromptResponse, Implementation, InitializeResult, ListPromptsResult, ListResourcesResult,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities,
+    GetPromptResponse, Implementation, InitializeRequestParams, InitializeResult,
+    ListPromptsResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::stdio;
@@ -180,6 +182,9 @@ pub struct McpState {
     /// Whether this session signed out before. From then on, a stored credential
     /// it neither used nor turned down belongs to someone else.
     signed_out: AtomicBool,
+    /// How often this session signed in or out; a renewal does not count.
+    /// Changed only while the client is locked for writing.
+    sign_ins: AtomicU64,
     /// Earliest time to renew again after a failed attempt. The lock allows one
     /// renewal at a time.
     renewal: tokio::sync::Mutex<Option<tokio::time::Instant>>,
@@ -215,6 +220,7 @@ impl McpState {
         let mut client = self.client.write().await;
         let mut authenticated = self.authenticated.write().await;
         client.set_token(token);
+        self.sign_ins.fetch_add(1, Ordering::Relaxed);
         self.token_given.store(given, Ordering::Relaxed);
         *lock(&self.login) = login;
         *authenticated = true;
@@ -263,6 +269,7 @@ impl McpState {
                 return false;
             };
             client.set_token(bearer.to_owned());
+            self.sign_ins.fetch_add(1, Ordering::Relaxed);
             self.token_given.store(false, Ordering::Relaxed);
             *lock(&self.login) = SessionLogin::of(&stored);
             *authenticated = true;
@@ -423,6 +430,9 @@ impl McpState {
         };
         if unchanged {
             client.set_token(token.expose_secret().to_owned());
+            if old.is_none() {
+                self.sign_ins.fetch_add(1, Ordering::Relaxed);
+            }
             self.token_given.store(false, Ordering::Relaxed);
             *login = Some(renewed);
             *authenticated = true;
@@ -440,6 +450,11 @@ impl McpState {
                 self.profile_name
             );
         }
+    }
+
+    /// A number that changes with every sign-in and sign-out of this session.
+    pub fn sign_in_count(&self) -> u64 {
+        self.sign_ins.load(Ordering::Relaxed)
     }
 
     /// The profile name the server was started with.
@@ -531,6 +546,7 @@ impl McpState {
             _ => None,
         };
         client.clear_token();
+        self.sign_ins.fetch_add(1, Ordering::Relaxed);
         *authenticated = false;
         EndedSession {
             refresh_token: login.map(|login| login.refresh_token),
@@ -578,6 +594,7 @@ impl McpState {
             declined: Mutex::default(),
             kept: Mutex::default(),
             signed_out: AtomicBool::new(false),
+            sign_ins: AtomicU64::new(0),
             renewal: tokio::sync::Mutex::default(),
             pending_login: tokio::sync::Mutex::new(None),
             login_deadline: loopback::DEFAULT_DEADLINE,
@@ -636,6 +653,10 @@ fn startup_credential(
     )))
 }
 
+/// The newest protocol revision this server implements: the first in which the
+/// server can ask the person a question (`elicitation/create`).
+const NEWEST_PROTOCOL: ProtocolVersion = ProtocolVersion::V_2025_06_18;
+
 /// The MCP server handler that routes tool calls, resources, and prompts.
 #[derive(Clone)]
 pub struct FastioMcpServer {
@@ -681,6 +702,7 @@ impl FastioMcpServer {
             declined: Mutex::default(),
             kept: Mutex::default(),
             signed_out: AtomicBool::new(false),
+            sign_ins: AtomicU64::new(0),
             renewal: tokio::sync::Mutex::default(),
             pending_login: tokio::sync::Mutex::new(None),
             login_deadline: loopback::DEFAULT_DEADLINE,
@@ -697,6 +719,7 @@ impl FastioMcpServer {
         &self,
         name: &str,
         args: serde_json::Map<String, serde_json::Value>,
+        ctx: Option<&RequestContext<RoleServer>>,
     ) -> Result<CallToolResult, McpError> {
         let auth_action = args
             .get("action")
@@ -711,6 +734,18 @@ impl FastioMcpServer {
                 None
             }
         };
+        // A tool this server does not offer is refused by the router; do not
+        // ask the person about it first.
+        let tool = tools::canonical_tool_name(name);
+        if self.tool_router.filter_admits(tool) {
+            let action = args
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if let Err(refused) = person::ask(&self.state, ctx, tool, action, &args).await {
+                return Ok(refused);
+            }
+        }
         self.tool_router.call_tool(name, args).await
     }
 
@@ -773,6 +808,12 @@ impl FastioMcpServer {
                  voided, not deleted) are CLI-binary-only. ",
             );
         }
+        text.push_str(
+            "Giving someone access, changing roles, opening a share or file to people outside the \
+             organization, letting an email domain join, copying to another workspace, and deleting an organization need the \
+             person's own yes: the server asks them through this client, and refuses the call when \
+             it cannot. ",
+        );
         let _ = write!(
             text,
             "Tool results are rendered as GitHub-flavored Markdown (shape-compatible \
@@ -798,7 +839,7 @@ impl ServerHandler for FastioMcpServer {
                 .enable_tools()
                 .build(),
         )
-        .with_protocol_version(ProtocolVersion::V_2024_11_05)
+        .with_protocol_version(NEWEST_PROTOCOL)
         .with_server_info(Implementation::new("fastio-cli", env!("CARGO_PKG_VERSION")))
         .with_instructions(self.instructions_text())
     }
@@ -811,14 +852,29 @@ impl ServerHandler for FastioMcpServer {
         Ok(resources::list_resources(&self.state).await)
     }
 
-    /// Restrict protocol negotiation to the one revision this server implements.
+    /// Restrict protocol negotiation to the revisions this server implements.
     ///
     /// The default advertises every revision the MCP SDK knows about, which
     /// would let a newer client negotiate a version whose result fields this
-    /// server does not populate. `get_info` announces the 2024-11-05 surface,
-    /// so negotiation is bounded to the same single version.
+    /// server does not populate. 2025-03-26 is left out because it requires
+    /// JSON-RPC batches, which only that revision has.
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(&[ProtocolVersion::V_2024_11_05])
+        Cow::Borrowed(&[ProtocolVersion::V_2024_11_05, NEWEST_PROTOCOL])
+    }
+
+    /// Answer the handshake with the newest revision this server implements
+    /// that the client can know: a client older than [`NEWEST_PROTOCOL`] would
+    /// not recognize it and disconnect.
+    fn negotiate_initialize(
+        &self,
+        request: &InitializeRequestParams,
+    ) -> Result<InitializeResult, McpError> {
+        let version = if request.protocol_version.as_str() < NEWEST_PROTOCOL.as_str() {
+            ProtocolVersion::V_2024_11_05
+        } else {
+            NEWEST_PROTOCOL
+        };
+        Ok(self.get_info().with_protocol_version(version))
     }
 
     async fn read_resource(
@@ -858,9 +914,10 @@ impl ServerHandler for FastioMcpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _ctx: RequestContext<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        self.dispatch(&request.name, request.arguments.unwrap_or_default())
+        let args = request.arguments.unwrap_or_default();
+        self.dispatch(&request.name, args, Some(&ctx))
             .await
             .map(Into::into)
     }
@@ -1175,7 +1232,10 @@ mod tests {
     async fn call_status(server: &FastioMcpServer) {
         let args = serde_json::json!({"action": "status"});
         let args = args.as_object().cloned().unwrap_or_default();
-        server.dispatch("auth", args).await.expect("dispatches");
+        server
+            .dispatch("auth", args, None)
+            .await
+            .expect("dispatches");
     }
 
     fn refreshes(log: &std::sync::Mutex<Vec<String>>) -> usize {
@@ -1251,7 +1311,10 @@ mod tests {
     async fn call_auth(server: &FastioMcpServer, action: &str) -> String {
         let args = serde_json::json!({"action": action});
         let args = args.as_object().cloned().unwrap_or_default();
-        let result = server.dispatch("auth", args).await.expect("dispatches");
+        let result = server
+            .dispatch("auth", args, None)
+            .await
+            .expect("dispatches");
         serde_json::to_string(&result).expect("serializes")
     }
 

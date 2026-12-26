@@ -346,7 +346,7 @@ fastio files list --workspace WS_ID --folder NODE_ID --format json
 fastio files search --workspace WS_ID --limit 25 "query" --format json
 fastio files create-folder --workspace WS_ID --parent NODE_ID "My Folder"
 fastio files delete --workspace WS_ID NODE_ID        # → trash
-fastio files purge  --workspace WS_ID NODE_ID        # permanent
+fastio files purge  --workspace WS_ID NODE_ID --yes  # permanent
 
 # Copy into another workspace (the original stays); --parent defaults to root
 fastio files transfer --workspace WS_ID NODE_ID --to-workspace OTHER_WS_ID --parent FOLDER_NODE_ID
@@ -404,9 +404,9 @@ Someone can have direct access, access through an organization role, or both.
   while a role gives access; the end of the direct access is in
   `direct_expires`.
 - `email_address` is `null` for service accounts and agents.
-- **Adding someone who is already a member can change their role.** Without
-  `--role`, adding to a workspace or share keeps the role they have; a new
-  person becomes a member.
+- **Adding someone who is already a member never changes their role.** When you
+  sent another role, a note on stderr says it was not changed; use the update
+  command instead. A new person added without `--role` becomes a member.
 
 ### Upload / download
 
@@ -1333,7 +1333,7 @@ Org billing lives under `fastio org billing`:
 
 ```bash
 fastio org billing plans
-fastio org billing subscribe ORG_ID --plan PLAN_ID
+fastio org billing subscribe ORG_ID --plan PLAN_ID --yes
 fastio org billing reactivate ORG_ID         # re-enable a scheduled cancel
 fastio org billing cancel ORG_ID --yes       # schedule cancel at period end
 fastio org billing usage ORG_ID              # credit usage
@@ -1350,8 +1350,9 @@ a browser, so that is done in the web app. When `reason` is `payment_due`, use
 `payment_recovery` from `org billing details` instead.
 
 **`subscribe` also changes the plan of an organization that already pays, and
-can charge the card at once.** Get the person's agreement first; the command does
-not ask. When a payment still has to be completed, a note on stderr says so, and
+can charge the card at once.** Get the person's agreement first. Without `--yes`
+the command asks in a terminal and refuses anywhere else; `org transfer`,
+`share members transfer` and `files purge` do the same. When a payment still has to be completed, a note on stderr says so, and
 the plan is not active, or not changed, until then.
 
 `cancel` takes effect at the end of the billing period, except for a past-due
@@ -1428,7 +1429,25 @@ counts everything below a folder.
 Some actions are refused, before anything is sent, until you confirm them:
 `org` `billing-subscribe` needs `confirm_subscribe=true`, `org` `transfer` and
 `member` `transfer-ownership` need `confirm_transfer=true`, and `files` `purge`
-needs `confirm_purge=true`. The `share` tool refuses parameters an action does
+needs `confirm_purge=true`.
+
+**Some actions need the person's own yes.** The server asks them through the MCP
+client (elicitation) and sends nothing until they agree; no argument replaces
+that. These are: invitations and adding members, role changes (all of
+`role_manage` except `create` and `update`), ownership transfers, opening a
+share or File Share to people outside the organization, removing the password of
+a link, changing when a share or File Share expires, `share` `unarchive`,
+`workspace` `import-share`, `org` `update` with `perm_authorized_domains`, File
+Share grants, copying to another workspace, and deleting an organization. When
+the client cannot ask, the call is refused and names the CLI command, for the
+person to run themselves. After a no, do not try again unless they ask for it.
+
+`files` `transfer` copies only to a workspace, not to a share. `role_manage`
+`add-members` takes at most 25 people at a time, so that the question can show
+all of them. The server leaves out a `message` of `share` `members-add` that has
+fewer than 10 or more than 255 characters.
+
+The `share` tool refuses parameters an action does
 not take and values of the wrong type.
 
 Tool results are

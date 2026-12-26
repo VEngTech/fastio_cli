@@ -71,6 +71,22 @@ pub async fn add_member(
         .await
 }
 
+/// A sentence for an add that named a role for someone who is already a member:
+/// the server keeps the role they have.
+///
+/// `None` when no role was sent, or when the server did not report
+/// `already_member: true`.
+#[must_use]
+pub fn role_kept_note(response: &Value, role: Option<&str>, subject: &str) -> Option<String> {
+    role?;
+    (response.get("already_member").and_then(Value::as_bool) == Some(true)).then(|| {
+        format!(
+            "{} is already a member. Their role was not changed.",
+            crate::output::one_line(subject)
+        )
+    })
+}
+
 /// The access fields an update, a removal or a leave reports: the person's
 /// access as it is afterwards.
 const ACCESS_FIELDS: [&str; 3] = ["permissions", "direct_permission", "via_roles"];
@@ -429,6 +445,22 @@ mod tests {
                 .map(String::as_str),
             Some("view")
         );
+    }
+
+    #[test]
+    fn role_kept_is_said_only_for_a_current_member_and_a_sent_role() {
+        let kept = json!({"result": true, "already_member": true});
+        assert_eq!(
+            super::role_kept_note(&kept, Some("admin"), "a@example.com").as_deref(),
+            Some("a@example.com is already a member. Their role was not changed.")
+        );
+        assert_eq!(super::role_kept_note(&kept, None, "a@example.com"), None);
+        for other in [
+            json!({"result": true, "already_member": false}),
+            json!({"result": true}),
+        ] {
+            assert_eq!(super::role_kept_note(&other, Some("admin"), "a"), None);
+        }
     }
 
     #[test]

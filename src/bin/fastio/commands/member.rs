@@ -141,6 +141,7 @@ async fn add(
         .await
         .context("failed to add member")?;
     ctx.output.render(&value)?;
+    note_role_kept(ctx, &value, role, email);
     Ok(())
 }
 
@@ -196,6 +197,18 @@ pub(super) fn warn_remaining_access(ctx: &CommandContext<'_>, response: &Value, 
             ctx,
             &format!("warning: only direct access was removed: {note}."),
         );
+    }
+}
+
+/// Say on stderr that adding a current member left their role as it was.
+pub(super) fn note_role_kept(
+    ctx: &CommandContext<'_>,
+    response: &Value,
+    role: Option<&str>,
+    subject: &str,
+) {
+    if let Some(note) = api::member::role_kept_note(response, role, subject) {
+        super::note(ctx, &format!("note: {note}"));
     }
 }
 
