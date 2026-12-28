@@ -3131,6 +3131,8 @@ pub enum FilesCommands {
         hash: Option<String>,
         /// Hash algorithm for --hash.
         ///
+        /// `sha3-512` is FIPS 202 SHA3-512, not SHA-512.
+        ///
         /// **You send `hash_type` and you read `hash_algo` back.** The request
         /// field is `hash_type`; the same value is returned on the node as
         /// `hash_algo`, so searching a response for `hash_type` finds nothing
@@ -3138,7 +3140,7 @@ pub enum FilesCommands {
         /// deliberate — the API translates one to the other on write. (Request
         /// spelling verified here against the documented content-source shape;
         /// the translation itself is not independently verified by this CLI.)
-        #[arg(long, value_parser = ["md5", "sha1", "sha256", "sha384"], requires = "hash")]
+        #[arg(long, value_parser = ["md5", "sha1", "sha256", "sha384", "sha3-512"], requires = "hash")]
         hash_type: Option<String>,
     },
     /// Delete a file or folder (move to trash).
@@ -3935,7 +3937,8 @@ pub enum UploadCommands {
         /// Optional: without it the CLI computes and sends the CRC-32C.
         #[arg(long, requires = "hash_algo")]
         hash: Option<String>,
-        /// Hash algorithm used: crc32c, md5, sha1, sha256 or sha384. Requires --hash.
+        /// Hash algorithm used: crc32c, md5, sha1, sha256, sha384 or sha3-512
+        /// (FIPS 202 SHA-3, not SHA-512). Requires --hash.
         #[arg(long, requires = "hash")]
         hash_algo: Option<String>,
     },
@@ -3971,7 +3974,8 @@ pub enum UploadCommands {
         /// computes and sends the CRC-32C.
         #[arg(long, requires = "hash_algo")]
         hash: Option<String>,
-        /// Hash algorithm used: crc32c, md5, sha1, sha256 or sha384. Requires --hash.
+        /// Hash algorithm used: crc32c, md5, sha1, sha256, sha384 or sha3-512
+        /// (FIPS 202 SHA-3, not SHA-512). Requires --hash.
         #[arg(long, requires = "hash")]
         hash_algo: Option<String>,
     },
@@ -13170,6 +13174,49 @@ mod webhook_debug_tests {
                 assert!(dbg.contains("<redacted>"), "{dbg}");
                 assert!(dbg.contains("1000000000000000002"), "{dbg}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod hash_type_flag_tests {
+    use clap::Parser;
+
+    use super::{Cli, Commands, FilesCommands};
+
+    fn add_file(hash_type: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from([
+            "fastio",
+            "files",
+            "add-file",
+            "--share",
+            "sh1",
+            "report.pdf",
+            "--hash",
+            "abc123",
+            "--hash-type",
+            hash_type,
+        ])
+    }
+
+    #[test]
+    fn add_file_accepts_every_supported_hash_type() {
+        for algo in ["md5", "sha1", "sha256", "sha384", "sha3-512"] {
+            let cli = add_file(algo).unwrap_or_else(|e| panic!("{algo}: {e}"));
+            match cli.command {
+                Commands::Files(FilesCommands::AddFile { hash_type, .. }) => {
+                    assert_eq!(hash_type.as_deref(), Some(algo));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn add_file_rejects_sha512_lookalikes() {
+        // SHA-512 is a different algorithm from SHA3-512, so it must not parse.
+        for algo in ["sha512", "sha-512", "sha3_512", "keccak-512"] {
+            assert!(add_file(algo).is_err(), "{algo} must be rejected");
         }
     }
 }

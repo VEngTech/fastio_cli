@@ -149,7 +149,7 @@ pub enum FilesCommand {
         upload_id: Option<String>,
         /// Content hash to deduplicate against (requires --hash-type).
         hash: Option<String>,
-        /// Hash algorithm for --hash (md5, sha1, sha256, sha384).
+        /// Hash algorithm for --hash (md5, sha1, sha256, sha384, sha3-512).
         hash_type: Option<String>,
     },
     /// Delete a file or folder (move to trash).
@@ -1177,7 +1177,7 @@ pub(crate) fn build_addfile_from(
             Ok(json!({ "type": "hash", "hash": { "hash": h, "hash_type": ht } }).to_string())
         }
         (None, Some(_), None) => {
-            anyhow::bail!("--hash requires --hash-type (md5, sha1, sha256, sha384)")
+            anyhow::bail!("--hash requires --hash-type (md5, sha1, sha256, sha384, sha3-512)")
         }
         (None, None, Some(_)) => anyhow::bail!("--hash-type requires --hash"),
         (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
@@ -2013,6 +2013,15 @@ mod tests {
         assert_eq!(v["type"], "hash");
         assert_eq!(v["hash"]["hash"], "abc123");
         assert_eq!(v["hash"]["hash_type"], "sha256");
+    }
+
+    #[test]
+    fn addfile_from_hash_source_sha3_512() {
+        let digest = "a".repeat(128);
+        let s = build_addfile_from(None, Some(&digest), Some("sha3-512")).expect("ok");
+        let v: Value = serde_json::from_str(&s).expect("valid json");
+        assert_eq!(v["hash"]["hash"], digest);
+        assert_eq!(v["hash"]["hash_type"], "sha3-512");
     }
 
     #[test]

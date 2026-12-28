@@ -422,6 +422,27 @@ async fn stream_upload_user_hash_wins() {
 }
 
 #[tokio::test]
+async fn stream_upload_passes_sha3_512_through() {
+    // FIPS 202 SHA3-512 of the empty input.
+    const EMPTY_SHA3_512: &str = "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a6\
+                                  15b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26";
+    let (base, log) = spawn_scripted(vec![(201, r#"{"result":true}"#)]).await;
+    upload::stream_upload(
+        "tok",
+        &base,
+        "sess",
+        Bytes::new(),
+        Some(EMPTY_SHA3_512),
+        Some("sha3-512"),
+    )
+    .await
+    .expect("stream ok");
+    let reqs = requests(&log);
+    assert_eq!(reqs[0].query("hash").as_deref(), Some(EMPTY_SHA3_512));
+    assert_eq!(reqs[0].query("hash_algo").as_deref(), Some("sha3-512"));
+}
+
+#[tokio::test]
 async fn stream_crc32c_mismatch_is_not_retried() {
     let (base, log) = spawn_scripted(vec![MISMATCH, OK]).await;
     let err = upload::stream_upload("tok", &base, "s", Bytes::from_static(b"x"), None, None)
