@@ -1561,7 +1561,7 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "hash_type",
-                "Hash algorithm (md5/sha1/sha256/sha384) paired with hash; see hash — not supported by workspace add-file. \
+                "Hash algorithm (md5/sha1/sha256/sha384/sha3-512) paired with hash; see hash — not supported by workspace add-file. \
                  YOU SEND 'hash_type' AND READ 'hash_algo' BACK: the request field is hash_type, the same value comes back \
                  on the node as hash_algo, so looking for hash_type in a response finds nothing and that absence says \
                  NOTHING about the file. Deliberate asymmetry, translated on write (not independently \
@@ -1872,8 +1872,8 @@ const TOOL_DEFS: &[ToolDef] = &[
             ),
             (
                 "hash_algo",
-                "Hash algorithm for hash: crc32c (recommended, the default), md5, sha1, sha256 \
-                 or sha384 (stream, stream-send)",
+                "Hash algorithm for hash: crc32c (recommended, the default), md5, sha1, sha256, \
+                 sha384 or sha3-512 (stream, stream-send)",
                 false,
             ),
             (

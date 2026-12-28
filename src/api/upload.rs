@@ -1683,7 +1683,8 @@ pub struct BatchUploadItem {
     pub data: Bytes,
     /// Optional hex digest; pairs with [`Self::hash_algo`].
     pub hash: Option<String>,
-    /// Optional hash algorithm (`crc32c`, `md5`, `sha1`, `sha256`, `sha384`).
+    /// Optional hash algorithm (`crc32c`, `md5`, `sha1`, `sha256`, `sha384`,
+    /// `sha3-512`).
     /// The CLI's batch path sends `crc32c` (see
     /// [`crate::api::upload_integrity::batch_entry_hash`]).
     pub hash_algo: Option<String>,
