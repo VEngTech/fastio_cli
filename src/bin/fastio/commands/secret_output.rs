@@ -635,13 +635,13 @@ mod tests {
     fn lock_token_is_redacted_from_the_rendered_value() {
         let mut v = json!({
             "result": true,
-            "lock_token": "5e143937c16e1eeed6810c549bf40b4740151daeaf36623a01e41f66084a0d08",
+            "lock_token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "expires_at": "2026-08-25 22:25:41 UTC"
         });
         super::capture_or_redact_lock_token(&mut v, None, true).expect("redact");
         let rendered = v.to_string();
         assert!(
-            !rendered.contains("5e143937c16e1eeed6810c549bf40b4740151daeaf36623a01e41f66084a0d08"),
+            !rendered.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
             "the raw lock token must not survive into output: {rendered}"
         );
         assert!(
@@ -656,7 +656,7 @@ mod tests {
     #[test]
     fn lock_token_file_captures_0600_and_still_redacts_output() {
         use std::os::unix::fs::PermissionsExt;
-        let secret = "5e143937c16e1eeed6810c549bf40b4740151daeaf36623a01e41f66084a0d08";
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let dir = std::env::temp_dir().join(format!("fastio-locktok-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("tok");

@@ -51,6 +51,7 @@ All checks must pass with zero warnings.
 - Use `secrecy::SecretString` for tokens and passwords in memory
 - URL path parameters must use `urlencoding::encode()`
 - Errors go to stderr, structured output to stdout
+- Use only made-up ids, names and emails in code, tests and docs; `python3 scripts/check-fictitious-ids.py` checks ids against `scripts/fictitious-ids.txt`
 
 ## Reporting Issues
 

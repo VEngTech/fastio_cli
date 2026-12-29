@@ -39,6 +39,15 @@ jobs:
           components: rustfmt
       - run: cargo fmt --check
 
+  fictitious-ids:
+    name: Fictitious ids
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check-fictitious-ids.py
+
   clippy:
     name: Clippy
     runs-on: ubuntu-24.04

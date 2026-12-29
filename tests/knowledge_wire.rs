@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const WS: &str = "1000000000000000001";
-const SHELF: &str = "ks3f0c9a1b2d4e5f60718a";
+const SHELF: &str = "ks0123456789abcdef0123";
 
 /// One canned JSON reply.
 #[derive(Clone)]
@@ -156,7 +156,7 @@ fn map_body(shelves_state: &str) -> Value {
         "source_revision": 1832, "as_of": "2026-12-01 14:02:11 UTC",
         "sections": {
             "census": section("available", None, &json!({
-                "files": {"count": 5212, "unique_documents": 4980, "logical_bytes": 18_233_412_096_u64},
+                "files": {"count": 5000, "unique_documents": 4000, "logical_bytes": 10_737_418_240_u64},
                 "kinds": [{"kind": "document", "files": 4100, "unique_documents": 3950, "logical_bytes": 9_120_331_776_u64}]})),
             "vocabulary": section("blocked", Some("policy"), &Value::Null),
             "shelves": section(shelves_state, if shelves_state == "stale" { Some("read_failed") } else { None },
@@ -166,7 +166,7 @@ fn map_body(shelves_state: &str) -> Value {
                     "card": {"state": "available", "label_source": "ai", "withheld": false}}]})),
             "overview": section("available", None, &json!({
                 "sentences": ["Mostly supplier invoices."],
-                "claims": [{"id": "kc.overview.7.1", "type": "count", "text": "5212 files"}]}))
+                "claims": [{"id": "kc.overview.7.1", "type": "count", "text": "5000 files"}]}))
         }
     })
 }

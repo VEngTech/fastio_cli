@@ -1762,7 +1762,7 @@ mod tests {
             expires_at: Some("2026-06-15 14:30:00 UTC".to_owned()),
             policy_json: Some(json!({"auth_method": "email_otp", "reminder_cadence_hours": 24})),
             documents: vec![DocumentSpec {
-                source_node_id: Some("f3jm5-zqzfx".to_owned()),
+                source_node_id: Some("faaaa-bbbbb".to_owned()),
                 source_version_id: Some("v1abc".to_owned()),
                 display_order: Some(0),
                 ..Default::default()
@@ -1796,7 +1796,7 @@ mod tests {
         assert_eq!(body["policy_json"]["auth_method"], json!("email_otp"));
         // documents[0]
         let doc = &body["documents"][0];
-        assert_eq!(doc["source_node_id"], json!("f3jm5-zqzfx"));
+        assert_eq!(doc["source_node_id"], json!("faaaa-bbbbb"));
         assert_eq!(doc["source_version_id"], json!("v1abc"));
         assert_eq!(doc["display_order"], json!(0));
         // recipients[0]
@@ -1830,7 +1830,7 @@ mod tests {
     fn update_omits_documents_when_none_but_includes_recipients_replace() {
         let params = UpdateEnvelopeParams {
             recipients: Some(vec![RecipientSpec {
-                email: Some("a@b.com".to_owned()),
+                email: Some("a@example.com".to_owned()),
                 ..Default::default()
             }]),
             ..Default::default()
@@ -1840,7 +1840,7 @@ mod tests {
         assert!(body.get("documents").is_none());
         // recipients present → full replace.
         assert!(body["recipients"].is_array());
-        assert_eq!(body["recipients"][0]["email"], json!("a@b.com"));
+        assert_eq!(body["recipients"][0]["email"], json!("a@example.com"));
     }
 
     #[test]

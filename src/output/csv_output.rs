@@ -225,7 +225,7 @@ mod tests {
             {
                 "type": "reference",
                 "reference_type": 5,
-                "id": "2yxh5-ojakx-r3mwz",
+                "id": "2aaaa-bbbbb-ccccc",
                 "text": "report.pdf"
             },
             {"type": "text", "value": " for the numbers"}
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn parts_field_renders_reference_label_and_id() {
         let field = format_field("parts", &interleaved_parts());
-        assert_eq!(field, "report.pdf (2yxh5-ojakx-r3mwz)");
+        assert_eq!(field, "report.pdf (2aaaa-bbbbb-ccccc)");
         // The JSON scaffolding this field used to carry must be gone entirely.
         assert!(!field.contains('{'), "{field}");
         assert!(!field.contains("\"type\""), "{field}");
@@ -264,12 +264,12 @@ mod tests {
         let parts = json!([{
             "type": "reference",
             "reference_type": 5,
-            "id": "2yxh5\u{202e}-ojakx",
+            "id": "2aaaa\u{202e}-bbbbb",
             "text": "re|p\u{0007}ort\u{1b}[31m`x`\u{202e}.pdf"
         }]);
         assert_eq!(
             format_field("parts", &parts),
-            "re|port[31m`x`.pdf (2yxh5-ojakx)"
+            "re|port[31m`x`.pdf (2aaaa-bbbbb)"
         );
     }
 
@@ -375,15 +375,15 @@ mod tests {
         ];
         let item = json!({
             "message_id": "m1",
-            "body": "see @[file:2yxh5-ojakx-r3mwz:report.pdf] for the numbers",
+            "body": "see @[file:2aaaa-bbbbb-ccccc:report.pdf] for the numbers",
             "parts": interleaved_parts()
         });
         assert_eq!(
             build_row(&item, &headers),
             vec![
                 "m1".to_owned(),
-                "see @[file:2yxh5-ojakx-r3mwz:report.pdf] for the numbers".to_owned(),
-                "report.pdf (2yxh5-ojakx-r3mwz)".to_owned(),
+                "see @[file:2aaaa-bbbbb-ccccc:report.pdf] for the numbers".to_owned(),
+                "report.pdf (2aaaa-bbbbb-ccccc)".to_owned(),
             ]
         );
     }

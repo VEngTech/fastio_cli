@@ -814,13 +814,13 @@ mod tests {
 
     fn sample() -> Value {
         serde_json::json!({
-            "id": "a4mcl-xhjys-3q7r3-5stxf-y5oat-gyjt",
+            "id": "azzzz-yyyyy-xxxxx-wwwww-vvvvv-uuuu",
             "status": "queued",
             "operation": "pdf.pages",
             "params": {"action": "keep", "pages": "1-3,7,10-"},
             "destination": "download",
-            "node_id": "2ik5q-a43cm-uixi2-van5r-3eolo-7mue",
-            "version_id": "3u6cr-vxmyl-4y2pr-5jboz-afoke-k4s5",
+            "node_id": "2uuuu-vvvvv-wwwww-xxxxx-yyyyy-zzzz",
+            "version_id": "3aaaa-bbbbb-ccccc-ddddd-eeeee-ffff",
             "name": "report (pages 1-3,7,10-).pdf",
             "created": "2026-12-05 12:00:00 UTC",
             "finished": null,
@@ -1131,7 +1131,7 @@ mod tests {
     #[test]
     fn default_file_name_is_sanitized() {
         let conv = |name: Option<&str>| Conversion {
-            id: Some("a4mcl-xhjys".to_owned()),
+            id: Some("azzzz-yyyyy".to_owned()),
             name: name.map(str::to_owned),
             ..Conversion::default()
         };
@@ -1148,19 +1148,19 @@ mod tests {
         );
         assert_eq!(
             conv(Some("..")).default_file_name(),
-            "conversion-a4mcl-xhjys"
+            "conversion-azzzz-yyyyy"
         );
         assert_eq!(
             conv(Some("  ")).default_file_name(),
-            "conversion-a4mcl-xhjys"
+            "conversion-azzzz-yyyyy"
         );
-        assert_eq!(conv(None).default_file_name(), "conversion-a4mcl-xhjys");
+        assert_eq!(conv(None).default_file_name(), "conversion-azzzz-yyyyy");
     }
 
     #[test]
     fn default_file_name_is_safe_on_windows() {
         let conv = |name: &str| Conversion {
-            id: Some("a4mcl-xhjys".to_owned()),
+            id: Some("azzzz-yyyyy".to_owned()),
             name: Some(name.to_owned()),
             ..Conversion::default()
         };
@@ -1187,7 +1187,7 @@ mod tests {
         ] {
             assert_eq!(
                 conv(reserved).default_file_name(),
-                "conversion-a4mcl-xhjys",
+                "conversion-azzzz-yyyyy",
                 "{reserved}"
             );
         }
@@ -1202,7 +1202,7 @@ mod tests {
         ] {
             assert_eq!(conv(fine).default_file_name(), fine, "{fine}");
         }
-        assert_eq!(conv("...").default_file_name(), "conversion-a4mcl-xhjys");
+        assert_eq!(conv("...").default_file_name(), "conversion-azzzz-yyyyy");
     }
 
     #[test]
@@ -1210,7 +1210,7 @@ mod tests {
         let payload = serde_json::json!({"result": true, "conversion": sample()});
         let record = conversion_record(&payload).expect("record");
         let c = Conversion::from_record(record).expect("conversion");
-        assert_eq!(c.id(), Some("a4mcl-xhjys-3q7r3-5stxf-y5oat-gyjt"));
+        assert_eq!(c.id(), Some("azzzz-yyyyy-xxxxx-wwwww-vvvvv-uuuu"));
         assert_eq!(c.state(), ConversionStatus::Queued);
         assert!(!c.is_terminal());
         assert!(!record_is_terminal(record));
@@ -1304,17 +1304,17 @@ mod tests {
     #[test]
     fn download_path_prefers_a_safe_server_path() {
         let mut c = Conversion {
-            id: Some("a4mcl-xhjys".to_owned()),
+            id: Some("azzzz-yyyyy".to_owned()),
             ..Conversion::default()
         };
-        assert_eq!(c.download_path(), "/conversions/a4mcl-xhjys/download/");
-        c.download_url = Some("/current/conversions/a4mclxhjys/download/".to_owned());
-        assert_eq!(c.download_path(), "/conversions/a4mclxhjys/download/");
-        c.download_url = Some("/conversions/A4MCLXHJYS/download/".to_owned());
-        assert_eq!(c.download_path(), "/conversions/A4MCLXHJYS/download/");
+        assert_eq!(c.download_path(), "/conversions/azzzz-yyyyy/download/");
+        c.download_url = Some("/current/conversions/azzzzyyyyy/download/".to_owned());
+        assert_eq!(c.download_path(), "/conversions/azzzzyyyyy/download/");
+        c.download_url = Some("/conversions/AZZZZYYYYY/download/".to_owned());
+        assert_eq!(c.download_path(), "/conversions/AZZZZYYYYY/download/");
         // A path naming another conversion is not used.
         c.download_url = Some("/current/conversions/zzzzz99999/download/".to_owned());
-        assert_eq!(c.download_path(), "/conversions/a4mcl-xhjys/download/");
+        assert_eq!(c.download_path(), "/conversions/azzzz-yyyyy/download/");
         for unsafe_url in [
             "https://elsewhere.example/conversions/x/download/",
             "//elsewhere.example/conversions/x/download/",
@@ -1330,7 +1330,7 @@ mod tests {
             c.download_url = Some(unsafe_url.to_owned());
             assert_eq!(
                 c.download_path(),
-                "/conversions/a4mcl-xhjys/download/",
+                "/conversions/azzzz-yyyyy/download/",
                 "{unsafe_url}"
             );
         }

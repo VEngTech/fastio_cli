@@ -1203,8 +1203,7 @@ pub async fn search_files(
 /// Same contract as [`search_files`] but share-scoped — backs
 /// `fastio files search --share` and the MCP `files search` `share_id` leg.
 ///
-/// Error codes on this route, measured on the wire and confirmed from backend
-/// source (2026-08-29):
+/// Error codes on this route, measured on the wire (2026-08-29):
 ///
 /// | `error.code` | condition |
 /// |------|---------|
@@ -1238,7 +1237,7 @@ pub async fn search_files_share(
 /// The keyword-only search response (the canonical `storage.txt` shape, and the
 /// shape `search_in=filename` always produces since it skips the semantic leg)
 /// returns a top-level `files` value that is a **MAP keyed by node `OpaqueId`**
-/// — e.g. `{"files": {"f3jm5-…": {"name": …}}}`. Note that "keyword-only" is not
+/// — e.g. `{"files": {"faaaa-…": {"name": …}}}`. Note that "keyword-only" is not
 /// the same as "Deep Indexing disabled": Deep Indexing gates the semantic
 /// half of a content search only, so summaries indexed earlier remain searchable
 /// with it off.

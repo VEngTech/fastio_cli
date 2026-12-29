@@ -512,8 +512,8 @@ mod tests {
         // Pinned at its own layer: `canonicalize` is public API and was
         // previously exercised only transitively through `classify` and the
         // write-back path builder.
-        let formatted = "argw2-322y6-dui3h-4ov3b-zdq7w-nya7";
-        let canonical = "argw2322y6dui3h4ov3bzdq7wnya7";
+        let formatted = "abbbb-ccccc-ddddd-eeeee-fffff-gggg";
+        let canonical = "abbbbcccccdddddeeeeefffffgggg";
         assert_eq!(canonicalize(formatted), canonical, "display hyphens strip");
         assert_eq!(
             canonicalize(canonical),
@@ -521,8 +521,8 @@ mod tests {
             "an already-canonical id must be unchanged (idempotent)",
         );
         assert_eq!(
-            canonicalize("  argw2-322y6  "),
-            "argw2322y6",
+            canonicalize("  abbbb-ccccc  "),
+            "abbbbccccc",
             "outer whitespace is trimmed as well as hyphens stripped",
         );
         assert_eq!(canonicalize(""), "", "empty input yields empty output");
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn nineteen_digit_numeric_is_flagged_as_profile_id() {
-        let c = classify("3867689418901071163");
+        let c = classify("2000000000000000012");
         assert!(!c.recognized);
         assert_eq!(c.family, "unknown");
         assert_eq!(c.type_code, None);

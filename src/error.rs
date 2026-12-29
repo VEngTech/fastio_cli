@@ -1401,7 +1401,7 @@ pub const HINT_REASON_REQUIRED: &str = "This action requires a non-empty reason.
 /// attempt advanced. The conflict is real, but the version it names is the
 /// CALLER'S OWN LANDED WRITE. Blind "re-apply and retry" therefore stacks a
 /// second version of identical bytes: the caller believes it wrote nothing and
-/// writes twice. Verified against the backend source, 2026-08-24. The step is
+/// writes twice. Verified 2026-08-24. The step is
 /// cheap and correct even after that is fixed, so it stays either way.
 pub const HINT_VERSION_CONFLICT: &str = "The target changed since the version you supplied. \
      Re-fetch the latest and CHECK WHETHER YOUR CHANGE IS ALREADY PRESENT before re-applying — a \

@@ -279,7 +279,7 @@ mod tests {
     /// The single-resource shape (`/org/{id}/details/`) must project too.
     #[test]
     fn projects_a_single_wrapped_object() {
-        let v = json!({"result": true, "org": {"id": 7, "name": "acme", "domain": "x.io"}});
+        let v = json!({"result": true, "org": {"id": 7, "name": "acme", "domain": "example.com"}});
         let out = filter_fields(&v, Some(&fields(&["name"])));
         assert_eq!(out, json!({"result": true, "org": {"name": "acme"}}));
     }
@@ -402,7 +402,7 @@ mod tests {
             "result": true,
             "share": {
                 "id": 7, "name": "acme", "secret_token": "tok",
-                "recipients": [{"email": "a@b.c"}]
+                "recipients": [{"email": "a@example.com"}]
             }
         });
         let out = filter_fields(&v, Some(&fields(&["name"])));
@@ -437,13 +437,13 @@ mod tests {
         let v = json!({
             "share": {
                 "id": 7, "name": "acme", "secret_token": "tok",
-                "recipients": [{"email": "a@b.c", "role": "viewer"}]
+                "recipients": [{"email": "a@example.com", "role": "viewer"}]
             }
         });
         let out = filter_fields(&v, Some(&fields(&["name", "email"])));
         assert_eq!(
             out,
-            json!({"share": {"name": "acme", "recipients": [{"email": "a@b.c"}]}}),
+            json!({"share": {"name": "acme", "recipients": [{"email": "a@example.com"}]}}),
             "descend for `email`, keep `name`, drop everything unasked-for"
         );
     }

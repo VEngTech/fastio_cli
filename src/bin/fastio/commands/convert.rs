@@ -636,9 +636,9 @@ mod tests {
             );
             assert!(!msg.contains("k-5"), "{msg}");
         }
-        let ok = serde_json::json!({"conversion": {"id": "a4mcl-XHJYS-1", "status": "queued"}});
+        let ok = serde_json::json!({"conversion": {"id": "azzzz-YYYYY-1", "status": "queued"}});
         let (_, conversion, id) = accepted_conversion(&ok, "k-5", true).expect("usable");
-        assert_eq!(id, "a4mcl-XHJYS-1");
+        assert_eq!(id, "azzzz-YYYYY-1");
         assert_eq!(conversion.state(), ConversionStatus::Queued);
     }
 

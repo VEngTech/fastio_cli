@@ -34,7 +34,7 @@ const STORED_VALUE: &str = "FIRST-NOT-A-NUMBER";
 /// test would still pass with the other object dropped entirely.
 const STORED_VALUE_2: &str = "SECOND-NOPE";
 /// Workspace id passed to the CLI (validated client-side, never dereferenced).
-const WORKSPACE: &str = "4687730903718774523";
+const WORKSPACE: &str = "1000000000000000011";
 /// Human-facing output formats: every one of these must drop the declared type.
 const HUMAN_FORMATS: [&str; 3] = ["markdown", "table", "csv"];
 

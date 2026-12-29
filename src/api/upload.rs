@@ -2038,14 +2038,14 @@ pub fn validate_relative_path(path: &str) -> Result<(), String> {
     // Each segment is a folder NAME and is capped individually, in code points.
     //
     // The server REJECTS an over-long segment (never shortens it), naming the
-    // offending segment, its length and the limit. Changed by platform commit
-    // `46d7ed6dfc` (2026-08-05), the same commit that moved comment bodies and
-    // filenames to characters. VERIFIED BY MEASUREMENT 2026-08-08, not
+    // offending segment, its length and the limit. Changed on
+    // 2026-08-05, together with the move of comment bodies and filenames to
+    // characters. VERIFIED BY MEASUREMENT 2026-08-08, not
     // just from the published contract: a 256-character segment posted straight
     // to `/upload/batch/` returns per-item `error_code` 146871 — "Folder name in
     // relative_path is 256 characters; the maximum is 255 characters."
     //
-    // BEFORE that commit the server SHORTENED instead, measured directly:
+    // BEFORE that change the server SHORTENED instead, measured directly:
     // two paths differing only past character 255 silently resolved to the SAME
     // folder, merging their files. This check predates the fix and was written
     // for that hazard.
@@ -2342,8 +2342,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_batch_response_flat_envelope_from_production() {
-        // Real production shape: result: true (bool) + batch data at the top
+    fn parse_batch_response_flat_envelope() {
+        // Flat envelope shape: result: true (bool) + batch data at the top
         // level, no `response` sub-object. Verifies we accept both shapes.
         let body = json!({
             "result": true,

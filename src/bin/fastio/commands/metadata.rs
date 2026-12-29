@@ -733,10 +733,10 @@ mod tests {
         // ids are 30 chars (35 hyphenated); everything else is 29 (34 hyphenated).
         // Both lengths, raw and hyphenated, must validate.
         for id in [
-            "f3jm5zqzfxpxdr2dx8z5bvnb3rpjf",       // 29-char raw
-            "f3jm5-zqzfx-pxdr2-dx8z5-bvnb3-rpjf",  // 34-char hyphenated
-            "wa3jm5zqzfxpxdr2dx8z5bvnb3rpjf",      // 30-char raw (workflow)
-            "wa3jm-5zqzf-xpxdr-2dx8z-5bvnb-3rpjf", // 35-char hyphenated
+            "f1a2b3c4d5e6f7g8h9i0j1k2l3m4n",       // 29-char raw
+            "f1a2b-3c4d5-e6f7g-8h9i0-j1k2l-3m4n",  // 34-char hyphenated
+            "wa1a2b3c4d5e6f7g8h9i0j1k2l3m4n",      // 30-char raw (workflow)
+            "wa1a2-b3c4d-5e6f7-g8h9i-0j1k2-l3m4n", // 35-char hyphenated
         ] {
             validate_opaque_id(id, "id").unwrap_or_else(|e| panic!("rejected {id:?}: {e}"));
         }

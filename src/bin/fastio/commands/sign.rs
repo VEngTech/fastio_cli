@@ -348,7 +348,7 @@ fn map_signing_error(err: CliError, ctx: &'static str, op: SignOp) -> anyhow::Er
 
     // Async-artifact "not ready yet" — only correct for a signed/audit fetch.
     // Code 9992 also surfaces as HTTP 404 and must be EXCLUDED here: it is the
-    // API director's path walk ending with no `index.php` matched, so no
+    // API director's path walk ending with no endpoint matched, so no
     // handler ever ran and a route cannot appear by polling — the poll framing
     // would loop an agent forever. The code-specific match below names that
     // mechanism without diagnosing which side produced it.
@@ -428,7 +428,7 @@ fn map_signing_error(err: CliError, ctx: &'static str, op: SignOp) -> anyhow::Er
             "{ctx}: signing is not enabled for this workspace's organization (1670). \
              Check the org's plan capability: `fastio org info <org-id>` → `capabilities.signing`."
         )),
-        // Director path walk ended unmatched (`director.php`). Names the call
+        // Director path walk ended unmatched. Names the call
         // site; attributes no side — see the constant's docs in `error.rs`.
         9992 => Some(format!(
             "{ctx}: the server's API director finished resolving this request path without \
@@ -1190,7 +1190,7 @@ mod tests {
     #[test]
     fn parse_fields_uses_type_key_and_stringifies_value_json() {
         let items = vec![json!({
-            "recipient_email": "a@b.com",
+            "recipient_email": "a@example.com",
             "document_index": 0,
             "page": 1,
             "x_norm": 0.5,
@@ -1237,8 +1237,8 @@ mod tests {
         let body = r#"{
             "name": "MSA",
             "documents": [{"source_node_id": "n1", "display_order": 0}],
-            "recipients": [{"email": "a@b.com", "role": "signer", "routing_order": 1}],
-            "fields": [{"recipient_email": "a@b.com", "document_index": 0, "type": "signature"}]
+            "recipients": [{"email": "a@example.com", "role": "signer", "routing_order": 1}],
+            "fields": [{"recipient_email": "a@example.com", "document_index": 0, "type": "signature"}]
         }"#;
         let p = build_create_params(
             None,
@@ -1299,7 +1299,7 @@ mod tests {
             None,
             None,
             None,
-            Some(r#"[{"email":"a@b.com"}]"#),
+            Some(r#"[{"email":"a@example.com"}]"#),
             None,
         )
         .unwrap();
@@ -1313,7 +1313,7 @@ mod tests {
         // A present-but-non-numeric x_norm must be an error, not a silent drop
         // that places the field at a bogus position.
         let items = vec![json!({
-            "recipient_email": "a@b.com",
+            "recipient_email": "a@example.com",
             "x_norm": "abc"
         })];
         assert!(parse_fields(items).is_err());
@@ -1321,7 +1321,7 @@ mod tests {
 
     #[test]
     fn parse_fields_rejects_non_bool_required() {
-        let items = vec![json!({"recipient_email": "a@b.com", "required": "yes"})];
+        let items = vec![json!({"recipient_email": "a@example.com", "required": "yes"})];
         assert!(parse_fields(items).is_err());
     }
 
@@ -1362,7 +1362,7 @@ mod tests {
         }
         // A valid first element followed by a malformed one is rejected at the
         // offending index, not silently truncated.
-        let mixed = vec![json!({"email": "a@b.com"}), json!(1)];
+        let mixed = vec![json!({"email": "a@example.com"}), json!(1)];
         let err = parse_recipients(mixed).unwrap_err().to_string();
         assert!(
             err.contains("recipients[1] must be a JSON object"),
@@ -1395,7 +1395,7 @@ mod tests {
     fn create_body_json_non_object_policy_rejected() {
         let body = json!({
             "documents": [{"source_node_id": "n1", "display_order": 0}],
-            "recipients": [{"email": "a@b.com"}],
+            "recipients": [{"email": "a@example.com"}],
             "policy_json": [1, 2]
         });
         assert!(create_params_from_body(&body).is_err());
@@ -1675,7 +1675,7 @@ mod tests {
     fn map_artifact_fetch_9992_404_is_route_not_found_not_poll() {
         // 9992 (also HTTP 404) on an artifact fetch must NOT be reframed as
         // "not ready — poll and retry": it is the API director's path walk
-        // ending with no `index.php` matched, so no handler ran and a route
+        // ending with no endpoint matched, so no handler ran and a route
         // cannot appear by polling — an agent would loop forever. The copy must
         // name that call site and diagnose NO side.
         for op in [SignOp::SignedFetch, SignOp::AuditFetch] {

@@ -3190,7 +3190,7 @@ pub enum FilesCommands {
     /// The gate is reported to sit immediately before the write-back is
     /// enqueued, so a delete that passed leaves a row and one that was refused
     /// leaves none. Measured here: rows appear on that listing promptly — an
-    /// upload took the source from 26 to 27 within seconds. **This is a
+    /// upload added one row to the source within seconds. **This is a
     /// post-mortem, not a safety check** — it answers what already happened,
     /// and by then the provider's copy is gone or it is not.
     Delete {
@@ -3678,10 +3678,8 @@ pub enum UploadCommands {
     ///   no error set and nothing to move it;
     /// - **already finished.** The node stamp is NOT reconciled against a
     ///   write-back that has since completed, so it can outlive the work it
-    ///   describes. A snapshot on 2026-08-25 found 21 such nodes, 18 of
-    ///   them from write-backs that had **completed successfully** — bytes at
-    ///   the provider while the status still said in-flight. Treat those counts
-    ///   as one environment on one day; the shape is the durable part.
+    ///   describes: the bytes are at the provider while the status still says
+    ///   in-flight.
     ///
     /// **So when it matters, read the write-back ROW rather than the node
     /// stamp:** `import list-writebacks` shows the row's own status, and a
@@ -5479,9 +5477,9 @@ pub enum EventCommands {
         /// the underlying column is populated by derivation rather than by any
         /// emitter, and the derivation tracks **which member a query happened
         /// to return first for that workspace** — not who the event concerns.
-        /// Measured there across all event families: **135 event types
-        /// affected, and on 107 of 136 workspaces the subject NEVER VARIES at
-        /// all.** It is effectively a per-workspace constant.
+        /// Measured there across all event families: **on most workspaces the
+        /// subject NEVER VARIES at all.** It is effectively a per-workspace
+        /// constant.
         ///
         /// **Never present a `--user-id`-filtered list to someone as that
         /// person's activity**, and do not use it to answer who an event is
@@ -5490,7 +5488,7 @@ pub enum EventCommands {
         ///
         /// It is also NOT the actor — that is `--calling-user-id`, with its own
         /// caveats. Measured 2026-08-22: this returns `node` events (the AI
-        /// pipeline) where `--calling-user-id` returned none across 1492 rows;
+        /// pipeline) where `--calling-user-id` returned none at all;
         /// for FILE activity, which lives in category `workspace`, both return
         /// it.
         #[arg(long)]
@@ -5576,10 +5574,10 @@ pub enum EventCommands {
         /// synonym for `--user-id` — they answer different questions.**
         ///
         /// **This filter returns NO `node` events.** Measured 2026-08-22, one
-        /// workspace, paged to an EMPTY page: 1492 rows across `import`,
+        /// workspace, paged to an EMPTY page: rows across `import`,
         /// `metadata`, `share`, `user`, `workflow` and `workspace` —
         /// and not one `node` row, where `--user-id` for the same user returned
-        /// 421 rows including them.
+        /// rows including them.
         ///
         /// **That is mostly correct behaviour, not lost file activity.**
         /// Measured on the same data: every `node` row was
@@ -5679,9 +5677,9 @@ pub enum EventCommands {
         /// the underlying column is populated by derivation rather than by any
         /// emitter, and the derivation tracks **which member a query happened
         /// to return first for that workspace** — not who the event concerns.
-        /// Measured there across all event families: **135 event types
-        /// affected, and on 107 of 136 workspaces the subject NEVER VARIES at
-        /// all.** It is effectively a per-workspace constant.
+        /// Measured there across all event families: **on most workspaces the
+        /// subject NEVER VARIES at all.** It is effectively a per-workspace
+        /// constant.
         ///
         /// **Never present a `--user-id`-filtered list to someone as that
         /// person's activity**, and do not use it to answer who an event is
@@ -5690,7 +5688,7 @@ pub enum EventCommands {
         ///
         /// It is also NOT the actor — that is `--calling-user-id`, with its own
         /// caveats. Measured 2026-08-22: this returns `node` events (the AI
-        /// pipeline) where `--calling-user-id` returned none across 1492 rows;
+        /// pipeline) where `--calling-user-id` returned none at all;
         /// for FILE activity, which lives in category `workspace`, both return
         /// it.
         #[arg(long)]
@@ -5776,10 +5774,10 @@ pub enum EventCommands {
         /// synonym for `--user-id` — they answer different questions.**
         ///
         /// **This filter returns NO `node` events.** Measured 2026-08-22, one
-        /// workspace, paged to an EMPTY page: 1492 rows across `import`,
+        /// workspace, paged to an EMPTY page: rows across `import`,
         /// `metadata`, `share`, `user`, `workflow` and `workspace` —
         /// and not one `node` row, where `--user-id` for the same user returned
-        /// 421 rows including them.
+        /// rows including them.
         ///
         /// **That is mostly correct behaviour, not lost file activity.**
         /// Measured on the same data: every `node` row was
@@ -8744,8 +8742,8 @@ pub enum ImportCommands {
     ///
     /// **The route this calls returns an empty list when the source id carries
     /// display hyphens, and this CLI strips them for you.** Measured
-    /// 2026-08-22: a source holding 26 write-back rows returned `total: 0` for
-    /// `argw2-322y6-…` and all 26 for `argw2322y6…`. So pass the id in whatever
+    /// 2026-08-22: a source holding write-back rows returned `total: 0` for
+    /// `abbbb-ccccc-…` and every row for `abbbbccccc…`. So pass the id in whatever
     /// form you have it — the command sends the canonical one either way.
     ///
     /// **It matters if you call the API directly, or through anything that has
@@ -8764,10 +8762,10 @@ pub enum ImportCommands {
         /// ACCEPTED AND IGNORED — read each row's `status` instead.
         ///
         /// Measured 2026-08-22, on a source holding write-backs in
-        /// THREE states (23 `completed`, 2 `conflict`, 1 `canceled`): filtering
-        /// by `completed`, `conflict`, `canceled` or `failed` each returned all
-        /// 26 rows with the full mixed distribution, and a nonsense value
-        /// returned the same 26 rather than erroring. **The results come back
+        /// THREE states (`completed`, `conflict`, `canceled`): filtering
+        /// by `completed`, `conflict`, `canceled` or `failed` each returned
+        /// every row with the full mixed distribution, and a nonsense value
+        /// returned the same rows rather than erroring. **The results come back
         /// unfiltered while looking filtered**, exactly like the `list-sources`
         /// sibling.
         ///
@@ -11485,7 +11483,7 @@ mod fileshare_parse_tests {
                 "--user",
                 "u1",
                 "--email",
-                "a@b.com",
+                "a@example.com",
                 "--capability",
                 "view",
             ])
@@ -11520,7 +11518,7 @@ mod fileshare_parse_tests {
                 "--user",
                 "u1",
                 "--email",
-                "a@b.com",
+                "a@example.com",
             ])
             .is_err()
         );
