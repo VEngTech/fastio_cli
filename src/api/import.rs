@@ -593,9 +593,9 @@ pub async fn cancel_job(
 /// Build the write-back listing path, sending the source id in CANONICAL form.
 ///
 /// This endpoint is the one place we deliberately strip display hyphens before
-/// sending. Measured 2026-08-22 against a source with 26 write-back
-/// rows: the formatted id returned `total: 0`, the canonical id returned all
-/// 26. The sibling `list-jobs` returns the same count for either form, so this
+/// sending. Measured 2026-08-22 against a source with write-back
+/// rows: the formatted id returned `total: 0`, the canonical id returned them
+/// all. The sibling `list-jobs` returns the same count for either form, so this
 /// is specific to this route rather than a property of the id.
 ///
 /// Canonical is the safe form in both worlds — it is what the stored value
@@ -1046,10 +1046,10 @@ mod tests {
     #[test]
     fn writebacks_path_strips_display_hyphens() {
         // Measured 2026-08-22: the formatted id returns `total: 0` from
-        // a source holding 26 write-back rows; the canonical id returns all 26.
-        let formatted = writebacks_path("argw2-322y6-dui3h-4ov3b-zdq7w-nya7");
+        // a source holding write-back rows; the canonical id returns them all.
+        let formatted = writebacks_path("abbbb-ccccc-ddddd-eeeee-fffff-gggg");
         assert_eq!(
-            formatted, "/cloudsync/details/argw2322y6dui3h4ov3bzdq7wnya7/writebacks/",
+            formatted, "/cloudsync/details/abbbbcccccdddddeeeeefffffgggg/writebacks/",
             "the formatted id must reach this route with its display hyphens stripped",
         );
     }
@@ -1058,14 +1058,14 @@ mod tests {
     fn writebacks_path_leaves_a_canonical_id_unchanged() {
         // Control: the transform must be idempotent, so a caller that already
         // holds the canonical form is not altered into something else.
-        let canonical = writebacks_path("argw2322y6dui3h4ov3bzdq7wnya7");
+        let canonical = writebacks_path("abbbbcccccdddddeeeeefffffgggg");
         assert_eq!(
-            canonical, "/cloudsync/details/argw2322y6dui3h4ov3bzdq7wnya7/writebacks/",
+            canonical, "/cloudsync/details/abbbbcccccdddddeeeeefffffgggg/writebacks/",
             "an already-canonical id must pass through untouched",
         );
         assert_eq!(
             canonical,
-            writebacks_path("argw2-322y6-dui3h-4ov3b-zdq7w-nya7"),
+            writebacks_path("abbbb-ccccc-ddddd-eeeee-fffff-gggg"),
             "both input forms must produce the identical path",
         );
     }

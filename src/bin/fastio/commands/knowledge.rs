@@ -1123,12 +1123,12 @@ mod tests {
             "sections": {
                 "census": {"state": "available", "reason": null, "as_of": "2026-12-01 14:02:11 UTC",
                     "freshness": "fresh",
-                    "data": {"files": {"count": 5212, "unique_documents": 4980, "logical_bytes": 18_233_412_096_u64},
-                             "kinds": [{"kind": "document", "files": 4100, "unique_documents": 3950, "logical_bytes": 9_120_331_776_u64}]}},
+                    "data": {"files": {"count": 5000, "unique_documents": 4000, "logical_bytes": 10_737_418_240_u64},
+                             "kinds": [{"kind": "document", "files": 3000, "unique_documents": 2000, "logical_bytes": 5_368_709_120_u64}]}},
                 "vocabulary": {"state": "blocked", "reason": "policy", "freshness": "blocked", "data": null},
                 "shelves": {"state": "available", "reason": null, "freshness": "fresh",
-                    "data": {"member_total": 4100, "shelves": [{
-                        "id": "ks3f0c9a1b2d4e5f60718a", "label": "Supplier invoices", "form": "class",
+                    "data": {"member_total": 3000, "shelves": [{
+                        "id": "ks0123456789abcdef0123", "label": "Supplier invoices", "form": "class",
                         "folder": null, "count": 412,
                         "card": {"state": "blocked", "reason": "deep_indexing_off", "label_source": "deterministic",
                                  "claims": [{"id": "kc.1", "type": "count", "text": "412 files"}]}}]}},
@@ -1166,13 +1166,13 @@ mod tests {
         );
         let text = report_table_text(&report, None, true);
         assert!(
-            text.contains("5212 files (4980 unique documents), 16.98 GB"),
+            text.contains("5000 files (4000 unique documents), 10.00 GB"),
             "{text}"
         );
         assert!(text.contains("Supplier invoices"), "{text}");
         assert!(text.contains("blocked (deep_indexing_off)"), "{text}");
         assert_eq!(report.csv_rows.len(), 1);
-        assert_eq!(report.csv_rows[0]["id"], "ks3f0c9a1b2d4e5f60718a");
+        assert_eq!(report.csv_rows[0]["id"], "ks0123456789abcdef0123");
         assert_eq!(report.csv_rows[0]["card"], "blocked (deep_indexing_off)");
     }
 
@@ -1350,7 +1350,7 @@ mod tests {
         let report = map_report(&map_fixture(), "ws", Some("shelves"));
         let f = vec!["id".to_owned(), "count".to_owned()];
         let text = report_table_text(&report, Some(&f), true);
-        assert!(text.contains("ks3f0c9a1b2d4e5f60718a"));
+        assert!(text.contains("ks0123456789abcdef0123"));
         assert!(!text.contains("deep_indexing_off)"), "{text}");
     }
 

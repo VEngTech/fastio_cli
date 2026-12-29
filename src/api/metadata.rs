@@ -3793,8 +3793,8 @@ mod tests {
     #[test]
     fn filter_paths_encode_both_segments() {
         assert_eq!(
-            filters_path("4687730903718774523"),
-            "/workspace/4687730903718774523/metadata/filters/"
+            filters_path("1000000000000000011"),
+            "/workspace/1000000000000000011/metadata/filters/"
         );
         assert_eq!(
             filter_path("a/b", "c/d"),
@@ -3805,8 +3805,8 @@ mod tests {
     #[test]
     fn node_facts_path_encodes_both_segments() {
         assert_eq!(
-            node_facts_path("4687730903718774523", "2yxh5-ojakx-r3mwz"),
-            "/workspace/4687730903718774523/storage/2yxh5-ojakx-r3mwz/metadata/facts/"
+            node_facts_path("1000000000000000011", "2aaaa-bbbbb-ccccc"),
+            "/workspace/1000000000000000011/storage/2aaaa-bbbbb-ccccc/metadata/facts/"
         );
         assert_eq!(
             node_facts_path("a/b", "c/d"),
@@ -4265,13 +4265,13 @@ mod tests {
         );
     }
 
-    // The display and wire renderings of one real node id. `/jobs/status/`
+    // The display and wire renderings of one (made-up) node id. `/jobs/status/`
     // publishes the raw `->id` property and never calls the formatter, so the
     // entry always carries the UNHYPHENATED form — while the id a user copies
     // out of `fastio files list` (or any formatted surface) is hyphenated.
     // Every id below is the SAME id in two renderings.
-    const NODE_HYPHENATED: &str = "2yxh5-ojakx-r3mwz-ty6tv-k66cj-nqsw";
-    const NODE_RAW: &str = "2yxh5ojakxr3mwzty6tvk66cjnqsw";
+    const NODE_HYPHENATED: &str = "2aaaa-bbbbb-ccccc-ddddd-eeeee-ffff";
+    const NODE_RAW: &str = "2aaaabbbbbcccccdddddeeeeeffff";
 
     #[test]
     fn classify_extract_job_matches_across_id_renderings() {
@@ -4326,8 +4326,8 @@ mod tests {
         //
         // This test exists so that normalizing `job_id` is a deliberate act
         // that breaks a test carrying the reason, rather than a tidy-up.
-        const JOB_RAW: &str = "aj3k9x2m7q4w8r5t1y6u0i9o3p2sd";
-        const JOB_HYPHENATED: &str = "aj3k9-x2m7q-4w8r5-t1y6u-0i9o3-p2sd";
+        const JOB_RAW: &str = "ajjjjkkkkklllllmmmmmnnnnnoooo";
+        const JOB_HYPHENATED: &str = "ajjjj-kkkkk-lllll-mmmmm-nnnnn-oooo";
 
         let body = jobs_status_with_extract(&json!({
             "kind": "single",
@@ -4363,7 +4363,7 @@ mod tests {
         }));
         // A genuinely different node — same shape, same length, one char apart.
         assert_eq!(
-            classify_single_extract_job(&body, "2yxh5-ojakx-r3mwz-ty6tv-k66cj-nqsx", Some("j1")),
+            classify_single_extract_job(&body, "2aaaa-bbbbb-ccccc-ddddd-eeeee-fffg", Some("j1")),
             ExtractJobState::NotFound,
             "a different node id must NOT match merely because hyphens are stripped"
         );

@@ -185,7 +185,7 @@ fn build_add_comment_body(params: &AddCommentParams<'_>) -> Value {
 }
 
 /// Maximum comment `body` length, in **characters (code points)** — the
-/// platform's authoritative unit, confirmed after its fix `c6eb446b38`.
+/// platform's authoritative unit.
 ///
 /// Over-limit is a **hard rejection**, never truncation: `162417` on create,
 /// `164797` on update.
@@ -2350,7 +2350,7 @@ mod tests {
     fn link_destinations_and_hidden_markdown_are_not_candidates() {
         // The URL's "plan" is not visible: occurrence 2 is the SECOND visible
         // "plan", not the first.
-        let text = "[spec](https://a.io/plan) - the plan; the plan.";
+        let text = "[spec](https://example.com/plan) - the plan; the plan.";
         let req = QuoteRequest {
             occurrence: Some(2),
             ..quote("plan")
@@ -2364,8 +2364,8 @@ mod tests {
         // autolinks and HTML comments count as visible text, so a quote that
         // also appears there is refused (conservative), never mis-anchored.
         for text in [
-            "[ref]: https://a.io/target\n\nsee target here",
-            "<https://a.io/target> and see target here",
+            "[ref]: https://example.com/target\n\nsee target here",
+            "<https://example.com/target> and see target here",
             "<!-- target --> see target here",
             "<!--target-->\ntarget",
         ] {
@@ -2377,7 +2377,7 @@ mod tests {
 
     #[test]
     fn autolink_text_is_visible_so_occurrence_one_is_the_first() {
-        let text = "<https://a.io/target> x\n\nsee target y";
+        let text = "<https://example.com/target> x\n\nsee target y";
         let req = QuoteRequest {
             occurrence: Some(1),
             ..quote("target")

@@ -1018,8 +1018,8 @@ mod tests {
             "profiles": {
                 "version": "9b1f0c",
                 "items": [
-                    {"id": "4829105738291047362", "type": "workspace"},
-                    {"id": "5510392857104938271", "type": "share"}
+                    {"id": "1000000000000000015", "type": "workspace"},
+                    {"id": "3000000000000000016", "type": "share"}
                 ]
             }
         })
@@ -1031,7 +1031,7 @@ mod tests {
             "changes": [{
                 "event_id": "e1",
                 "event": "workspace_storage_file_added",
-                "profile_id": "4829105738291047362",
+                "profile_id": "1000000000000000015",
                 "profile_type": "workspace",
                 "object_id": "n1",
                 "created": "2026-09-25 21:40:11 UTC"

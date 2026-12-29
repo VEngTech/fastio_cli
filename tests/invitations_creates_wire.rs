@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
 const ID: &str = "1234567890123456789";
-const INVITATION: &str = "api46-f4643-thena-adkx6-zdldv-ouuf";
+const INVITATION: &str = "apppp-qqqqq-rrrrr-sssss-ttttt-uuuu";
 
 type Seen = Arc<Mutex<Vec<String>>>;
 

@@ -380,7 +380,7 @@ const MAX_ID_LEN: usize = 128;
 ///
 /// Storage node and workspace IDs are opaque alphanumeric strings
 /// (workspaces are 19-digit numerics; nodes use hyphenated tokens like
-/// `2yxh5-ojakx-r3mwz`).
+/// `2aaaa-bbbbb-ccccc`).
 /// Special pseudo-IDs (`root`, `trash`) also fit the alphabet.
 /// Rejecting anything else closes path-injection (`..`, `/`),
 /// comma-smuggling (a node id containing `,` would split into two ids
@@ -2165,10 +2165,10 @@ mod tests {
 
     #[test]
     fn validate_opaque_id_accepts_real_node_ids() {
-        // Hyphenated tokens like 2yxh5-ojakx-r3mwz-ty6tv-k66cj-nqsw,
+        // Hyphenated tokens like 2aaaa-bbbbb-ccccc-ddddd-eeeee-ffff,
         // 19-digit workspace numerics, and pseudo-IDs (root, trash).
-        validate_opaque_id("2yxh5-ojakx-r3mwz-ty6tv-k66cj-nqsw", "node ID").unwrap();
-        validate_opaque_id("4467703271501769252", "workspace ID").unwrap();
+        validate_opaque_id("2aaaa-bbbbb-ccccc-ddddd-eeeee-ffff", "node ID").unwrap();
+        validate_opaque_id("1000000000000000014", "workspace ID").unwrap();
         validate_opaque_id("root", "node ID").unwrap();
         validate_opaque_id("trash", "node ID").unwrap();
     }
@@ -2180,10 +2180,10 @@ mod tests {
         // The validator must accept BOTH lengths in raw and hyphenated form so a
         // future 29-only assumption can't slip back in.
         for id in [
-            "f3jm5zqzfxpxdr2dx8z5bvnb3rpjf",       // 29-char raw (non-workflow)
-            "f3jm5-zqzfx-pxdr2-dx8z5-bvnb3-rpjf",  // 34-char hyphenated
-            "wa3jm5zqzfxpxdr2dx8z5bvnb3rpjf",      // 30-char raw (workflow)
-            "wa3jm-5zqzf-xpxdr-2dx8z-5bvnb-3rpjf", // 35-char hyphenated
+            "f1a2b3c4d5e6f7g8h9i0j1k2l3m4n",       // 29-char raw (non-workflow)
+            "f1a2b-3c4d5-e6f7g-8h9i0-j1k2l-3m4n",  // 34-char hyphenated
+            "wa1a2b3c4d5e6f7g8h9i0j1k2l3m4n",      // 30-char raw (workflow)
+            "wa1a2-b3c4d-5e6f7-g8h9i-0j1k2-l3m4n", // 35-char hyphenated
         ] {
             validate_opaque_id(id, "id").unwrap_or_else(|e| panic!("rejected {id:?}: {e}"));
         }

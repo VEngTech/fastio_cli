@@ -1801,8 +1801,8 @@ const TOOL_DEFS: &[ToolDef] = &[
                       'synced' is a fall-through DEFAULT for a node with no stamped write-back status while \
                       'completed' is stamped — so do not treat the two as peer values. import \
                       list-writebacks gives the source-level queue, but the route behind it returns an \
-                      EMPTY list for a hyphenated source id (measured 2026-08-22: 0 rows formatted vs 26 \
-                      canonical) — this server strips the hyphens for you, a direct API call does not, and \
+                      EMPTY list for a hyphenated source id (measured 2026-08-22: 0 rows formatted, \
+                      every row canonical) — this server strips the hyphens for you, a direct API call does not, and \
                       an empty array with a 200 reads exactly like 'nothing outstanding'.",
         actions: &[
             "text",
@@ -2518,8 +2518,8 @@ const TOOL_DEFS: &[ToolDef] = &[
                  'this event is about that person'. Reported from the platform side 2026-08-24 (not \
                  measurable here): the column is derived rather than emitted, and the derivation \
                  tracks WHICH MEMBER A QUERY HAPPENED TO RETURN FIRST for the workspace, not who the \
-                 event concerns. Measured there across all event families: 135 event types affected, \
-                 and on 107 of 136 workspaces the subject NEVER VARIES — it is effectively a \
+                 event concerns. Measured there across all event families: on most \
+                 workspaces the subject NEVER VARIES — it is effectively a \
                  per-workspace constant. NEVER present a user_id-filtered list to a user as that \
                  person's activity, \
                  and never answer 'who is this about' with it. Fine as an OPAQUE narrowing filter where \
@@ -2579,8 +2579,8 @@ const TOOL_DEFS: &[ToolDef] = &[
             (
                 "calling_user_id",
                 "Triggering user ID (search, summarize). NOT a synonym for user_id: it returns NO 'node' events. \
-                 Measured 2026-08-22, one workspace, paged to an EMPTY page: 1492 rows across import/metadata/share/ \
-                 user/workflow/workspace and not one node row, where user_id for the SAME user returned 421 rows \
+                 Measured 2026-08-22, one workspace, paged to an EMPTY page: rows across import/metadata/share/ \
+                 user/workflow/workspace and not one node row, where user_id for the SAME user returned rows \
                  including them. THAT IS MOSTLY CORRECT BEHAVIOUR, NOT LOST FILE ACTIVITY — measured on the same \
                  data, every node row was node_ai_summary_created (the AI pipeline, which has no acting user). USER \
                  FILE ACTIVITY IS CATEGORY 'workspace' (workspace_storage_file_added/_deleted/_moved/_sync_added/ \
@@ -3443,8 +3443,8 @@ const TOOL_DEFS: &[ToolDef] = &[
                  an unknown value returns both rather than erroring, so results come back \
                  unfiltered while looking filtered. On list-writebacks it is ALSO accepted and \
                  IGNORED — measured 2026-08-22 on a source holding write-backs in THREE states \
-                 (23 completed, 2 conflict, 1 canceled): every status value, including a nonsense \
-                 one, returned all 26 rows with the full mixed distribution. Do not narrow a single page \
+                 (completed, conflict, canceled): every status value, including a nonsense \
+                 one, returned every row with the full mixed distribution. Do not narrow a single page \
                  and treat it as filtered — limit/offset count UNFILTERED rows. On \
                  update-source it MUTATES a live sync: 'paused' stops it, 'synced' asks for it back \
                  — the stop meant to be undone, and the one to use instead of 'disconnect' or \
@@ -16655,7 +16655,7 @@ fn sign_err_to_result(err: &fastio_cli::error::CliError, ctx: &str, op: SignOp) 
         // Async-artifact "not ready yet" — only for a signed/audit fetch. Code
         // 9992 is EXCLUDED because "poll and retry" is the one framing that is
         // actively harmful here: 9992 is the API director's path walk ending
-        // with no `index.php` matched, so no handler ever ran and no amount of
+        // with no endpoint matched, so no handler ever ran and no amount of
         // polling makes a route appear — an agent would loop forever. The
         // code-specific arm below names that mechanism without diagnosing
         // which side produced it.
@@ -17761,9 +17761,9 @@ fn fileshare_err_to_result(
                 .to_owned(),
         ),
         // Preview-specific miss (143705 / "Unable to retrieve preview"). Emitted
-        // ONLY by the storage preview-read path's default arm (server
-        // `storage/Io.php`), so keying on the code alone is op-independent and
-        // safe — the SHARE exists; only the requested preview asset does not.
+        // ONLY by the storage preview-read path's default arm, so
+        // keying on the code alone is op-independent and safe — the SHARE exists;
+        // only the requested preview asset does not.
         // Distinct from the uniform-unavailable 1609 below (the share itself).
         143_705 => Some(
             "no preview of this type is available for the bound file (143705) — it may still be \
@@ -19205,7 +19205,7 @@ mod ripley_tool_tests {
         args.insert("action".to_owned(), Value::String("info".to_owned()));
         args.insert(
             "id".to_owned(),
-            Value::String("wa3jm5zqzfxpxdr2dx8z5bvnb3rpjf".to_owned()),
+            Value::String("waaaabbbbbcccccdddddeeeeefffff".to_owned()),
         );
         let text = result_to_string(&router.call_tool("id", args).await.expect("ok"));
         assert!(text.contains("WorkflowStepOccurrence"), "got: {text}");
@@ -19215,7 +19215,7 @@ mod ripley_tool_tests {
         multi.insert("action".to_owned(), Value::String("info".to_owned()));
         multi.insert(
             "ids".to_owned(),
-            Value::String("2yxh5ojakxr3mwzty6tvk66cjnqsw, 3867689418901071163".to_owned()),
+            Value::String("2aaaabbbbbcccccdddddeeeeeffff, 2000000000000000012".to_owned()),
         );
         let text = result_to_string(&router.call_tool("id", multi).await.expect("ok"));
         assert!(text.contains("StorageNode"), "got: {text}");
@@ -20489,7 +20489,7 @@ mod ripley_tool_tests {
         );
         args.insert(
             "workspace_id".to_owned(),
-            Value::String("4687730903718774523".to_owned()),
+            Value::String("1000000000000000011".to_owned()),
         );
         args.insert(id_key.to_owned(), Value::String(id_value.to_owned()));
         let res = router
@@ -22695,7 +22695,7 @@ mod ripley_tool_tests {
         );
         args.insert(
             "recipient_email".to_owned(),
-            Value::String("a@b.com".to_owned()),
+            Value::String("a@example.com".to_owned()),
         );
         let res = router.call_tool("sign", args).await.expect("ok");
         let text = result_to_string(&res);
@@ -22811,11 +22811,11 @@ mod ripley_tool_tests {
         );
         args.insert(
             "recipient_email".to_owned(),
-            Value::String("a@b.com".to_owned()),
+            Value::String("a@example.com".to_owned()),
         );
         args.insert(
             "fields_json".to_owned(),
-            Value::String(r#"[{"recipient_email":"a@b.com","x_norm":"abc"}]"#.to_owned()),
+            Value::String(r#"[{"recipient_email":"a@example.com","x_norm":"abc"}]"#.to_owned()),
         );
         let res = router.call_tool("sign", args).await.expect("ok");
         let text = result_to_string(&res);
@@ -22860,7 +22860,7 @@ mod ripley_tool_tests {
         );
         args.insert(
             "recipient_email".to_owned(),
-            Value::String("a@b.com".to_owned()),
+            Value::String("a@example.com".to_owned()),
         );
         args.insert("policy_json".to_owned(), Value::String("[1,2]".to_owned()));
         let res = router.call_tool("sign", args).await.expect("ok");
@@ -22905,7 +22905,7 @@ mod ripley_tool_tests {
                 );
                 args.insert(
                     "recipient_email".to_owned(),
-                    Value::String("a@b.com".to_owned()),
+                    Value::String("a@example.com".to_owned()),
                 );
                 args.insert(key.to_owned(), Value::String(bad.to_owned()));
                 let res = router.call_tool("sign", args).await.expect("ok");
@@ -23221,7 +23221,7 @@ mod ripley_tool_tests {
     fn sign_err_artifact_9992_404_is_route_not_found_not_poll() {
         // 9992 on an artifact fetch must NOT be reframed as "not ready — poll
         // and retry". The reason is mechanical: 9992 is the API director's path
-        // walk ending with no `index.php` matched, so no handler ever ran and a
+        // walk ending with no endpoint matched, so no handler ever ran and a
         // route does not appear by polling — the poll framing would loop an
         // agent forever. The copy must still diagnose no side.
         use super::{SignOp, sign_err_to_result};
@@ -26054,14 +26054,14 @@ mod ripley_tool_tests {
         args.insert("action".to_owned(), Value::String("search".to_owned()));
         args.insert(
             "workspace_id".to_owned(),
-            json!(4_687_730_903_718_774_523_u64),
+            json!(1_000_000_000_000_000_011_u64),
         );
         let _ = router.call_tool("event", args).await.expect("call_tool ok");
 
         let req = captured.lock().expect("capture lock").clone();
         assert!(!req.is_empty(), "the capture server saw no request at all");
         assert!(
-            req.contains("workspace_id=4687730903718774523"),
+            req.contains("workspace_id=1000000000000000011"),
             "a numeric workspace_id must reach the query EXACTLY — dropping it \
              silently widens the search to every visible workspace.\nrequest:\n{req}"
         );
@@ -26740,7 +26740,7 @@ mod ripley_tool_tests {
     #[test]
     fn mcp_field_parser_preserves_validation_and_rejects_a_non_object() {
         let ok = vec![json!({
-            "recipient_email": "a@b.com",
+            "recipient_email": "a@example.com",
             "document_index": 0, "page": 1,
             "x_norm": 0.1, "y_norm": 0.1, "w_norm": 0.2, "h_norm": 0.05,
             "type": "text", "required": true,
@@ -26757,7 +26757,7 @@ mod ripley_tool_tests {
         assert!(v.is_object(), "it must stay an OBJECT: {v}");
 
         let bad = vec![json!({
-            "recipient_email": "a@b.com",
+            "recipient_email": "a@example.com",
             "document_index": 0, "page": 1,
             "x_norm": 0.1, "y_norm": 0.1, "w_norm": 0.2, "h_norm": 0.05,
             "type": "text", "required": true,

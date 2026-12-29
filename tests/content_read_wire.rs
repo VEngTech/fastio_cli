@@ -74,8 +74,8 @@ async fn single_file_relevance_read_encodes_q_on_the_content_path() {
     let _ = fastio_cli::api::storage::read_content_chunks(
         &client,
         "workspace",
-        "4687730903718774523",
-        "2ltsu-q4mja-cuv7p-gc5yd-lxnsj-wee4",
+        "1000000000000000011",
+        "2mmmm-nnnnn-ooooo-ppppp-qqqqq-rrrr",
         &params,
     )
     .await;
@@ -83,8 +83,8 @@ async fn single_file_relevance_read_encodes_q_on_the_content_path() {
     let line = request_line(&captured);
     assert!(
         line.starts_with(
-            "GET /workspace/4687730903718774523/storage/\
-             2ltsu-q4mja-cuv7p-gc5yd-lxnsj-wee4/content/?"
+            "GET /workspace/1000000000000000011/storage/\
+             2mmmm-nnnnn-ooooo-ppppp-qqqqq-rrrr/content/?"
         ),
         "the single-file read hangs off the node id:\n{line}"
     );
@@ -113,14 +113,14 @@ async fn single_file_range_read_encodes_chunk_bounds_on_the_share_route() {
         &client,
         "share",
         "1234567890123456789",
-        "2ltsu-q4mja",
+        "2mmmm-nnnnn",
         &params,
     )
     .await;
 
     let line = request_line(&captured);
     assert!(
-        line.starts_with("GET /share/1234567890123456789/storage/2ltsu-q4mja/content/?"),
+        line.starts_with("GET /share/1234567890123456789/storage/2mmmm-nnnnn/content/?"),
         "the share twin is the same route under /share/:\n{line}"
     );
     assert!(line.contains("chunk_from=4"), "{line}");
@@ -142,24 +142,24 @@ async fn multi_file_read_joins_nodes_with_commas_beside_search() {
 
     let params = ContentManyParams::new(
         vec![
-            "2ltsu-q4mja".to_owned(),
+            "2mmmm-nnnnn".to_owned(),
             String::new(),
-            "2h4mq-8ktz3".to_owned(),
+            "2ssss-ttttt".to_owned(),
         ],
         "retention policy",
     )
     .limit(Some(3));
     let _ =
-        fastio_cli::api::storage::read_content_many(&client, "4687730903718774523", &params).await;
+        fastio_cli::api::storage::read_content_many(&client, "1000000000000000011", &params).await;
 
     let line = request_line(&captured);
     assert!(
-        line.starts_with("GET /workspace/4687730903718774523/storage/content/?"),
+        line.starts_with("GET /workspace/1000000000000000011/storage/content/?"),
         "the ids travel in `nodes`, so the route sits beside search/ rather \
          than under a {{node_id}}:\n{line}"
     );
     assert!(
-        line.contains("nodes=2ltsu-q4mja%2C2h4mq-8ktz3"),
+        line.contains("nodes=2mmmm-nnnnn%2C2ssss-ttttt"),
         "ids are comma-joined into ONE value (the comma percent-encodes to \
          %2C) and the blank segment is dropped:\n{line}"
     );
@@ -177,14 +177,14 @@ async fn unified_search_emits_details_only_when_set() {
     let client = ApiClient::new(&base, Some("tok".to_owned())).expect("client builds");
     let _ = fastio_cli::api::search::unified_search_workspace(
         &client,
-        "4687730903718774523",
+        "1000000000000000011",
         "quarterly report",
         UnifiedSearchParams::new().details(true),
     )
     .await;
     let line = request_line(&captured);
     assert!(
-        line.starts_with("GET /workspace/4687730903718774523/search/?"),
+        line.starts_with("GET /workspace/1000000000000000011/search/?"),
         "{line}"
     );
     assert!(
@@ -198,7 +198,7 @@ async fn unified_search_emits_details_only_when_set() {
     let client = ApiClient::new(&base, Some("tok".to_owned())).expect("client builds");
     let _ = fastio_cli::api::search::unified_search_workspace(
         &client,
-        "4687730903718774523",
+        "1000000000000000011",
         "quarterly report",
         UnifiedSearchParams::new(),
     )
@@ -222,8 +222,8 @@ async fn an_invalid_window_never_reaches_the_wire() {
     let err = fastio_cli::api::storage::read_content_chunks(
         &client,
         "workspace",
-        "4687730903718774523",
-        "2ltsu-q4mja",
+        "1000000000000000011",
+        "2mmmm-nnnnn",
         &params,
     )
     .await

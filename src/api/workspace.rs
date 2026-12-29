@@ -768,12 +768,12 @@ mod tests {
     #[test]
     fn cloud_import_path_uses_the_cloud_import_segment() {
         assert_eq!(
-            cloud_import_path("4687730903718774523", "enable"),
-            "/workspace/4687730903718774523/cloud-import/enable/"
+            cloud_import_path("1000000000000000011", "enable"),
+            "/workspace/1000000000000000011/cloud-import/enable/"
         );
         assert_eq!(
-            cloud_import_path("4687730903718774523", "disable"),
-            "/workspace/4687730903718774523/cloud-import/disable/"
+            cloud_import_path("1000000000000000011", "disable"),
+            "/workspace/1000000000000000011/cloud-import/disable/"
         );
     }
 

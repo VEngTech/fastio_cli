@@ -5319,7 +5319,7 @@ mod tests {
         // without panicking and the message still surfaces.
         let body = serde_json::json!({
             "error_message": "rejected",
-            "error_id": "4687730903718774523",
+            "error_id": "1000000000000000011",
         });
         let err = ApiClient::extract_error(&body, 406);
         assert_eq!(err.code, 0);

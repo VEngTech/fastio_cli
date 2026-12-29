@@ -63,7 +63,7 @@ async fn compound_search_is_form_encoded_not_json() {
     let filters = r#"[{"field":"document_type","operator":"=","value":"contract"}]"#;
     let _ = fastio_cli::api::metadata::compound_search(
         &client,
-        "4687730903718774523",
+        "1000000000000000011",
         filters,
         "early termination clause",
         Some(25),
@@ -89,7 +89,7 @@ async fn compound_search_is_form_encoded_not_json() {
         "`filters` must be present as a form field:\n{req}"
     );
     assert!(
-        req.contains("POST /workspace/4687730903718774523/metadata/compound-search/"),
+        req.contains("POST /workspace/1000000000000000011/metadata/compound-search/"),
         "path must match the documented route:\n{req}"
     );
 }

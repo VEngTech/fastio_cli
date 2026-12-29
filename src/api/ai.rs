@@ -2075,10 +2075,10 @@ mod tests {
     fn cancel_path_workspace_scope_uses_agent_with_trailing_slash() {
         // Migrated path: /ai/chat/ -> /ai/agent/, AND a trailing slash on
         // cancel per the published API docs.
-        let p = build_cancel_path("workspace", "4687730903718774523", "AIC_abc123");
+        let p = build_cancel_path("workspace", "1000000000000000011", "AIC_abc123");
         assert_eq!(
             p,
-            "/workspace/4687730903718774523/ai/agent/AIC_abc123/cancel/"
+            "/workspace/1000000000000000011/ai/agent/AIC_abc123/cancel/"
         );
     }
 

@@ -1131,7 +1131,7 @@ mod tests {
 
     #[test]
     fn flatten_extracts_single_object() {
-        let input = json!({"user": {"id": "42", "email": "a@b.com"}});
+        let input = json!({"user": {"id": "42", "email": "a@example.com"}});
         let result = flatten_response(&input);
         assert!(result.is_object());
         assert_eq!(result["id"], "42");

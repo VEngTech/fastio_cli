@@ -1570,7 +1570,7 @@ mod tests {
         assert!(
             GrantParams::new()
                 .user(Some("1".to_owned()))
-                .email(Some("a@b.c".to_owned()))
+                .email(Some("a@example.com".to_owned()))
                 .capability(Some("view".to_owned()))
                 .validate_add()
                 .is_err()
@@ -1639,7 +1639,7 @@ mod tests {
         );
         assert!(
             GrantParams::new()
-                .email(Some("a@b.c".to_owned()))
+                .email(Some("a@example.com".to_owned()))
                 .validate_remove()
                 .is_ok()
         );
@@ -1647,7 +1647,7 @@ mod tests {
         assert!(
             GrantParams::new()
                 .user(Some("1".to_owned()))
-                .email(Some("a@b.c".to_owned()))
+                .email(Some("a@example.com".to_owned()))
                 .validate_remove()
                 .is_err()
         );
@@ -1666,10 +1666,13 @@ mod tests {
 
         // Remove query: email only, NEVER capability.
         let query = GrantParams::new()
-            .email(Some("a@b.c".to_owned()))
+            .email(Some("a@example.com".to_owned()))
             .capability(Some("edit".to_owned()))
             .to_query();
-        assert_eq!(query.get("email").map(String::as_str), Some("a@b.c"));
+        assert_eq!(
+            query.get("email").map(String::as_str),
+            Some("a@example.com")
+        );
         assert!(!query.contains_key("user"));
         assert!(
             !query.contains_key("capability"),
@@ -1736,16 +1739,16 @@ mod tests {
             parse_conflict_version("CONFLICT_VERSION_MISMATCH:v9xQ2-abc12"),
             Some("v9xQ2-abc12")
         );
-        // THE REAL WIRE SHAPE, captured 2026-08-25 from an actual write-back
-        // CAS rejection: raw, 29 chars, lowercase, NO hyphens.
+        // THE WIRE SHAPE of a write-back CAS rejection (the id is made up):
+        // raw, 29 chars, lowercase, NO hyphens.
         // The same version was reported by `fileshare versions` as
-        // `3f6qo-xul6p-l2swd-uxydx-avqlw-imtj` (34 chars, hyphenated every 5) —
+        // `3gggg-hhhhh-iiiii-jjjjj-kkkkk-llll` (34 chars, hyphenated every 5) —
         // one version, two renderings, because only an allowlist of fields gets
-        // `format()` applied on the way out. Pin the measured value so nobody
+        // `format()` applied on the way out. Pin the shape so nobody
         // later "tightens" this parser against a shape the server never sends.
         assert_eq!(
-            parse_conflict_version("CONFLICT_VERSION_MISMATCH:3f6qoxul6pl2swduxydxavqlwimtj"),
-            Some("3f6qoxul6pl2swduxydxavqlwimtj")
+            parse_conflict_version("CONFLICT_VERSION_MISMATCH:3gggghhhhhiiiiijjjjjkkkkkllll"),
+            Some("3gggghhhhhiiiiijjjjjkkkkkllll")
         );
         // A hyphenated id must ALSO round-trip intact (hyphens are part of the
         // id, not delimiters the parser splits on). NOTE: this fixture came from

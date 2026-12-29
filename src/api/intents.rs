@@ -350,16 +350,16 @@ mod tests {
     #[test]
     fn collection_path_encodes_the_workspace_id() {
         assert_eq!(
-            collection_path("4627684912776422871"),
-            "/workspace/4627684912776422871/intents/"
+            collection_path("1000000000000000013"),
+            "/workspace/1000000000000000013/intents/"
         );
     }
 
     #[test]
     fn member_path_encodes_both_segments() {
         assert_eq!(
-            member_path("123", "aaztz-llec2-7epf6-qunzm-3ff7a-hcevk"),
-            "/workspace/123/intents/aaztz-llec2-7epf6-qunzm-3ff7a-hcevk/"
+            member_path("123", "aaaaa-bbbbb-ccccc-ddddd-eeeee-fffff"),
+            "/workspace/123/intents/aaaaa-bbbbb-ccccc-ddddd-eeeee-fffff/"
         );
     }
 
@@ -368,9 +368,9 @@ mod tests {
     /// not a reserved character and must not be percent-encoded.
     #[test]
     fn hyphenated_ids_are_not_mangled() {
-        let path = member_path("1", "2y5kq-2owmd-2rlwm-exga5-rdesb-pepu");
+        let path = member_path("1", "2gggg-hhhhh-iiiii-jjjjj-kkkkk-llll");
         assert!(
-            path.contains("2y5kq-2owmd-2rlwm-exga5-rdesb-pepu"),
+            path.contains("2gggg-hhhhh-iiiii-jjjjj-kkkkk-llll"),
             "hyphenated id was altered: {path}"
         );
         assert!(!path.contains('%'), "id was percent-encoded: {path}");
